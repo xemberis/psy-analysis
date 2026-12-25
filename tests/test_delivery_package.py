@@ -89,6 +89,42 @@ def test_zip_with_no_figures_lists_in_readme(docx_bytes, pdf_bytes):
     assert "未收藏" in readme or "图表集" in readme
 
 
+def test_figure_provenance_and_attachment_names_are_safe_and_match_inventory(monkeypatch):
+    from src.visualization import paper_export as pe
+    monkeypatch.setattr(pe, "_kaleido_available", lambda: True)
+    monkeypatch.setattr(pe, "to_paper_png", lambda *a, **kw: b"\x89PNG\r\n\x1a\nsynthetic")
+    specs = [{"fig": object(), "test_name_zh": "test\r\n\u202e", "chart_type": "../chart\\demo",
+              "title": "标题", "note": "private notes", "source_label": "其他分析", "snapshot_id": "snap_old"}]
+    delivery = build_delivery_package(DeliverySpec(
+        thesis_docx=b"document", thesis_filename="../old/已确认.docx",
+        handbook_pdf=b"pdf", handbook_filename="bad.exe", figures=specs,
+    ))
+    for raw, readme in [(delivery, "README.txt"), (pe.export_all_figures_zip(specs), "图表说明.txt")]:
+        with zipfile.ZipFile(io.BytesIO(raw)) as package:
+            names = package.namelist()
+            text = package.read(readme).decode("utf-8-sig")
+            assert "标题 · 其他分析 · snap_old" in text and "private notes" not in text
+            assert all(not set(name).intersection("\r\n\u202e\\") and ".." not in name.split("/") for name in names)
+            assert all(name == readme or name in text for name in names)
+            if readme == "README.txt":
+                assert package.read("已确认.docx") == b"document" and package.read("答辩备战手册.pdf") == b"pdf"
+
+
+def test_renderer_unavailable_mid_delivery_records_unwritten_members(monkeypatch):
+    from src.visualization import paper_export as pe
+
+    def fail(*a, **kw):
+        raise pe.KaleidoMissingError("private path")
+
+    monkeypatch.setattr(pe, "_kaleido_available", lambda: True)
+    monkeypatch.setattr(pe, "to_paper_png", fail)
+    raw = build_delivery_package(DeliverySpec(figures=[{"fig": object()}] * 3))
+    with zipfile.ZipFile(io.BytesIO(raw)) as package:
+        assert package.namelist() == ["README.txt"]
+        text = package.read("README.txt").decode("utf-8-sig")
+        assert "3 张失败跳过" in text and "Kaleido" in text and "private path" not in text
+
+
 def test_zip_completely_empty_still_produces_valid_zip():
     """完全空的 spec 应生成有效 ZIP（仅含 README）。"""
     spec = DeliverySpec()

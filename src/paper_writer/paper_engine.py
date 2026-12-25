@@ -11,6 +11,7 @@ import pandas as pd
 from .psychology_report_format import PAPER_SECTIONS
 from .literature_manager import LiteratureManager, LiteratureEntry, smart_search_literature
 from .interactive_qa import InteractiveQA, Question
+from .import_data import literature_rows, normalize_methods
 from .section_writers import (
     PaperContext,
     write_title, write_abstract, write_keywords,
@@ -31,7 +32,7 @@ class PaperState:
     # 方法
     participants_n: int = 0
     participants_desc: str = ""
-    male_ratio: float = 0.5
+    male_ratio: Optional[float] = None
     age_mean: float = 0.0
     age_sd: float = 0.0
     materials: List[Dict] = field(default_factory=list)
@@ -67,6 +68,9 @@ class PaperState:
     # 日志
     logs: List[str] = field(default_factory=list)
     current_step: str = "idle"
+    results_omitted: bool = False
+    draft_outdated: bool = False
+    suggested_citations: List[str] = field(default_factory=list)
 
 
 class PaperEngine:
@@ -100,7 +104,7 @@ class PaperEngine:
     def set_methods(
         self,
         participants_n: int = 0,
-        male_ratio: float = 0.5,
+        male_ratio: Optional[float] = None,
         age_mean: float = 0.0,
         age_sd: float = 0.0,
         participants_desc: str = "",
@@ -149,6 +153,8 @@ class PaperEngine:
             其中 output_dict 是 runner.run_analysis() 的返回值
         """
         self.state.analysis_results = analysis_outputs
+        self.state.results_omitted = False
+        self.state.table_data.clear()
 
         # 自动提取表格和图表数据
         for test_type, output in analysis_outputs.items():
@@ -211,20 +217,30 @@ class PaperEngine:
 
     def add_user_literature(self, lit_dicts: List[Dict]):
         """添加用户指定的文献"""
-        for ld in lit_dicts:
+        incoming = literature_rows(lit_dicts)
+        original_count = len(self.state.user_literature)
+        for ld in incoming:
+            base = ld.get("key") or f"user_{len(self.state.user_literature)}"
+            key = base
+            number = 1
+            while key in self.lit_manager.entries:
+                number += 1
+                key = f"{base}_{number}"
+            ld["key"] = key
             entry = LiteratureEntry(
-                key=ld.get("key", f"user_{len(self.state.user_literature)}"),
+                key=key,
                 authors=ld.get("authors", []),
                 year=ld.get("year", ""),
                 title=ld.get("title", ""),
                 journal=ld.get("journal", ""),
+                volume=ld["volume"], issue=ld["issue"], pages=ld["pages"], doi=ld["doi"],
                 is_chinese=ld.get("is_chinese", True),
                 source="user",
                 relevance_note=ld.get("relevance", ""),
             )
             self.lit_manager.add_entry(entry)
             self.state.user_literature.append(ld)
-        self.state.logs.append(f"✅ 已添加{len(lit_dicts)}篇用户指定文献")
+        self.state.logs.append(f"✅ 已添加{len(self.state.user_literature) - original_count}篇用户指定文献")
 
     # ================================================================
     # 文件导入
@@ -255,13 +271,14 @@ class PaperEngine:
         path = Path(file_path)
 
         if path.suffix.lower() == ".json":
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
         elif path.suffix.lower() in (".xlsx", ".xls"):
             data = self._parse_methods_excel(path)
         else:
             raise ValueError(f"不支持的文件格式: {path.suffix}。请使用 .json 或 .xlsx 文件。")
 
+        data = normalize_methods(data)
         # 填充方法信息
         self.set_methods(
             participants_n=data.get("participants_n", self.state.participants_n),
@@ -295,41 +312,36 @@ class PaperEngine:
             info = df_dict["基本信息"]
             row = info.iloc[0] if len(info) > 0 else {}
             for col in info.columns:
-                val = row.get(col, "")
-                if col == "participants_n":
-                    data["participants_n"] = int(val) if pd.notna(val) else 0
-                elif col == "male_ratio":
-                    data["male_ratio"] = float(val) if pd.notna(val) else 0.5
-                elif col == "age_mean":
-                    data["age_mean"] = float(val) if pd.notna(val) else 0.0
-                elif col == "age_sd":
-                    data["age_sd"] = float(val) if pd.notna(val) else 0.0
-                elif col == "participants_desc":
-                    data["participants_desc"] = str(val) if pd.notna(val) else ""
-                elif col == "procedure":
-                    data["procedure"] = str(val) if pd.notna(val) else ""
-                elif col == "ethics":
-                    data["ethics"] = str(val) if pd.notna(val) else ""
+                val = row.get(col)
+                if pd.isna(val):
+                    continue
+                if col in ("participants_n", "male_ratio", "age_mean", "age_sd"):
+                    data[col] = val
+                elif col in ("participants_desc", "procedure", "ethics"):
+                    data[col] = str(val)
                 elif col == "control_vars":
-                    data["control_vars"] = [c.strip() for c in str(val).split(",") if c.strip()] if pd.notna(val) else []
+                    data[col] = str(val).replace("，", ",").split(",")
 
         # sheet "量表": materials
         if "量表" in df_dict:
             materials = []
-            for _, row in df_dict["量表"].iterrows():
+            for _, row in df_dict["量表"].dropna(how="all").fillna("").iterrows():
                 materials.append({
                     "name": str(row.get("name", row.get("名称", ""))),
                     "items": str(row.get("items", row.get("题数", ""))),
                     "alpha": str(row.get("alpha", row.get("信度", ""))),
                     "source": str(row.get("source", row.get("来源", ""))),
                 })
-            data["materials"] = materials
+            if materials:
+                data["materials"] = materials
 
         # sheet "讨论": theoretical, practical, limitations, future
         if "讨论" in df_dict:
             disc = df_dict["讨论"]
             for col in disc.columns:
                 vals = [str(v) for v in disc[col].dropna().tolist() if str(v).strip()]
+                if not vals:
+                    continue
                 if "理论" in col:
                     data["theoretical"] = vals
                 elif "实践" in col:
@@ -348,7 +360,6 @@ class PaperEngine:
         CSV格式(.csv): 列名 authors, year, title, journal, is_chinese
         JSON格式(.json): [{"authors": [...], "year": "", "title": "", ...}]
         """
-        import re
         path = Path(file_path)
         suffix = path.suffix.lower()
 
@@ -358,7 +369,7 @@ class PaperEngine:
         elif suffix == ".csv":
             lit_dicts = self._parse_lit_csv(path)
         elif suffix == ".json":
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8-sig") as f:
                 lit_dicts = json.load(f)
         else:
             raise ValueError(f"不支持的文献文件格式: {suffix}。请使用 .bib, .csv 或 .json 文件。")
@@ -368,67 +379,19 @@ class PaperEngine:
         return self
 
     def _parse_bibtex(self, path: Path) -> List[Dict]:
-        """解析BibTeX文件"""
-        import re
-        with open(path, "r", encoding="utf-8") as f:
-            content = f.read()
-
-        entries = []
-        # 匹配 @article{...}, @book{...} 等
-        pattern = r'@\w+\{([^,]+),\s*(.*?)\}'
-        for match in re.finditer(pattern, content, re.DOTALL):
-            key = match.group(1).strip()
-            fields_str = match.group(2)
-
-            fields = {}
-            # 解析字段: field = {value} 或 field = "value"
-            field_pattern = r'(\w+)\s*=\s*[{"]([^}"]*)[}"]'
-            for fm in re.finditer(field_pattern, fields_str):
-                fields[fm.group(1).lower()] = fm.group(2)
-
-            authors_str = fields.get("author", "")
-            authors = [a.strip() for a in re.split(r'\s+and\s+', authors_str) if a.strip()]
-
-            title = fields.get("title", "").replace("{", "").replace("}", "")
-            # 检查是否中文
-            is_chinese = any("一" <= c <= "鿿" for c in title + authors_str)
-
-            entries.append({
-                "key": key,
-                "authors": authors,
-                "year": fields.get("year", ""),
-                "title": title,
-                "journal": fields.get("journal", fields.get("booktitle", fields.get("publisher", ""))),
-                "is_chinese": is_chinese,
-                "source": f"bibtex:{path.name}",
-                "relevance": "",
-            })
-
-        return entries
+        from src.literature.bibtex_ris_io import parse_bibtex
+        entries = parse_bibtex(path.read_text(encoding="utf-8-sig"))
+        return [{
+            "key": item.citation_key, "authors": item.author,
+            "title": item.title.replace("{", "").replace("}", ""), "year": item.year,
+            "journal": item.journal or item.extra.get("booktitle") or item.extra.get("publisher", ""),
+            "volume": item.volume, "issue": item.number, "pages": item.pages, "doi": item.doi,
+            "source": "bibtex",
+        } for item in entries]
 
     def _parse_lit_csv(self, path: Path) -> List[Dict]:
-        """解析CSV格式的文献文件"""
-        df = pd.read_csv(path, encoding="utf-8")
-        entries = []
-        for _, row in df.iterrows():
-            authors_val = row.get("authors", "")
-            if isinstance(authors_val, str):
-                authors = [a.strip() for a in authors_val.split(";") if a.strip()]
-            else:
-                authors = []
-
-            entries.append({
-                "key": row.get("key", f"csv_{len(entries)}"),
-                "authors": authors,
-                "year": str(row.get("year", "")),
-                "title": str(row.get("title", "")),
-                "journal": str(row.get("journal", "")),
-                "is_chinese": bool(row.get("is_chinese", True)),
-                "source": f"csv:{path.name}",
-                "relevance": str(row.get("relevance", "")),
-            })
-
-        return entries
+        frame = pd.read_csv(path, encoding="utf-8-sig", keep_default_na=False, dtype=str)
+        return [{**row, "source": "csv"} for row in frame.to_dict("records")]
 
     # ================================================================
     # Step 4: 交互问答
@@ -440,6 +403,11 @@ class PaperEngine:
         questions = self.qa_engine.generate_questions(
             categories=["research_gap", "method", "results", "discussion"]
         )
+        old = {q["question"]: self.state.qa_answers[q["id"]] for q in self.state.qa_questions
+               if q["id"] in self.state.qa_answers}
+        self.state.qa_answers = {q.id: old[q.question] for q in questions if q.question in old}
+        for key, answer in self.state.qa_answers.items():
+            self.qa_engine.answer_question(key, answer)
         self.state.qa_questions = [
             {
                 "id": q.id,
@@ -479,6 +447,10 @@ class PaperEngine:
     # ================================================================
     def generate_full_paper(self) -> Dict[str, str]:
         """生成完整论文初稿"""
+        # 上一轮系统推荐的文献可能已不相关。保留用户明确选用的引用。
+        prior = set(self.state.suggested_citations)
+        self.lit_manager.citation_order = [key for key in self.lit_manager.citation_order if key not in prior]
+        selected = set(self.lit_manager.citation_order)
         context = self._build_context()
         context.literature_manager = self.lit_manager
 
@@ -495,6 +467,8 @@ class PaperEngine:
         sections["references"] = write_references(context)
 
         self.state.generated_sections = sections
+        self.state.draft_outdated = False
+        self.state.suggested_citations = [key for key in self.lit_manager.citation_order if key not in selected]
         self.state.reference_list = self.lit_manager.format_reference_list()
         self.state.keywords = write_keywords(context)
         self.state.current_step = "paper_generated"
@@ -561,10 +535,12 @@ class PaperEngine:
     def _build_context(self) -> PaperContext:
         """构建论文写作上下文"""
         # 整合用户回答
-        user_answers = {
-            q["id"]: self.state.qa_answers.get(q["id"], q.get("default_answer", ""))
-            for q in self.state.qa_questions
-        }
+        user_answers = dict(self.state.qa_answers)
+        notes = {}
+        for question in self.state.qa_questions:
+            answer = user_answers.get(question["id"], "").strip()
+            if answer:
+                notes.setdefault(question["category"], []).append(answer)
 
         return PaperContext(
             title_hint=self.state.title_hint,
@@ -589,6 +565,7 @@ class PaperEngine:
             future_directions=self.state.future_directions,
             control_vars=self.state.control_vars,
             user_answers=user_answers,
+            confirmed_notes=notes,
             literature_manager=self.lit_manager,
         )
 

@@ -10,8 +10,8 @@
 - remove_one 删除单条
 - legacy API 不崩溃
 """
-import shutil
-from pathlib import Path
+import json
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import numpy as np
@@ -74,6 +74,25 @@ class TestSaveAndRestore:
 
 
 class TestContentHash:
+    def test_same_values_with_different_text_selection_keep_both_versions(self):
+        automatic = pd.DataFrame({"group": ["01", "02"]})
+        as_text = automatic.copy()
+        as_text.attrs["text_columns"] = ["group"]
+        first = save_dataset(automatic, "same.csv")
+        second = save_dataset(as_text, "same.csv")
+        assert first and second and first != second
+        assert not restore_dataset(first).attrs.get("text_columns")
+        assert restore_dataset(second).attrs["text_columns"] == ["group"]
+
+    def test_renaming_columns_that_include_separators_keeps_both_versions(self):
+        first = pd.DataFrame({"x": [1], "y:int64|z": [2]})
+        renamed = first.set_axis(["x:int64|y", "z"], axis=1)
+        original_id = save_dataset(first, "same.csv")
+        renamed_id = save_dataset(renamed, "same.csv")
+        assert original_id and renamed_id and original_id != renamed_id
+        pd.testing.assert_frame_equal(restore_dataset(original_id), first)
+        pd.testing.assert_frame_equal(restore_dataset(renamed_id), renamed)
+
     def test_same_name_same_shape_different_content_different_id(self):
         """同名同 shape 但内容不同 → 不同 ID。"""
         df1 = _make_df(seed=1)
@@ -137,6 +156,92 @@ class TestFallback:
         restored = restore_dataset(ds_id)
         assert restored is not None
         assert restored.shape == df.shape
+
+    def test_csv_fallback_preserves_identifiers_text_and_missing_positions(self):
+        df = pd.DataFrame({
+            "id": ["0001", "003", "NA", None],
+            "note": ["NULL", "", None, "备注,\n多行"],
+            "score": pd.Series([pd.NA, 3, 4, 5], dtype="Int64"),
+        })
+        df.index = pd.Index([2, 4, 5, 7], name="原始行")
+        with patch("pandas.DataFrame.to_parquet", side_effect=ImportError):
+            ds_id = save_dataset(df, "case.csv")
+        pd.testing.assert_frame_equal(df, restore_dataset(ds_id))
+
+
+def test_atomic_index_failure_does_not_remove_previous_five_snapshots(_clean_data_dir, monkeypatch):
+    from src.utils import atomic_files, recent_files
+    for i in range(5):
+        assert save_dataset(_make_df(seed=i), f"data_{i}.csv")
+    before = {p.name: p.read_bytes() for p in _clean_data_dir.iterdir()}
+    old = load_index()
+    replace = atomic_files.os.replace
+
+    def interrupted(a, b):
+        if b == recent_files._INDEX_FILE:
+            raise PermissionError("index locked")
+        replace(a, b)
+
+    monkeypatch.setattr(atomic_files.os, "replace", interrupted)
+    assert save_dataset(_make_df(seed=6), "new.csv") is None
+    assert {p.name: p.read_bytes() for p in _clean_data_dir.iterdir()} == before
+    assert load_index() == old
+    for entry in old:
+        assert restore_dataset(entry["dataset_id"]) is not None
+
+
+def test_modified_content_rejected_before_parsing(_clean_data_dir):
+    ds_id = save_dataset(_make_df(), "source.csv")
+    path = _clean_data_dir / get_entry(ds_id)["snapshot_file"]
+    path.write_bytes(path.read_bytes() + b"\n")
+    with patch("pandas.read_parquet") as parquet, patch("pandas.read_csv") as csv:
+        assert restore_dataset(ds_id) is None
+        parquet.assert_not_called()
+        csv.assert_not_called()
+
+
+def test_old_csv_entry_is_still_readable(_clean_data_dir):
+    entry = {
+        "dataset_id": "a" * 12, "snapshot_file": "a" * 12 + ".csv",
+        "display_name": "old.csv", "columns": ["x"], "shape": [2, 1],
+    }
+    (_clean_data_dir / "index.json").write_text(json.dumps([entry]), encoding="utf-8")
+    (_clean_data_dir / entry["snapshot_file"]).write_bytes(b"x\n23\n24\n")
+    assert restore_dataset(entry["dataset_id"]).x.tolist() == [23, 24]
+
+
+@pytest.mark.parametrize("change", ["wrong_name", "path", "invalid_json", "duplicate", "shape"])
+def test_unusable_index_is_not_followed_or_silently_overwritten(_clean_data_dir, change):
+    ds_id = save_dataset(_make_df(), "source.csv")
+    entry = get_entry(ds_id)
+    outside = _clean_data_dir.parent / "unrelated.csv"
+    outside.write_bytes(b"x\n1\n2\n")
+    if change == "wrong_name":
+        entry["snapshot_file"] = "f" * 12 + ".csv"
+    elif change == "path":
+        entry["snapshot_file"] = "../unrelated.csv"
+    elif change == "shape":
+        entry["shape"] = [10]
+    index = _clean_data_dir / "index.json"
+    raw = "{" if change == "invalid_json" else json.dumps([entry] * (2 if change == "duplicate" else 1))
+    index.write_text(raw, encoding="utf-8")
+    assert load_index() == [] and restore_dataset(ds_id) is None
+    assert not clear_all() and not remove_one(ds_id)
+    assert save_dataset(_make_df(), "new.csv") is None
+    assert index.read_text(encoding="utf-8") == raw
+    assert outside.read_bytes() == b"x\n1\n2\n"
+
+
+def test_threaded_saves_leave_only_five_complete_files(_clean_data_dir):
+    data = [_make_df(seed=i) for i in range(10)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        ids = list(pool.map(lambda i: save_dataset(data[i], "study.csv"), range(10)))
+    entries = load_index()
+    assert len(entries) == 5 and None not in ids
+    assert {p.name for p in _clean_data_dir.iterdir()} == {"index.json", *(e["snapshot_file"] for e in entries)}
+    for entry in entries:
+        ds_id = entry["dataset_id"]
+        pd.testing.assert_frame_equal(restore_dataset(ds_id), data[ids.index(ds_id)])
 
 
 class TestCleanup:

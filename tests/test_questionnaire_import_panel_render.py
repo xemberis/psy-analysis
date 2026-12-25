@@ -218,7 +218,7 @@ def test_scored_preview_present_with_dimensions_and_caps_at_ten_rows(st, cleaned
     qip._render_results(state)
 
     assert any("维度得分预览" in m for m in st.markdowns)
-    assert len(st.dataframes) == 1
+    assert len(st.dataframes) == 3  # 得分预览、维度覆盖汇总、逐行覆盖。
     shown = st.dataframes[0]
     assert isinstance(shown, pd.DataFrame)
     assert len(shown) == min(10, len(result.df_scored))
@@ -513,9 +513,54 @@ def test_apptest_success_state_renders_summary_log_and_download(feed_sandbox):
     ], "屏上日志区与 result.log 不同源（条数／顺序／文本任一漂）"
     assert len(at.download_button) == 1
     assert at.download_button[0].label == _DL_LABEL
-    # 存过维度 ⇒ df_scored 非空 ⇒ 预览区出，dataframe 恰两枚（上传预览 + 得分预览）
+    # 上传预览、得分预览、维度覆盖汇总、逐行覆盖。
     assert _HEAD_PREVIEW in md
-    assert len(at.dataframe) == 2
+    assert len(at.dataframe) == 4
+
+
+def test_apptest_dimension_coverage_distinguishes_absent_answers_from_valid_zero(feed_sandbox):
+    at = _aptest(feed_sandbox)
+    csv = (
+        b"Q0,Q_reverse,AnchorA,AnchorB\n"
+        b"RAW_ANSWER_NEVER_LOGGED,,1,2\n"
+        b"0,4,2,3\n"
+        b"2,,4,1\n"
+        b"3,1,1,3\n"
+    )
+    at.file_uploader[0].set_value(("coverage.csv", csv, "text/csv")).run()
+    next(widget for widget in at.number_input if widget.label == "维度数量").set_value(2).run()
+    at.text_input(key="dim_name_0").set_value("零分量表")
+    at.text_input(key="dim_items_0").set_value("Q0,Q_reverse,Q_missing")
+    at.text_input(key="dim_reverse_0").set_value("Q_reverse")
+    at.number_input(key="dim_min_0").set_value(0)
+    at.number_input(key="dim_max_0").set_value(4)
+    at.text_input(key="dim_name_1").set_value("缺列量表")
+    at.text_input(key="dim_items_1").set_value("Q_absent")
+    at.run()
+    _click(at, "保存维度配置")
+    _click(at, "执行清洗与计分")
+
+    result = at.session_state[_KEY_CLEANED]
+    scored = result.df_scored
+    assert list(scored.columns) == ["零分量表_mean", "零分量表_sum"]
+    assert scored.iloc[0].isna().all()
+    assert scored.iloc[1].tolist() == [0.0, 0.0]  # 0 和反向后的 0 是真实作答。
+    assert scored.iloc[2].tolist() == [2.0, 2.0]
+    assert scored.iloc[3].tolist() == [3.0, 6.0]
+    assert result.dimension_coverage[0].answered_count.tolist() == [0, 2, 1, 2]
+    assert result.dimension_coverage[0].missing_columns == ["Q_missing"]
+    assert result.dimension_coverage[1].answered_count.tolist() == [0] * 4
+
+    by_dimension = at.dataframe[2].value
+    assert by_dimension["应答题数"].tolist() == [3, 1]
+    assert by_dimension["文件缺列"].tolist() == ["Q_missing", "Q_absent"]
+    assert by_dimension["部分作答样本"].tolist() == [3, 0]
+    assert by_dimension["无有效作答样本"].tolist() == [1, 4]
+    by_row = at.dataframe[3].value
+    assert list(by_row["1. 零分量表"]) == ["0 / 3", "2 / 3", "1 / 3", "2 / 3"]
+    assert list(by_row["2. 缺列量表"]) == ["0 / 1"] * 4
+    assert any("总分不是完整量表总分" in value for value in _markdown(at))
+    assert "RAW_ANSWER_NEVER_LOGGED" not in export_cleaning_log(result.log)
 
 
 def test_apptest_scoreless_branch_keeps_summary_but_drops_preview(feed_sandbox):

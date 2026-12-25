@@ -61,13 +61,24 @@ def drop_constant_columns(df: pd.DataFrame, cols: List[str]) -> Tuple[pd.DataFra
     )
 
 
+def _impute(df: pd.DataFrame, cols: List[str], *, median: bool) -> pd.DataFrame:
+    result = df.copy()
+    for col in cols:
+        series = df[col]
+        if not pd.api.types.is_numeric_dtype(series) or not series.notna().any():
+            raise ValueError("请选择含有效数值的列。全空列无法计算均值或中位数。")
+        value = series.median() if median else series.mean()
+        if not np.isfinite(value):
+            raise ValueError("选中列包含无穷值，请先检查原数据。")
+        if pd.api.types.is_integer_dtype(series) and not float(value).is_integer():
+            series = series.astype("Float64")
+        result[col] = series.fillna(value)
+    return result
+
+
 def impute_mean(df: pd.DataFrame, cols: List[str]) -> Tuple[pd.DataFrame, CleaningStep]:
     before = df.shape
-    new_df = df.copy()
-    for col in cols:
-        if col in new_df.columns:
-            mean_val = pd.to_numeric(new_df[col], errors="coerce").mean()
-            new_df[col] = pd.to_numeric(new_df[col], errors="coerce").fillna(mean_val)
+    new_df = _impute(df, cols, median=False)
     return new_df, CleaningStep(
         action="impute_mean", target_cols=cols,
         before_shape=before, after_shape=new_df.shape,
@@ -77,11 +88,7 @@ def impute_mean(df: pd.DataFrame, cols: List[str]) -> Tuple[pd.DataFrame, Cleani
 
 def impute_median(df: pd.DataFrame, cols: List[str]) -> Tuple[pd.DataFrame, CleaningStep]:
     before = df.shape
-    new_df = df.copy()
-    for col in cols:
-        if col in new_df.columns:
-            med = pd.to_numeric(new_df[col], errors="coerce").median()
-            new_df[col] = pd.to_numeric(new_df[col], errors="coerce").fillna(med)
+    new_df = _impute(df, cols, median=True)
     return new_df, CleaningStep(
         action="impute_median", target_cols=cols,
         before_shape=before, after_shape=new_df.shape,
@@ -102,6 +109,8 @@ def winsorize_outliers(df: pd.DataFrame, cols: List[str], k: float = 1.5) -> Tup
         if iqr == 0:
             continue
         low, high = q1 - k * iqr, q3 + k * iqr
+        if pd.api.types.is_integer_dtype(s) and any(not float(x).is_integer() for x in (low, high)):
+            s = s.astype("Float64")
         new_df[col] = s.clip(lower=low, upper=high)
     return new_df, CleaningStep(
         action="winsorize", target_cols=cols,
@@ -198,9 +207,22 @@ def render_cleaning_wizard(df: pd.DataFrame, *, key_prefix: str = "clean") -> Tu
     current_df: pd.DataFrame = st.session_state[df_key]
     log: List[CleaningStep] = st.session_state[log_key]
 
+    def apply(candidate: pd.DataFrame, *steps: CleaningStep) -> None:
+        if candidate.empty:
+            st.warning("本次清洗会移除所有行或列，当前表格和清洗记录已保留。请缩小处理范围。")
+            return
+        st.session_state[df_key] = candidate
+        st.session_state[log_key] = [*log, *steps]
+        st.rerun()
+
     # 重新跑质量检查（每次 rerun 后基于当前 df）
     numeric_cols = current_df.select_dtypes(include=[np.number]).columns.tolist()
     report = data_quality_check(current_df, numeric_cols=numeric_cols)
+    # 质量检查把全空列与近零方差分别标记。只有至多一个非缺失值的列可作为常数列删除。
+    constant_cols = report.constant_cols + [
+        col for col in report.zero_var_cols if current_df[col].nunique() <= 1
+    ]
+    near_constant = [col for col in report.zero_var_cols if col not in constant_cols]
 
     # v2.8: 边界说明面板（缺失率高时自动展开）
     is_complex = is_complex_missing_scenario(report)
@@ -210,7 +232,7 @@ def render_cleaning_wizard(df: pd.DataFrame, *, key_prefix: str = "clean") -> Tu
     cols_summary = st.columns(4)
     cols_summary[0].metric("当前样本量", f"{current_df.shape[0]} 行")
     cols_summary[1].metric("变量数", f"{current_df.shape[1]} 列")
-    cols_summary[2].metric("总体缺失率", f"{report.missing_pct:.1f}%")
+    cols_summary[2].metric("数值列缺失率", f"{report.missing_pct:.1f}%" if numeric_cols else "—")
     cols_summary[3].metric("已执行清洗", f"{len(log)} 步")
 
     # 健康度判定
@@ -218,42 +240,42 @@ def render_cleaning_wizard(df: pd.DataFrame, *, key_prefix: str = "clean") -> Tu
         len(report.missing_cols) + len(report.zero_var_cols)
         + len(report.constant_cols) + len(report.outlier_cols)
     )
-    if issues_count == 0:
-        st.success("✅ 数据质量良好，无需清洗。可直接进入下一步分析。")
+    if not numeric_cols:
+        st.info("没有可检查的数值列。请在预览中核对分类变量的缺失与编码。")
+    elif issues_count == 0:
+        st.success("✅ 数值列未发现缺失、常数或 IQR 异常值。")
     else:
-        st.warning(f"⚠ 检测到 {issues_count} 个数据质量问题，请逐项处理（或点击「一键应用建议」）。")
+        st.warning(f"⚠ 数值列有 {issues_count} 项质量提醒，请核对后再处理。")
+    if near_constant:
+        st.caption("以下列的方差较小，仍有不同取值，将保留这些列。" + "、".join(near_constant))
 
     # ── 一键应用建议 ──
-    if issues_count > 0:
+    if constant_cols or report.missing_cols:
+        missing_critical = [c for c in report.missing_cols if c not in constant_cols]
+        retained = len(current_df) - int(current_df[missing_critical].isna().any(axis=1).sum())
+        st.caption(f"按下方按钮将移除 {len(constant_cols)} 列及 {len(current_df) - retained} 行，"
+                   f"保留 {retained} 行、{len(current_df.columns) - len(constant_cols)} 列。")
         if st.button(
-            "🪄 一键应用所有建议（保守策略：删常数列 + 列表删缺失）",
+            "🪄 删除常数列和全空列，再删除其余数值列有缺失的行",
             type="primary", width="stretch",
             key=f"{key_prefix}_auto",
         ):
             new_df = current_df
-            if report.constant_cols:
-                new_df, step = drop_constant_columns(new_df, report.constant_cols)
-                log.append(step)
-            missing_critical = [
-                c for c in report.missing_cols
-                if c in new_df.columns
-            ]
+            steps = []
+            if constant_cols:
+                new_df, step = drop_constant_columns(new_df, constant_cols)
+                steps.append(step)
             if missing_critical:
                 new_df, step = drop_rows_with_missing(new_df, missing_critical)
-                log.append(step)
-            st.session_state[df_key] = new_df
-            st.session_state[log_key] = log
-            st.rerun()
+                steps.append(step)
+            apply(new_df, *steps)
 
     # ── 逐项处理 ──
-    if report.constant_cols:
-        with st.expander(f"🚫 常数列（{len(report.constant_cols)}）— 强烈建议删除", expanded=True):
-            st.markdown(f"以下列只有一个取值，无法用于任何统计分析：**{', '.join(report.constant_cols)}**")
+    if constant_cols:
+        with st.expander(f"🚫 常数列与全空列（{len(constant_cols)}）", expanded=True):
+            st.markdown(f"以下列全空或只有一个非缺失取值：**{', '.join(constant_cols)}**")
             if st.button("删除这些列", key=f"{key_prefix}_drop_const"):
-                new_df, step = drop_constant_columns(current_df, report.constant_cols)
-                st.session_state[df_key] = new_df
-                log.append(step)
-                st.rerun()
+                apply(*drop_constant_columns(current_df, constant_cols))
 
     if report.missing_cols:
         with st.expander(f"❓ 缺失值（{len(report.missing_cols)} 列）", expanded=True):
@@ -268,23 +290,20 @@ def render_cleaning_wizard(df: pd.DataFrame, *, key_prefix: str = "clean") -> Tu
                 key=f"{key_prefix}_miss_cols",
             )
 
+            if target:
+                removed = int(current_df[target].isna().any(axis=1).sum())
+                st.caption(f"按所选列删除缺失行将移除 {removed} 行，保留 {len(current_df) - removed} 行。")
             cols = st.columns(3)
             if cols[0].button("删除含缺失的行", key=f"{key_prefix}_drop_miss",
                               disabled=not target):
-                new_df, step = drop_rows_with_missing(current_df, target)
-                st.session_state[df_key] = new_df
-                log.append(step)
-                st.rerun()
-            if cols[1].button("均值填补", key=f"{key_prefix}_imp_mean", disabled=not target):
-                new_df, step = impute_mean(current_df, target)
-                st.session_state[df_key] = new_df
-                log.append(step)
-                st.rerun()
-            if cols[2].button("中位数填补", key=f"{key_prefix}_imp_med", disabled=not target):
-                new_df, step = impute_median(current_df, target)
-                st.session_state[df_key] = new_df
-                log.append(step)
-                st.rerun()
+                apply(*drop_rows_with_missing(current_df, target))
+            try:
+                if cols[1].button("均值填补", key=f"{key_prefix}_imp_mean", disabled=not target):
+                    apply(*impute_mean(current_df, target))
+                if cols[2].button("中位数填补", key=f"{key_prefix}_imp_med", disabled=not target):
+                    apply(*impute_median(current_df, target))
+            except ValueError as exc:
+                st.warning(str(exc))
 
             st.caption(
                 "💡 选择建议：(1) 缺失 < 5% → 删除行；(2) 5-15% → 中位数填补；"
@@ -304,10 +323,7 @@ def render_cleaning_wizard(df: pd.DataFrame, *, key_prefix: str = "clean") -> Tu
             )
             if st.button("Winsorize（IQR 1.5 倍边界）", key=f"{key_prefix}_winz",
                          disabled=not target):
-                new_df, step = winsorize_outliers(current_df, target, k=1.5)
-                st.session_state[df_key] = new_df
-                log.append(step)
-                st.rerun()
+                apply(*winsorize_outliers(current_df, target, k=1.5))
 
     # ── 已执行步骤 + 撤销 ──
     if log:

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
+from src.ui.state_keys import current_frame
+
 
 @dataclass
 class NextStep:
@@ -41,10 +43,7 @@ def evaluate_project_state(session_state: dict) -> dict[str, bool]:
     """
     state: dict[str, bool] = {}
 
-    # data_loaded: 检查 uploaded_df（旧入口）或 df（新 state_keys 入口）
-    df = session_state.get("uploaded_df")
-    if df is None:
-        df = session_state.get("df")
+    df = current_frame(session_state)
     state["data_loaded"] = df is not None and (
         hasattr(df, "__len__") and len(df) > 0
     )
@@ -77,7 +76,10 @@ def evaluate_project_state(session_state: dict) -> dict[str, bool]:
     # analysis_done: 检查 analysis_output 或 analysis_history
     analysis_output = session_state.get("analysis_output")
     analysis_history = session_state.get("analysis_history", [])
-    state["analysis_done"] = analysis_output is not None or bool(analysis_history)
+    failed = isinstance(analysis_output, dict) and any(
+        isinstance(err, dict) and err.get("severity") == "error" for err in (analysis_output.get("errors") or ())
+    )
+    state["analysis_done"] = (analysis_output is not None and not failed) or bool(analysis_history)
 
     # result_cards: 检查 analysis_cards 列表
     cards = session_state.get("analysis_cards", [])

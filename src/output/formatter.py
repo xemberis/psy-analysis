@@ -3,12 +3,17 @@
 包含效应量强制检查：APA7 要求所有推断统计必须报告效应量。
 """
 
+from numbers import Real
 from typing import Dict, Any, Optional, Tuple
 
+from src.analysis.group_sample import group_p_text, group_number, group_interval
 from src.analysis.ttest import TTestResult
+from src.analysis.regression import RegressionResult
 from src.analysis.anova import ANOVAResult
 from src.analysis.correlation import CorrResult
 from src.analysis.chi_square import ChiSquareResult
+from src.analysis.advanced import AdvancedResult
+from src.output.mediation_summary import mediation_summary
 from config.settings import get_output_language
 
 
@@ -24,12 +29,16 @@ def format_result_summary(output: Dict[str, Any]) -> str:
 
     if isinstance(result, TTestResult):
         return _format_ttest(result)
+    elif isinstance(result, RegressionResult):
+        return _format_regression(result)
     elif isinstance(result, ANOVAResult):
         return _format_anova(result)
     elif isinstance(result, CorrResult):
         return _format_correlation(result)
     elif isinstance(result, ChiSquareResult):
         return _format_chi_square(result)
+    elif isinstance(result, AdvancedResult) and result.test_type == "mediation":
+        return mediation_summary(result, en=_lang() == "en")
     else:
         return _T("未知结果类型。", "Unknown result type.")
 
@@ -37,6 +46,27 @@ def format_result_summary(output: Dict[str, Any]) -> str:
 def _T(zh: str, en: str) -> str:
     """根据当前输出语言返回对应文本"""
     return zh if _lang() == "zh" else en
+
+
+def _format_regression(r: RegressionResult) -> str:
+    en = _lang() == "en"
+    labels = {
+        "linear": ("简单线性回归", "Simple linear regression"),
+        "multiple": ("多元回归", "Multiple regression"),
+        "hierarchical": ("层次回归最终模型", "Hierarchical regression, final model"),
+    }
+    method = labels.get(r.test_type, ("回归", "Regression"))[int(en)]
+    parts = [method]
+    if r.n_used is not None:
+        parts.append(f"N = {r.n_used}")
+    adjusted = "adjusted R²" if en else "调整 R²"
+    parts.extend([f"R² = {r.r_squared:.4f}", f"{adjusted} = {r.adj_r_squared:.4f}"])
+    if r.f_stat is None or r.f_p is None:
+        parts.append("F test unavailable" if en else "无法进行整体 F 检验")
+    else:
+        parts.append(f"F = {r.f_stat:.6g}")
+        parts.append("p < .001" if r.f_p < .001 else f"p = {r.f_p:.6g}")
+    return (", " if en else "，").join(parts) + ("." if en else "。")
 
 
 def _format_ttest(r: TTestResult) -> str:
@@ -49,36 +79,36 @@ def _format_ttest(r: TTestResult) -> str:
 
     if r.test_type == "independent":
         g1, g2 = r.group_stats["组别"].values[:2]
-        m1, m2 = r.group_stats["M"].values[:2]
+        m1, m2 = (group_number(v, 2) for v in r.group_stats["M"].values[:2])
         if is_en:
             return (
                 f"An independent-samples t-test{welch_note_en} revealed a {sig_en} difference "
                 f"between the {g1} group (M = {m1}) and the {g2} group (M = {m2}), "
-                f"t({r.df:.2f}) = {r.t_statistic:.3f}, p = {r.p_value:.4f}, "
+                f"t({r.df:.2f}) = {r.t_statistic:.3f}, {group_p_text(r.p_value, 4)}, "
                 f"{r.effect_size_name} = {r.effect_size:.3f}. "
-                f"Mean difference = {r.mean_diff:.3f}, 95% CI [{r.ci_lower:.3f}, {r.ci_upper:.3f}]."
+                f"Mean difference = {group_number(r.mean_diff)}, {r.confidence_label} CI {group_interval(r.ci_lower, r.ci_upper)}."
             )
         return (
             f"独立样本t检验{welch_note_zh}结果显示，{g1}组和{g2}组之间"
             f"存在{sig_zh}差异（t({r.df:.2f})={r.t_statistic:.3f}, "
-            f"p={r.p_value:.4f}, {r.effect_size_name}={r.effect_size:.3f}）。\n\n"
+            f"{group_p_text(r.p_value, 4)}, {r.effect_size_name}={r.effect_size:.3f}）。\n\n"
             f"均值：{g1}组={m1}, {g2}组={m2}, "
-            f"均值差={r.mean_diff:.3f} [95%CI: {r.ci_lower:.3f}, {r.ci_upper:.3f}]"
+            f"均值差={group_number(r.mean_diff)} {r.confidence_label} CI {group_interval(r.ci_lower, r.ci_upper)}"
         )
 
     elif r.test_type == "paired":
         if is_en:
             return (
                 f"A paired-samples t-test revealed a {sig_en} difference between pre- and post-test, "
-                f"t({r.df}) = {r.t_statistic:.3f}, p = {r.p_value:.4f}, "
+                f"t({r.df}) = {r.t_statistic:.3f}, {group_p_text(r.p_value, 4)}, "
                 f"{r.effect_size_name} = {r.effect_size:.3f}. "
-                f"Mean difference = {r.mean_diff:.3f}, 95% CI [{r.ci_lower:.3f}, {r.ci_upper:.3f}]."
+                f"Mean difference = {group_number(r.mean_diff)}, {r.confidence_label} CI {group_interval(r.ci_lower, r.ci_upper)}."
             )
         return (
             f"配对样本t检验结果显示，前后测之间存在{sig_zh}差异"
-            f"（t({r.df})={r.t_statistic:.3f}, p={r.p_value:.4f}, "
+            f"（t({r.df})={r.t_statistic:.3f}, {group_p_text(r.p_value, 4)}, "
             f"{r.effect_size_name}={r.effect_size:.3f}）。\n\n"
-            f"均值差={r.mean_diff:.3f} [95%CI: {r.ci_lower:.3f}, {r.ci_upper:.3f}]"
+            f"均值差={group_number(r.mean_diff)} {r.confidence_label} CI {group_interval(r.ci_lower, r.ci_upper)}"
         )
 
     elif r.test_type == "one_sample":
@@ -90,17 +120,17 @@ def _format_ttest(r: TTestResult) -> str:
             )
             return (
                 f"A one-sample t-test showed that the sample mean was {sig_desc} the test value, "
-                f"t({r.df}) = {r.t_statistic:.3f}, p = {r.p_value:.4f}, "
+                f"t({r.df}) = {r.t_statistic:.3f}, {group_p_text(r.p_value, 4)}, "
                 f"{r.effect_size_name} = {r.effect_size:.3f}. "
-                f"Mean difference = {r.mean_diff:.3f}, 95% CI [{r.ci_lower:.3f}, {r.ci_upper:.3f}]."
+                f"Mean difference = {group_number(r.mean_diff)}, {r.confidence_label} CI {group_interval(r.ci_lower, r.ci_upper)}."
             )
         sig_zh = "显著高于" if (r.p_value < 0.05 and r.mean_diff > 0) else \
-              ("显著低于" if (r.p_value < 0.05 and r.mean_diff < 0) else "与...无显著差异于")
+              ("显著低于" if (r.p_value < 0.05 and r.mean_diff < 0) else "与检验值的差异未达显著")
         return (
-            f"单样本t检验结果显示，样本均值{sig_zh}检验值"
-            f"（t({r.df})={r.t_statistic:.3f}, p={r.p_value:.4f}, "
+            f"单样本t检验结果显示，样本均值{sig_zh}{'检验值' if r.p_value < 0.05 else ''}"
+            f"（t({r.df})={r.t_statistic:.3f}, {group_p_text(r.p_value, 4)}, "
             f"{r.effect_size_name}={r.effect_size:.3f}）。\n\n"
-            f"均值差={r.mean_diff:.3f} [95%CI: {r.ci_lower:.3f}, {r.ci_upper:.3f}]"
+            f"均值差={group_number(r.mean_diff)} {r.confidence_label} CI {group_interval(r.ci_lower, r.ci_upper)}"
         )
 
     return ""
@@ -113,18 +143,19 @@ def _format_anova(r: ANOVAResult) -> str:
     if r.test_type == "one_way":
         f_row = r.table[r.table["来源"] == "组间"].iloc[0]
         p_val = float(f_row["p"])
+        label = "Welch " if r.is_welch else ""
         if is_en:
             sig = "significant" if p_val < 0.05 else "not significant"
             return (
-                f"A one-way ANOVA revealed a {sig} difference among groups, "
+                f"A {label}one-way ANOVA revealed a {sig} difference among groups, "
                 f"F({f_row['df']}, {r.table[r.table['来源']=='组内'].iloc[0]['df']}) "
-                f"= {f_row['F']}, p = {f_row['p']}, {r.effect_size_name} = {r.effect_size}."
+                f"= {f_row['F']}, {group_p_text(p_val, 4)}, {r.effect_size_name} = {r.effect_size}."
             )
         sig = "显著" if p_val < 0.05 else "不显著"
         return (
-            f"单因素方差分析结果显示，各组之间存在{sig}差异"
+            f"{label}单因素方差分析结果显示，各组之间存在{sig}差异"
             f"（F({f_row['df']}, {r.table[r.table['来源']=='组内'].iloc[0]['df']})"
-            f"={f_row['F']}, p={f_row['p']}, {r.effect_size_name}={r.effect_size}）。"
+            f"={f_row['F']}, {group_p_text(p_val, 4)}, {r.effect_size_name}={r.effect_size}）。"
         )
     elif r.test_type == "two_way":
         parts = []
@@ -145,14 +176,16 @@ def _format_anova(r: ANOVAResult) -> str:
 
 def _format_correlation(r: CorrResult) -> str:
     lang = _lang()
-    method = "Pearson" if r.test_type == "pearson" else "Spearman"
+    method = r.method_label(lang)
     n_vars = len(r.corr_matrix)
     if lang == "en":
         return (
-            f"{method} correlation analysis completed, analyzing {n_vars} variables. "
-            f"Significance: *p < .05, **p < .01, ***p < .001"
+            f"{method} analysis included {n_vars} variables. "
+            f"Stars use {'Holm-adjusted' if r.uses_holm else 'unadjusted'} p values "
+            "(*p < .05, **p < .01, ***p < .001)."
         )
-    return f"{method}相关分析完成，共分析{n_vars}个变量。显著性标记：*p<.05, **p<.01, ***p<.001"
+    basis = "Holm 校正后" if r.uses_holm else "未校正"
+    return f"{method}分析包含 {n_vars} 个变量，星号使用{basis}的 p 值（*p<.05, **p<.01, ***p<.001）。"
 
 
 def _format_chi_square(r: ChiSquareResult) -> str:
@@ -201,9 +234,19 @@ def check_effect_size_required(output: Dict[str, Any]) -> Tuple[bool, str]:
 
     def _is_valid_es(v):
         # A3/A4（apa7-gate-escape-scan-20260905）：NaN/非数值不是有效效应量，须拦截
-        return isinstance(v, (int, float)) and v == v and abs(v) != float("inf")
+        return isinstance(v, Real) and not isinstance(v, bool) and v == v and abs(v) != float("inf")
 
     found_attrs = []
+    if isinstance(result, CorrResult):
+        # 主对角线是自相关，不能作为实际变量对的效应量。
+        matrix = result.corr_matrix
+        if any(
+            _is_valid_es(coefficient) and abs(coefficient) <= 1
+            for i in range(len(matrix))
+            for j in range(i + 1, len(matrix.columns))
+            for coefficient in (matrix.iat[i, j],)
+        ):
+            found_attrs.append("r")
     for attr in effect_size_attrs:
         val = getattr(result, attr, None)
         if _is_valid_es(val):

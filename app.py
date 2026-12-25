@@ -2,7 +2,7 @@
 
 import sys
 import os
-import json
+import inspect as _inspect
 import time
 import io
 import html
@@ -31,8 +31,7 @@ import streamlit as st
 import pandas as pd
 
 from config.settings import TEST_NAMES_ZH, VAR_ROLE_LABELS, get_test_name
-from src.data.loader import load_data, validate_data
-from src.data.inspector import inspect_dataframe
+from src.data.loader import MAX_FILE_SIZE_MB, validate_data
 from src.utils.memory_manager import (
     render_memory_manager_ui, cleanup_literature_cache, get_system_status,
 )
@@ -42,10 +41,8 @@ from src.utils.guardrails import (
     check_sample_size, check_multiple_comparisons,
     check_variable_type_match,
 )
-from src.utils.archive_manager import (
-    archive_analysis, list_archives, list_tags, load_archive,
-    get_archive_count,
-)
+from src.utils.archive_manager import archive_analysis
+from src.ui.archive_panel import render_archive_panel, render_archive_settings
 from src.utils.env_check import (
     render_env_health_banner, render_env_status_toasts, run_startup_check,
 )
@@ -77,6 +74,9 @@ except Exception:  # noqa: BLE001
 
 from src.ui.accessibility import render_accessibility_support
 from src.ui.design_system import render_design_system
+from src.ui.workspace_chrome import (
+    render_analysis_header, render_analysis_section, render_dataset_strip, render_workspace_identity,
+)
 render_design_system()
 render_accessibility_support()
 
@@ -141,6 +141,16 @@ except Exception:
 # “开始新研究”发生在控件实例化之后；延迟到下一轮、控件创建前清理上传框。
 for _widget_key in st.session_state.pop("_pending_widget_resets", []):
     st.session_state.pop(_widget_key, None)
+    if _widget_key in ("paper_n", "paper_topic"):
+        from uuid import uuid4
+        _suffix_key = "_paper_methods_suffix" if _widget_key == "paper_n" else "_paper_form_suffix"
+        st.session_state[_suffix_key] = "_" + uuid4().hex
+    if _widget_key in ("file_uploader", "wizard_file_uploader", "workspace_loader",
+                       "methods_file_upload", "lit_file_upload"):
+        # 浏览器可在下一次交互时重新提交同键的旧文件。跨项目/载入档案后换控件实例，
+        # 否则刚恢复的数据会在首次点击导出时被原上传内容静默替换。
+        from uuid import uuid4
+        st.session_state[f"_{_widget_key}_suffix"] = "_" + uuid4().hex
 
 # ============================================================
 # 隐私声明（首次使用时弹出）—— h912-12 拆分至 src/ui/pages/privacy_gate.py（行为零变更）
@@ -172,11 +182,21 @@ start_heavy_preload_once()
 render_env_health_banner()
 
 # v3.1: 项目管理 — 确保有活跃项目（首次访问会迁移 v3.0 autosave 或新建默认项目）
-from src.ui.project_panel import ensure_active_project_on_first_visit
-ensure_active_project_on_first_visit()
+from src.ui.project_panel import ensure_active_project_on_first_visit, render_project_recovery
+from src.utils.instance_lock import ProjectLockedError
+try:
+    ensure_active_project_on_first_visit()
+except (OSError, ProjectLockedError) as exc:
+    st.error(f"项目目录暂不可用（{type(exc).__name__}），请检查目录权限或其他运行实例。")
+if not st.session_state.get("_active_project_id"):
+    render_project_recovery()
+    st.stop()
+if _project_notice := st.session_state.pop("_project_restore_notice", None):
+    st.success(_project_notice)
 
 # v3.0: 自动恢复提示（仅在首次访问 + 有 autosave 时）
-from src.utils.autosave import render_restore_prompt, trigger_autosave
+from src.utils.autosave import _drain_background_result, render_restore_prompt, trigger_autosave
+_drain_background_result(st.session_state)
 render_restore_prompt(st)
 
 
@@ -201,6 +221,16 @@ def _autosave_current_workspace(*, force: bool = False) -> bool:
         st.session_state["_autosave_last_error"] = "自动保存失败，请手动导出项目快照"
         return False
 
+_pending_table_save = st.session_state.pop("_pending_table_save", False)
+if st.session_state.pop("_pending_quick_save", False) or _pending_table_save:
+    _autosave_current_workspace(force=True)
+if _quick_notice := st.session_state.pop("_quick_archive_notice", None):
+    st.warning(_quick_notice)
+if _quick_failure := st.session_state.pop("_quick_analysis_error", None):
+    st.error(_quick_failure)
+if _column_notice := st.session_state.pop("_workspace_column_notice", None):
+    st.warning(_column_notice)
+
 # v3.0: 5 分钟引导路径（首次访问无任何数据时显示）
 from src.ui.onboarding import render_onboarding_card
 if render_onboarding_card():
@@ -211,76 +241,11 @@ if render_onboarding_card():
 # 侧边栏 — 模式选择
 # ============================================================
 with st.sidebar:
-    st.title("📊 心理学研究工具")
+    render_workspace_identity()
 
     # s1114：非诊断免责声明恢复常驻（v5.x IA 重组后 NON_DIAGNOSTIC_DISCLAIMER 一度零渲染方；
     # 研究工具合规元素，侧栏常驻使任意页可见——e2e_v52 隐私声明确权口径）。
     from src.utils.privacy_ethics import NON_DIAGNOSTIC_DISCLAIMER
-    st.caption(NON_DIAGNOSTIC_DISCLAIMER)
-
-    # ── v4.3 快捷模型选择器（一键切换 4 个预设模型）──
-    try:
-        from src.llm_gateway.quick_models import list_available_quick_models
-        _quick_models = list_available_quick_models()
-        _qm_options = [("", "📌 默认（手动设置）")] + [
-            (q["id"], q["label"] if q["available"] else f"{q['label']} ⚠️未配置")
-            for q in _quick_models
-        ]
-        _qm_ids = [o[0] for o in _qm_options]
-        _qm_labels = [o[1] for o in _qm_options]
-        _qm_current = st.session_state.get("quick_model_id", "")
-        try:
-            _qm_idx = _qm_ids.index(_qm_current)
-        except ValueError:
-            _qm_idx = 0
-        _qm_picked_label = st.selectbox(
-            "🤖 AI 模型",
-            _qm_labels,
-            index=_qm_idx,
-            key="_quick_model_picker",
-            help="选了之后所有 AI 调用都走这个模型；选「默认」则按下方「LLM 设置」里手填的走。",
-        )
-        _qm_picked_id = _qm_ids[_qm_labels.index(_qm_picked_label)]
-        if _qm_picked_id != _qm_current:
-            # v4.6: 切换模型前取消 in-flight LLM 任务，避免旧模型响应回到新模型上下文
-            for _pkey in ("_q_design_pending", "_exp_design_pending"):
-                _pending = st.session_state.get(_pkey)
-                if not _pending:
-                    continue
-                _cid = _pending.get("cancel_id")
-                if _cid is not None:
-                    try:
-                        if _pkey == "_q_design_pending":
-                            from src.questionnaire.llm_engine import (
-                                cancel_design_request as _cancel_pending_design,
-                            )
-                        else:
-                            from src.experiment_design import (
-                                cancel_design_request as _cancel_pending_design,
-                            )
-                        _cancel_pending_design(_cid)
-                    except Exception:
-                        pass
-                _fut = _pending.get("future")
-                if _fut is not None:
-                    try:
-                        _fut.cancel()
-                    except Exception:
-                        pass
-                st.session_state.pop(_pkey, None)
-            st.session_state.quick_model_id = _qm_picked_id
-            st.rerun()
-        if _qm_current:
-            _qm_meta = next((q for q in _quick_models if q["id"] == _qm_current), None)
-            if _qm_meta:
-                if _qm_meta["available"]:
-                    st.caption(f"✅ `{_qm_meta['model']}` · {_qm_meta['description']}")
-                else:
-                    st.warning("⚠️ 该模型在 `D:\\code\\.env.local` 中未配置完整 BASE_URL/API_KEY/MODEL")
-    except Exception as _qm_exc:
-        st.caption(f"⚠️ 快捷模型加载失败：{_qm_exc}")
-
-    st.divider()
 
     # ── 一键全流程开关（v3.7 改名：原「📚 本科论文模式」）──
     _pending_undergrad_mode = st.session_state.pop("_pending_undergrad_mode", None)
@@ -297,10 +262,7 @@ with st.sidebar:
     )
     if undergrad_mode != st.session_state.undergrad_mode:
         st.session_state.undergrad_mode = undergrad_mode
-        if undergrad_mode:
-            st.session_state.undergrad_path = None
-            st.session_state.undergrad_step = 0
-            st.session_state.undergrad_wizard_data = {}
+        # 切换入口保留本项目断点。新项目和“开始新研究”由会话重置统一清空。
         st.rerun()
 
     if not st.session_state.undergrad_mode:
@@ -332,57 +294,25 @@ with st.sidebar:
     st.divider()
 
     # ── 📁 项目 · 工作区（导出/导入/研究档案/清除会话）──
-    with st.expander("📁 项目 · 工作区", expanded=False):
-        from src.utils.workspace import build_workspace_snapshot, restore_workspace, FutureSchemaError
-        from datetime import datetime
-
-        st.markdown(
-            '<p style="font-size:0.8em; color:#888;">日常使用无需手动保存，autosave 会自动保留当前项目。'
-            '此处用于导出快照供备份或迁移。</p>',
-            unsafe_allow_html=True,
-        )
+    # 上传后侧栏的“下一步”提示可能改变组件顺序。等待确认的文件要始终可见。
+    _panel_key = {"key": "workspace_panel"} if "key" in _inspect.signature(st.expander).parameters else {}
+    with st.expander("📁 项目 · 工作区", expanded=st.session_state.get("workspace_loader") is not None,
+                     **_panel_key):
+        from src.utils.workspace import FutureSchemaError
+        from src.utils.workspace_transfer import WorkspaceTransferError
+        from src.ui.project_panel import import_as_project, render_project_switcher, render_snapshot_download
+        render_project_switcher()
+        st.caption("工作区自动保存。可在这里导出快照，用于备份或迁移。")
         _autosave_error = st.session_state.get("_autosave_last_error")
         _autosave_saved = st.session_state.get("_workspace_last_saved")
         if _autosave_error:
             st.warning(f"⚠️ {_autosave_error}")
+        elif st.session_state.get("_autosave_receipt") is not None:
+            st.caption("正在保存当前项目，下次操作时更新保存状态。")
         elif _autosave_saved:
-            st.caption(f"✅ 当前项目已自动保存：{_autosave_saved}")
-        st.markdown(
-            '<p style="font-size:0.75em; color:#c0392b;">⚠️ 工作区文件含原始数据，妥善保管勿分享。</p>',
-            unsafe_allow_html=True,
-        )
-
-        # v5.8 性能修复：快照（含全量 df.to_csv + base64）此前在每次 rerun
-        # 都被重算——大文件下每次点击交互都要等 1~3s。改为「点击后才生成」，
-        # 生成结果暂存 session_state，点「下载」取走。
-        if st.button("📥 导出项目快照", width="stretch",
-                     help="生成当前数据 + 分析结果 + 向导状态的备份文件（大文件需要几秒）"):
-            with st.spinner("正在打包工作区快照..."):
-                try:
-                    workspace = build_workspace_snapshot()
-                    ws_json = json.dumps(workspace, ensure_ascii=False, default=str, indent=2)
-                    st.session_state["_ws_export_json"] = ws_json
-                    st.session_state["_ws_export_ts"] = datetime.now().strftime("%Y%m%d_%H%M%S")
-                    st.session_state["_workspace_last_saved"] = workspace.get(
-                        "_saved_at", datetime.now().strftime("%Y-%m-%d %H:%M")
-                    )
-                except Exception as _ws_err:
-                    st.error(f"❌ 快照生成失败：{_ws_err}")
-
-        _ws_json = st.session_state.get("_ws_export_json")
-        if _ws_json:
-            st.download_button(
-                "💾 下载快照文件",
-                data=_ws_json,
-                file_name=f"psy_workspace_{st.session_state.get('_ws_export_ts', datetime.now().strftime('%Y%m%d_%H%M%S'))}.json",
-                mime="application/json",
-                width="stretch",
-                help="快照已生成，点击下载。",
-            )
-            if st.button("🗑 丢弃快照（释放内存）", key="_ws_export_discard"):
-                st.session_state.pop("_ws_export_json", None)
-                st.session_state.pop("_ws_export_ts", None)
-                st.rerun()
+            st.caption(f"✅ 当前项目上次保存：{_autosave_saved}")
+        render_snapshot_download()
+        snapshot_was_visible = bool(st.session_state.get("_ws_export_json"))
 
         st.markdown(
             '<p style="font-size:0.85em; font-weight:600; margin-top:8px;">📤 导入项目快照</p>',
@@ -390,86 +320,30 @@ with st.sidebar:
         )
         workspace_file = st.file_uploader(
             "选择工作区文件",
-            type=["json"],
-            key="workspace_loader",
+            type=["json", "zip"],
+            help="支持 JSON 和工作区生成的 ZIP 快照。ZIP 导入时会核对完整性，不验证作者身份。",
+            key="workspace_loader" + st.session_state.get("_workspace_loader_suffix", ""),
             label_visibility="collapsed",
         )
         if workspace_file is not None:
-            import hashlib as _hashlib
-            _workspace_cheap_identity = (
-                workspace_file.name,
-                int(getattr(workspace_file, "size", 0)),
-                str(getattr(workspace_file, "file_id", "")),
-            )
-            _workspace_handled = st.session_state.get("_workspace_import_handled")
-            if not (
-                isinstance(_workspace_handled, tuple)
-                and _workspace_handled[:3] == _workspace_cheap_identity
-            ):
-                _workspace_bytes = workspace_file.getvalue()
-                _workspace_identity = _workspace_cheap_identity + (
-                    _hashlib.sha256(_workspace_bytes).hexdigest(),
-                )
+            st.caption("将保存当前研究，再把快照导入独立的新项目。")
+            if st.button("导入为新项目", key="workspace_confirm_import", width="stretch"):
                 try:
-                    loaded = json.loads(_workspace_bytes.decode("utf-8"))
-                    restored_count = restore_workspace(loaded)
-                    st.session_state["_workspace_import_handled"] = _workspace_identity
-                    st.success(
-                        f"✅ 已恢复 {restored_count} 个数据项"
-                        f" (保存时间: {loaded.get('_saved_at', '未知')})"
-                    )
-                    mig_info = st.session_state.get("_workspace_migration_info")
-                    if mig_info:
-                        st.info(
-                            f"🔄 已自动升级旧版工作区：{mig_info['from_version']} → {mig_info['to_version']}"
-                        )
-                        st.session_state.pop("_workspace_migration_info", None)
-                    if st.session_state.get("undergrad_mode"):
-                        step = st.session_state.get("undergrad_step", 0)
-                        st.info(f"📚 已恢复本科向导模式，当前第 {step} 步。")
-                    st.rerun()
-                except FutureSchemaError as e:
-                    st.error(f"❌ {str(e)}")
-                except Exception as e:
-                    st.error(f"❌ 恢复失败: {str(e)}")
+                    name = workspace_file.name.rsplit(".", 1)[0][:60].strip() or "导入的项目"
+                    if import_as_project(workspace_file.getvalue(), name,
+                                         compressed=workspace_file.name.lower().endswith(".zip")):
+                        st.rerun()
+                except (FutureSchemaError, WorkspaceTransferError) as exc:
+                    st.error(str(exc))
+                except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError) as exc:
+                    st.error(f"快照恢复失败（{type(exc).__name__}），已保留当前研究。请检查文件及项目目录。")
 
         st.divider()
         st.markdown(
             '<p style="font-size:0.85em; font-weight:600;">🗂 我的研究档案</p>',
             unsafe_allow_html=True,
         )
-        archive_count = get_archive_count()
-        if archive_count == 0:
-            st.caption("暂无存档。完成分析后会自动保存。")
-        else:
-            st.caption(f"📦 共 {archive_count} 条存档记录")
-            tags = list_tags()
-            if tags:
-                filter_tag = st.selectbox(
-                    "按标签筛选",
-                    ["全部"] + tags,
-                    key="archive_filter_tag",
-                )
-            else:
-                filter_tag = "全部"
-            entries = list_archives(tag="" if filter_tag == "全部" else filter_tag)
-            for i, entry in enumerate(entries[:20]):
-                ts = entry.get("timestamp", "")[:16].replace("T", " ")
-                tag_badge = f" [{entry.get('tag', '')}]" if entry.get("tag") else ""
-                test_name = entry.get("test_name_zh", entry.get("test_type", ""))
-                label = f"{ts} — {test_name}{tag_badge}"
-                if st.button(label, key=f"archive_{i}_{entry['archive_id'][:8]}",
-                            width="stretch"):
-                    loaded = load_archive(entry["archive_id"])
-                    if loaded and "df" in loaded:
-                        st.session_state.df = loaded["df"]
-                        st.session_state.inspector = inspect_dataframe(loaded["df"])
-                        st.session_state.file_name = entry.get("file_name", "存档数据")
-                        st.session_state.archive_tag = entry.get("tag", "")
-                        if "params" in loaded:
-                            st.session_state._loaded_params = loaded["params"]
-                        st.success(f"✅ 已加载存档：{test_name}")
-                        st.rerun()
+        render_archive_panel()
 
         st.divider()
         # 清空前先保存当前项目，再切换到新的空白项目，避免研究资产交叉污染。
@@ -482,13 +356,10 @@ with st.sidebar:
                     from src.ui.session_reset import clear_research_session
                     from src.utils import project_manager as _pm
                     from src.utils.instance_lock import ProjectLockedError
-                    from src.utils.workspace import build_workspace_snapshot
+                    from src.ui.project_panel import save_active_workspace
 
-                    _active_id = _pm.get_active_project_id(st.session_state)
-                    if _active_id is not None:
-                        _current_snapshot = build_workspace_snapshot()
-                        if not _pm.save_workspace(_active_id, _current_snapshot):
-                            raise OSError("当前项目保存失败，请先导出项目快照")
+                    if not save_active_workspace():
+                        st.stop()
                     try:
                         _new_project = _pm.create_project(
                             f"新研究 {datetime.now().strftime('%Y-%m-%d %H%M')}"
@@ -501,7 +372,7 @@ with st.sidebar:
                     _pm.set_active_project(st.session_state, _new_project.id)
                     clear_research_session(st.session_state)
                     st.session_state["_clear_session_confirm"] = False
-                    st.session_state["_session_reset_notice"] = "已保存原项目，并进入新的空白研究。"
+                    st.session_state["_project_restore_notice"] = "已保存原项目，并进入新的空白研究。"
                     gc.collect()
                     st.rerun()
                 except Exception as _reset_err:
@@ -580,6 +451,68 @@ with st.sidebar:
 
     # ── ⚙️ 设置 · 状态（语言 / 系统状态 / LLM 调用 / 环境）──
     with st.expander("⚙️ 设置 · 状态", expanded=False):
+        # ── v4.3 快捷模型选择器（一键切换 4 个预设模型）──
+        try:
+            from src.llm_gateway.quick_models import list_available_quick_models
+            _quick_models = list_available_quick_models()
+            _qm_options = [("", "📌 默认（手动设置）")] + [
+                (q["id"], q["label"] if q["available"] else f"{q['label']} ⚠️未配置")
+                for q in _quick_models
+            ]
+            _qm_ids = [o[0] for o in _qm_options]
+            _qm_labels = [o[1] for o in _qm_options]
+            _qm_current = st.session_state.get("quick_model_id", "")
+            try:
+                _qm_idx = _qm_ids.index(_qm_current)
+            except ValueError:
+                _qm_idx = 0
+            _qm_picked_label = st.selectbox(
+                "🤖 AI 模型",
+                _qm_labels,
+                index=_qm_idx,
+                key="_quick_model_picker",
+                help="选了之后所有 AI 调用都走这个模型；选「默认」则按下方「LLM 设置」里手填的走。",
+            )
+            _qm_picked_id = _qm_ids[_qm_labels.index(_qm_picked_label)]
+            if _qm_picked_id != _qm_current:
+                # v4.6: 切换模型前取消 in-flight LLM 任务，避免旧模型响应回到新模型上下文
+                for _pkey in ("_q_design_pending", "_exp_design_pending"):
+                    _pending = st.session_state.get(_pkey)
+                    if not _pending:
+                        continue
+                    _cid = _pending.get("cancel_id")
+                    if _cid is not None:
+                        try:
+                            if _pkey == "_q_design_pending":
+                                from src.questionnaire.llm_engine import (
+                                    cancel_design_request as _cancel_pending_design,
+                                )
+                            else:
+                                from src.experiment_design import (
+                                    cancel_design_request as _cancel_pending_design,
+                                )
+                            _cancel_pending_design(_cid)
+                        except Exception:
+                            pass
+                    _fut = _pending.get("future")
+                    if _fut is not None:
+                        try:
+                            _fut.cancel()
+                        except Exception:
+                            pass
+                    st.session_state.pop(_pkey, None)
+                st.session_state.quick_model_id = _qm_picked_id
+                st.rerun()
+            if _qm_current:
+                _qm_meta = next((q for q in _quick_models if q["id"] == _qm_current), None)
+                if _qm_meta:
+                    if _qm_meta["available"]:
+                        st.caption(f"✅ `{_qm_meta['model']}` · {_qm_meta['description']}")
+                    else:
+                        st.warning("⚠️ 该模型在 `D:\\code\\.env.local` 中未配置完整 BASE_URL/API_KEY/MODEL")
+        except Exception as _qm_exc:
+            st.caption(f"⚠️ 快捷模型加载失败：{_qm_exc}")
+        st.divider()
         output_lang = st.radio(
             "📝 统计报告语言",
             ["zh", "en"],
@@ -678,7 +611,8 @@ with st.sidebar:
             st.caption("当前无可清理的缓存目录。")
 
     from src.version import APP_VERSION_LABEL
-    st.caption(f"{APP_VERSION_LABEL} · 单轨 LLM · 本地项目存储 · 云端 AI 按需调用")
+    st.caption(NON_DIAGNOSTIC_DISCLAIMER)
+    st.caption(f"{APP_VERSION_LABEL} · 本地项目存储 · 云端 AI 按需调用")
 
 # ============================================================
 # 本科论文向导模式覆盖（v3.3：路由配置表查表分发）
@@ -710,9 +644,9 @@ if st.session_state.undergrad_mode:
                     st.info(f"⏯ **上次到这里：{_label}**" + (f" · {_elapsed}" if _elapsed else ""))
                 if _bcols[1].button("跳转", key="_resume_jump", type="primary"):
                     _upstream["phase"] = _last["phase"]
-                    if _last.get("step"):
+                    if _last["phase"] == "funnel":
                         _upstream["current_stage"] = int(_last["step"])
-                    if _last["phase"] == "wizard" and _last.get("step"):
+                    if _last["phase"] == "wizard":
                         st.session_state["undergrad_step"] = int(_last["step"])
                     st.rerun()
                 if _bcols[2].button("忽略", key="_resume_dismiss"):
@@ -761,8 +695,9 @@ if mode == "📈 数据分析":
     from src.output.formatter import format_result_summary, build_apa7_report, check_effect_size_required
     from src.output.interpretation import generate_interpretation
     from src.ui.renderers import (
-        render_assumption, render_result_table, render_charts,
-        export_html, export_csv,
+        render_assumption, render_result_table, render_charts, prepare_chart_frame,
+        render_preprocessing_record, render_missingness_preflight,
+        export_html, export_csv, export_excel,
     )
     from src.data.demo_datasets import (
         generate_demo_questionnaire_data,
@@ -777,161 +712,110 @@ if mode == "📈 数据分析":
         render_assumption_failure_guidance,
         render_pii_warning,
     )
-    st.title("📈 数据分析")
-    st.caption("上传研究数据，选择分析任务，并获得可核查的统计结果与 APA7 输出。")
+    _has_df = st.session_state.df is not None
+    _analysis_heading = st.empty()
 
-    # s1114：方法推荐向导恢复挂载——v5.x IA 重组后 render_method_recommender_panel 一度
-    # 悬空零调用方（golden 流 method_recommender 入口确权的根因，同批断链还有
-    # project_status_panel / NON_DIAGNOSTIC_DISCLAIMER）。上传数据前后均可达。
-    with st.expander("🎯 不知道用什么方法？点击这里（方法推荐向导）", expanded=False):
-        from src.ui.method_recommender_panel import render_method_recommender_panel
-        render_method_recommender_panel()
+    def _refresh_analysis_heading():
+        render_analysis_header(
+            has_data=st.session_state.df is not None,
+            has_output=st.session_state.analysis_output is not None, target=_analysis_heading,
+        )
+
+    _refresh_analysis_heading()
 
     # ── 数据上传与状态信息（页面顶部，路由 stop() 前必须先渲染） ──
     # 之前在 sidebar；v3.7.x 移到主区，因为只有数据分析页才需要上传，
     # 也腾出 sidebar 空间留给工作区/语言/全局设置。
-    _has_df = st.session_state.df is not None
-    if _has_df:
-        st.markdown("##### 📁 数据上传 / 替换")
-    else:
-        st.markdown("### 📁 数据上传")
+    render_analysis_section(
+        "01", "数据上传",
+        "替换文件前可先查看当前数据。" if _has_df else "导入自己的研究数据，或者先用下方示例熟悉流程。",
+    )
+    # 兼容尚未提供单控件大小限制的 Streamlit，后端仍会检查文件大小。
+    _size_limit = {"max_upload_size": MAX_FILE_SIZE_MB} if "max_upload_size" in _inspect.signature(
+        st.file_uploader
+    ).parameters else {}
     uploaded_file = st.file_uploader(
         "拖拽文件到此处或点击上传",
-        type=["csv", "xlsx", "xls", "sav", "json", "jsonl", "docx", "md", "markdown"],
-        help="支持 CSV、Excel (.xlsx/.xls)、SPSS (.sav)、jsPsych (.json/.jsonl)、Word 表格 (.docx)、Markdown 表格 (.md) 格式",
-        key="file_uploader",
+        type=["csv", "tsv", "xlsx", "xls", "sav", "json", "jsonl", "docx", "md", "markdown"],
+        help=f"单个文件上限 {MAX_FILE_SIZE_MB} MB。支持 CSV / TSV、Excel (.xlsx/.xls)、SPSS (.sav)、jsPsych (.json/.jsonl)、Word 表格 (.docx)、Markdown 表格 (.md)",
+        key="file_uploader" + st.session_state.get("_file_uploader_suffix", ""),
         label_visibility="collapsed" if _has_df else "visible",
+        **_size_limit,
     )
 
+    from src.ui.data_upload import LARGE_FILE_MB, prepare_upload, render_import_details, upload_error_message
+    from src.ui.upload_state import commit_loaded_dataset
+
     if uploaded_file is not None:
-        from src.ui.upload_state import commit_loaded_dataset, uploaded_file_identity
-        current_name = uploaded_file.name
-        _upload_identity = uploaded_file_identity(uploaded_file)
-        if _upload_identity != st.session_state.get("_uploaded_file_identity"):
-            # 大文件列选择提示
-            _upload_size = getattr(uploaded_file, "size", None)
-            if _upload_size is None:
-                _upload_size = len(uploaded_file.getbuffer())
-            size_mb = _upload_size / (1024 * 1024)
-            usecols = None
-            _ready_to_load = True
-            if size_mb > 20:
-                st.warning(f"⚠️ 文件较大（{size_mb:.1f} MB），建议只加载分析所需的列以节省内存。")
-                try:
-                    uploaded_file.seek(0)
-                    if current_name.lower().endswith(".csv"):
-                        preview_cols = pd.read_csv(uploaded_file, nrows=0).columns.tolist()
-                    elif current_name.lower().endswith((".xlsx", ".xls")):
-                        preview_cols = pd.read_excel(uploaded_file, nrows=0).columns.tolist()
-                    else:
-                        preview_cols = []
-                    uploaded_file.seek(0)
-                    if preview_cols:
-                        selected_cols = st.multiselect(
-                            "选择需要加载的列（留空则加载全部）：",
-                            options=preview_cols,
-                            default=[],
-                            key="large_file_cols",
-                        )
-                        if selected_cols:
-                            usecols = selected_cols
-                        _ready_to_load = st.button(
-                            "加载所选列" if selected_cols else "加载全部列",
-                            key="load_large_file",
-                            type="primary",
-                        )
-                except Exception:
-                    uploaded_file.seek(0)
-            if _ready_to_load:
-                try:
-                    uploaded_file.seek(0)
-                    with st.spinner("正在加载数据..."):
-                        new_df, new_meta = load_data(uploaded_file, usecols=usecols)
-                        new_inspector = inspect_dataframe(new_df)
-                    # 全部成功后再替换，坏文件不会清掉当前有效数据。
-                    commit_loaded_dataset(
-                        st.session_state,
-                        dataframe=new_df,
-                        meta=new_meta,
-                        inspector=new_inspector,
-                        file_name=current_name,
-                        identity=_upload_identity,
+        try:
+            candidate = prepare_upload(uploaded_file)
+        except Exception as exc:
+            reason = upload_error_message(exc, uploaded_file.name)
+            st.session_state["_upload_error"] = reason
+            suffix = " 已保留当前数据和分析结果。" if _has_df else ""
+            st.error(f"❌ 数据加载失败：{reason}{suffix}")
+            on_error_display("data_load_failed", "error")
+        else:
+            if candidate is not None:
+                reloading = st.session_state.get("_uploaded_file_identity") == candidate["identity"]
+                if reloading and (st.session_state.get("meta") or {}).get("sheet_name") == candidate["meta"].get("sheet_name"):
+                    # 本轮提前 rerun 会卸载下方输入控件。只在同一文件同一工作表重新选列时带回草稿。
+                    from src.analysis.data_quality import plan_columns
+                    old_plan = st.session_state.get("plan")
+                    missing = [c for c in plan_columns(old_plan) if c not in candidate["dataframe"].columns]
+                    st.session_state["_upload_preview"]["draft"] = (
+                        st.session_state.get("request_input", ""), st.session_state.get("ttest_confidence", 0.95), missing,
                     )
-                    on_data_upload(len(new_df), len(new_df.columns), current_name.rsplit(".", 1)[-1])
+                commit_loaded_dataset(st.session_state, **candidate)
+                _refresh_analysis_heading()
+                try:
                     _autosave_current_workspace(force=True)
-                except Exception as e:
-                    st.session_state["_upload_error"] = str(e)
-                    st.error(f"❌ 数据加载失败：{e}。已保留当前数据。")
-                    on_error_display("data_load_failed", "error")
+                except Exception:
+                    st.warning("文件已导入，但工作区自动保存失败。请手动保存工作区。")
+                on_data_upload(*candidate["dataframe"].shape, uploaded_file.name.rsplit(".", 1)[-1])
+                if snapshot_was_visible or reloading or candidate["identity"][1] > LARGE_FILE_MB * 1024 * 1024:
+                    # 移除旧快照和一次性加载按钮。大表导入后立即提供重新选列入口。
+                    st.rerun()
+    else:
+        st.session_state.pop("_upload_preview", None)
+        st.session_state.pop("_upload_error", None)
 
     if not _has_df and st.session_state.df is None:
-        st.info("👆 请上传数据文件以开始分析")
-        st.caption("或者试试示例数据：")
-        demo_col1, demo_col2, demo_col3, _ = st.columns([1, 1, 1, 3])
-        _demo_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "fixtures")
-        with demo_col1:
-            if st.button("📋 问卷数据", width="stretch", help="7维度心理量表 (N=50)"):
-                _p = os.path.join(_demo_dir, "sample_survey.csv")
-                if os.path.exists(_p):
-                    _demo_df, _demo_meta = load_data(_p)
-                    st.session_state.df = _demo_df
-                    st.session_state.meta = _demo_meta
-                    st.session_state.inspector = inspect_dataframe(_demo_df)
-                    st.session_state.file_name = "sample_survey.csv"
-                    st.rerun()
-        with demo_col2:
-            if st.button("📊 t 检验数据", width="stretch", help="两组对比数据"):
-                _p = os.path.join(_demo_dir, "sample_ttest.csv")
-                if os.path.exists(_p):
-                    _demo_df, _demo_meta = load_data(_p)
-                    st.session_state.df = _demo_df
-                    st.session_state.meta = _demo_meta
-                    st.session_state.inspector = inspect_dataframe(_demo_df)
-                    st.session_state.file_name = "sample_ttest.csv"
-                    st.rerun()
-        with demo_col3:
-            if st.button("🔬 方差分析数据", width="stretch", help="多组对比数据"):
-                _p = os.path.join(_demo_dir, "sample_anova.csv")
-                if os.path.exists(_p):
-                    _demo_df, _demo_meta = load_data(_p)
-                    st.session_state.df = _demo_df
-                    st.session_state.meta = _demo_meta
-                    st.session_state.inspector = inspect_dataframe(_demo_df)
-                    st.session_state.file_name = "sample_anova.csv"
+        st.caption("还没有数据？以下示例为内置练习数据。")
+        from src.ui.data_upload import prepare_practice_table
+
+        _practice_tables = [
+            ("📋 问卷数据", "sample_survey.csv", "问卷练习数据"),
+            ("📊 t 检验数据", "sample_ttest.csv", "两组对比数据"),
+            ("🔬 方差分析数据", "sample_anova.csv", "多组对比数据"),
+        ]
+        for _col, (_label, _name, _description) in zip(st.columns(3), _practice_tables):
+            if _col.button(_label, width="stretch", help=_description, key=f"practice_{_name}"):
+                try:
+                    candidate = prepare_practice_table(_name)
+                except Exception as exc:
+                    st.error(f"无法载入示例。{upload_error_message(exc, _name)}")
+                else:
+                    commit_loaded_dataset(st.session_state, **candidate)
+                    st.session_state["_pending_table_save"] = True
                     st.rerun()
 
     if st.session_state.df is not None:
         df = st.session_state.df
-        meta = st.session_state.meta
+        meta = st.session_state.meta or {}
         inspector = st.session_state.inspector
 
         # ── 数据状态条 ──
         n_rows = df.shape[0] if hasattr(df, "shape") else len(df)
-        n_cols = meta.get('col_count', df.shape[1])
-        status_cols = st.columns([4, 2, 1])
-        with status_cols[0]:
-            st.success(f"✅ 已加载：{st.session_state.file_name}")
-        with status_cols[1]:
-            st.caption(
-                f"格式：{meta.get('source_type', '?').upper()} | "
-                f"N={n_rows} | 列数：{n_cols}"
-            )
-        with status_cols[2]:
-            if n_rows < 30:
-                st.markdown(
-                    '<span style="color:#f39c12; font-size:0.85em;">⚠️ 小样本 (N&lt;30)</span>',
-                    unsafe_allow_html=True,
-                )
-            elif n_rows < 50:
-                st.markdown(
-                    '<span style="color:#3498db; font-size:0.85em;">ℹ️ 中等样本 (N&lt;50)</span>',
-                    unsafe_allow_html=True,
-                )
-            else:
-                st.markdown(
-                    '<span style="color:#27ae60; font-size:0.85em;">✅ 大样本 (N≥50)</span>',
-                    unsafe_allow_html=True,
-                )
+        render_dataset_strip(
+            st.session_state.file_name, str(meta.get("source_type") or "").upper(),
+            n_rows, df.shape[1],
+        )
+        render_import_details(meta, df)
+        if meta.get("source_type") == "存档" and st.session_state.get("_loaded_params"):
+            with st.expander("核对归档时的分析设置", expanded=True):
+                render_archive_settings(st.session_state["_loaded_params"])
+                st.caption("以上为原档案记录。新分析请在下方重新指定方法和变量。")
 
         # ── 数据细节（折叠） ──
         info_cols = st.columns(2)
@@ -946,8 +830,11 @@ if mode == "📈 数据分析":
                     st.text(f"[{type_label}] {col} (唯一值: {info.get('n_unique', '?')}{missing_info})")
 
         issues = validate_data(df)
-        for issue in issues:
+        for issue in issues[:3]:
             st.warning(issue)
+        if len(issues) > 3:
+            with st.expander(f"查看其余 {len(issues) - 3} 条数据检查提示"):
+                st.text("\n".join(issues[3:]))
 
         render_pii_warning(df)
 
@@ -970,7 +857,12 @@ if mode == "📈 数据分析":
         if not has_plotly:
             st.caption("⚠️ 未检测到 Plotly，交互式图表已禁用。")
 
-    st.divider()
+    if not _has_df and st.session_state.df is not None:
+        _refresh_analysis_heading()
+    # Keep the method recommender reachable before either quick-entry branch stops rendering.
+    with st.expander("🎯 不知道用什么方法？点击这里（方法推荐向导）", expanded=False):
+        from src.ui.method_recommender_panel import render_method_recommender_panel
+        render_method_recommender_panel()
 
     # ── 快捷入口路由（上传组件已渲染，此时 stop 不会切断上传入口）──
     quick_entry = st.session_state.get("quick_entry")
@@ -986,7 +878,7 @@ if mode == "📈 数据分析":
         st.stop()
 
     # ── 方法选择助手 ──
-    with st.expander("🎯 不知道用什么方法？点击这里", expanded=False):
+    with st.expander("按研究目的查找方法", expanded=False):
         st.markdown("#### 根据你的研究目的选择")
         helper_q1 = st.selectbox(
             "你的研究目的是什么？",
@@ -1050,33 +942,88 @@ if mode == "📈 数据分析":
             f"使用{_recipe.method_zh}分析；请在这里补充因变量、自变量或分组变量的列名"
         )
     _prefill_text = st.session_state.pop("_recipe_prefill_text", "")
+    _upload_draft = st.session_state.get("_upload_preview", {}).pop("draft", None)
+    if _prefill_text:
+        st.session_state["request_input"] = _prefill_text
+    elif _upload_draft:
+        _text, _level, _missing = _upload_draft
+        st.session_state["request_input"] = "" if _missing else _text
+        if _missing:
+            st.warning("新表缺少上次分析使用的变量，请重新指定分析需求。")
+            st.text("已移除的变量 · " + "、".join(map(str, _missing)))
+        elif _text:
+            st.caption("已保留同一工作表的分析需求，尚未重新运行。请核对变量和导入范围。")
+    elif "request_input" not in st.session_state:
+        st.session_state["request_input"] = getattr(st.session_state.get("plan"), "raw_request", "")
 
-    col1, col2 = st.columns([3, 1])
-    with col1:
+    def _invalidate_prepared_snapshot():
+        # 下载区在本轮分析之前渲染，在按钮回调中清掉上次准备的旧文件。
+        st.session_state.pop("_ws_export_json", None)
+        st.session_state.pop("_ws_export_ts", None)
+
+    _ttest_methods = ("independent_ttest", "paired_ttest", "one_sample_ttest")
+    _previous_plan = st.session_state.get("plan")
+    _previous_ttest = getattr(_previous_plan, "test_type", None) in _ttest_methods
+    _previous_level = _previous_plan.confidence_level if _previous_ttest else (_upload_draft[1] if _upload_draft else 0.95)
+    _levels = sorted({0.90, 0.95, 0.99, _previous_level})
+
+    def _restore_settings(text, level):
+        st.session_state["request_input"] = text
+        if level is not None:
+            st.session_state["ttest_confidence"] = level
+
+    render_analysis_section("02", "设置分析", "写清想回答的问题，尽量使用数据中实际的列名。")
+    with st.container(border=True, key="psy_analysis_input"):
         request = st.text_area(
             "请输入您的分析需求：",
-            value=_prefill_text,
             placeholder='例如："比较男女生在焦虑量表得分上的差异"\n'
                         '"分析焦虑得分与抑郁得分的相关性"\n'
                         '"比较三个年级在学业成绩上是否存在差异"',
             height=100,
             key="request_input",
         )
-    with col2:
-        st.markdown("<br>", unsafe_allow_html=True)
-        analyze_btn = st.button("🔍 开始分析", type="primary", width="stretch")
-        clear_btn = st.button("🗑 清空分析结果", width="stretch")
+        with st.expander("t 检验区间设置"):
+            confidence = st.radio(
+                "t 检验置信水平", _levels, index=_levels.index(_previous_level),
+                format_func=lambda value: f"{value * 100:.10g}%", key="ttest_confidence", horizontal=True,
+                help="用于独立样本、配对和单样本 t 检验的均值差与效应量区间。显著性判定阈值不变。",
+            )
+        action_col, preview_col, clear_col = st.columns(3)
+        with action_col:
+            analyze_btn = st.button("🔍 开始分析", type="primary", width="stretch",
+                                    on_click=_invalidate_prepared_snapshot)
+        with preview_col:
+            preview_btn = st.button("预览缺失影响", key="preview_missing_rows", width="stretch")
+        with clear_col:
+            clear_btn = st.button("🗑 清空分析结果", width="stretch", on_click=_invalidate_prepared_snapshot)
+        if preview_btn:
+            preview_columns = None
+            if request.strip():
+                preview_plan = resolve_intent(st.session_state.df, request, col_info=st.session_state.inspector)
+                from src.analysis.data_quality import plan_columns
+                preview_columns = plan_columns(preview_plan)
+                if preview_columns:
+                    st.text("当前识别的变量为 " + "、".join(map(str, preview_columns)))
+            render_missingness_preflight(st.session_state.df, preview_columns)
 
     if clear_btn:
+        from src.ui.analysis_state import detach_wizard_output
+        detach_wizard_output(st.session_state)
         st.session_state.analysis_output = None
         st.session_state.plan = None
+        st.session_state.pop("_analysis_cache_key", None)
+        st.session_state.pop("_confirmed_multi_run", None)
+        _autosave_current_workspace(force=True)
         st.rerun()
 
     # 分析执行（含防呆检查）
-    if analyze_btn and st.session_state.df is not None and request.strip():
+    # 嵌套按钮点击时「开始分析」已复位。仅消费一次针对同一数据、需求和历史的确认。
+    _confirmed_multi_run = st.session_state.pop("_confirmed_multi_run", None)
+    if (analyze_btn or _confirmed_multi_run) and st.session_state.df is not None and request.strip():
         with st.spinner("正在解析分析需求..."):
             plan = resolve_intent(st.session_state.df, request, col_info=st.session_state.inspector)
-            st.session_state.plan = plan
+            if plan.test_type in _ttest_methods:
+                plan.confidence_level = confidence
 
         if plan.ambiguity_score > 0.5 and plan.suggested_followups:
             st.warning("⚠ 分析需求不够明确，请确认以下解析结果：")
@@ -1109,79 +1056,85 @@ if mode == "📈 数据分析":
             st.warning(f"{sample_check.title}\n\n{sample_check.message}")
 
         # ── 防呆检查3: 多重比较拦截 ──
+        from src.analysis.fingerprint import analysis_cache_key
+        _cache_key = analysis_cache_key(st.session_state.df, plan)
+        _request_key = (_cache_key, request, repr(st.session_state.analysis_history[-10:]))
+        if _confirmed_multi_run and _confirmed_multi_run != _request_key:
+            st.warning("数据、需求或分析记录已经改变。请重新核对后点击「开始分析」。")
+            st.stop()
         multi_check = check_multiple_comparisons(
             st.session_state.analysis_history,
             plan.test_type,
             list(plan.dependent_vars) if hasattr(plan, "dependent_vars") else [],
         )
-        if not multi_check.passed:
+        if not multi_check.passed and not _confirmed_multi_run:
             st.error(f"{multi_check.title}\n\n{multi_check.message}")
             col_switch, col_ignore = st.columns(2)
             with col_switch:
-                if st.button(f"🔄 切换为 {multi_check.suggested_test_name}", type="primary"):
-                    new_request = f"使用{multi_check.suggested_test_name}"
-                    if hasattr(plan, "dependent_vars") and plan.dependent_vars:
-                        new_request += f"分析{'、'.join(plan.dependent_vars)}"
-                    st.info(f"请在分析需求框中输入：**{new_request}**")
-                    st.stop()
+                new_request = f"使用{multi_check.suggested_test_name}分析{'、'.join(plan.dependent_vars)}"
+                if plan.independent_vars:
+                    new_request += f"，分组变量为{'、'.join(plan.independent_vars)}"
+                st.button(
+                    f"🔄 切换为 {multi_check.suggested_test_name}", type="primary", key="switch_multi_method",
+                    on_click=st.session_state.__setitem__, args=("request_input", new_request),
+                )
             with col_ignore:
-                if st.button("▶️ 仍然运行（我了解风险）"):
-                    st.warning("已忽略多重比较警告，继续运行。请务必在论文中报告 Bonferroni 校正结果。")
-                    # 继续执行（跳出 if 块，继续下方代码）
-                    pass
-                else:
-                    st.stop()
+                st.button(
+                    "▶️ 仍然运行（我了解风险）", key="confirm_multi_run", disabled=not _cache_key,
+                    on_click=st.session_state.__setitem__, args=("_confirmed_multi_run", _request_key),
+                )
+            st.stop()
+        if _confirmed_multi_run:
+            st.warning("本次按原设置继续运行，未自动添加多重比较校正。")
 
         # Cache key: data content hash + plan repr。每次真正点击分析时重算内容哈希；
         # 不能用对象 id 代替内容版本，因为清洗器可能原地修改 DataFrame。
-        import hashlib
-        _df_obj = st.session_state.df
-        _df_content_hash = hashlib.md5(
-            pd.util.hash_pandas_object(_df_obj).values.tobytes()
-        ).hexdigest()
-        _cache_key = hashlib.md5(
-            f"{_df_content_hash}|{plan}".encode()
-        ).hexdigest()
         _prev_cache = st.session_state.get("_analysis_cache_key")
-        if _prev_cache == _cache_key and st.session_state.get("analysis_output") is not None:
+        _previous_output = st.session_state.get("analysis_output") or {}
+        if (_cache_key and _prev_cache == _cache_key and not _previous_output.get("_workspace_summary")
+                and _previous_output.get("_cache_key") == _cache_key):
             output = st.session_state.analysis_output
+            st.session_state.plan = output.get("plan") or plan
             st.toast("命中缓存，跳过重复计算", icon="⚡")
         else:
+            from src.ui.analysis_state import apply_free_analysis
             with st.spinner("正在执行统计分析..."):
                 with AnalysisTimer(plan.test_type):
                     output = run_analysis(st.session_state.df, plan)
-                st.session_state.analysis_output = output
-                st.session_state["_analysis_cache_key"] = _cache_key
+                failed = any(err.get("severity") == "error" for err in output.get("errors", []))
+                if apply_free_analysis(st.session_state, plan, output):
+                    st.session_state["_analysis_cache_key"] = None if failed else _cache_key
+                    if not failed and _cache_key:
+                        output["_cache_key"] = _cache_key
+                else:
+                    for err in output.get("errors", []):
+                        if err.get("severity") == "error":
+                            st.error(err["message"])
+                    st.info("本次分析未完成。已保留上次成功的分析设置、结果和下载。")
 
             # ── 行为感知：记录分析历史（非向导模式） ──
-            if not st.session_state.undergrad_mode:
+            if not failed and not st.session_state.undergrad_mode:
                 history_entry = {
                     "test_type": plan.test_type,
                     "dv": list(plan.dependent_vars) if hasattr(plan, "dependent_vars") else [],
                     "iv": list(plan.independent_vars) if hasattr(plan, "independent_vars") else [],
                 }
-                st.session_state.analysis_history.append(history_entry)
+                st.session_state.analysis_history = [*st.session_state.analysis_history, history_entry]
 
-            _autosave_current_workspace(force=True)
-
-            # ── 自动归档 ──
-            try:
-                tag = st.session_state.get("archive_tag", "")
-                report_md = build_apa7_report(output)
-                params = {
-                    "test_type": plan.test_type,
-                    "test_name_zh": output.get("test_name_zh", ""),
-                    "dependent_vars": plan.dependent_vars if hasattr(plan, "dependent_vars") else [],
-                    "independent_vars": plan.independent_vars if hasattr(plan, "independent_vars") else [],
-                    "confidence_level": plan.confidence_level if hasattr(plan, "confidence_level") else 0.95,
-                }
-                arch_result = archive_analysis(
-                    st.session_state.df, output, report_md, params,
-                    tag=tag, file_name=st.session_state.get("file_name", ""),
-                )
-                st.toast(f"📁 已自动存档: {arch_result['archive_id'][:8]}...", icon="📁")
-            except Exception:
-                pass  # 存档失败不阻断分析
+            if not failed:
+                _autosave_current_workspace(force=True)
+                try:
+                    tag = st.session_state.get("archive_tag", "")
+                    report_md = build_apa7_report(output)
+                    from src.analysis.runner import analysis_record_settings
+                    params = analysis_record_settings(output)
+                    arch_result = archive_analysis(
+                        st.session_state.df, output, report_md, params,
+                        tag=tag, file_name=st.session_state.get("file_name", ""),
+                    )
+                    st.toast(f"📁 已自动存档: {arch_result['archive_id'][:8]}...", icon="📁")
+                except Exception:
+                    st.warning("本次结果已生成，但自动归档失败。请下载结果或手动保存工作区。")
     elif analyze_btn and st.session_state.df is None:
         st.error("请先上传数据文件！")
     elif analyze_btn and not request.strip():
@@ -1189,14 +1142,23 @@ if mode == "📈 数据分析":
 
     # 分析计划。恢复旧工作区时可能只有结果而缺少计划，保持 plan 明确定义。
     plan = st.session_state.get("plan")
-    if plan is not None:
+    _saved_request = getattr(plan, "raw_request", "")
+    _level_changed = getattr(plan, "test_type", None) in _ttest_methods and plan.confidence_level != confidence
+    if (plan is not None and (_saved_request != request.strip() or _level_changed)
+            and st.session_state.analysis_output is not None and hasattr(plan, "test_type")):
+        _change = "置信水平" if _level_changed else "分析需求"
+        st.warning(f"{_change}已修改，尚未重新运行。下方计划、结果和下载仍对应上次分析。")
+        st.text(f"上次分析需求 {_saved_request}" if _saved_request else "上次分析使用了界面选定的变量，请核对下方计划。")
+        st.button("恢复上次分析需求", key="restore_analysis_request",
+                  on_click=_restore_settings, args=(_saved_request, plan.confidence_level if _level_changed else None))
+    if plan is not None and hasattr(plan, "test_type"):
         test_name = get_test_name(plan.test_type)
         with st.expander(f"📋 分析计划：{test_name}", expanded=True):
             cols = st.columns(4)
             cols[0].metric("检验方法", test_name)
             cols[1].metric("因变量", ", ".join(plan.dependent_vars) if plan.dependent_vars else "自动选择")
             cols[2].metric("自变量/分组", ", ".join(plan.independent_vars) if plan.independent_vars else "自动选择")
-            cols[3].metric("置信度", f"{plan.confidence_level:.0%}")
+            cols[3].metric("计划置信水平", f"{plan.confidence_level * 100:.10g}%")
             if plan.parsed_keywords:
                 st.caption(f"识别关键词：{'、'.join(plan.parsed_keywords)}")
             if plan.ambiguity_score > 0.4:
@@ -1211,23 +1173,42 @@ if mode == "📈 数据分析":
         output = st.session_state.analysis_output
         df = st.session_state.df
 
-        st.divider()
+        _refresh_analysis_heading()
+        render_analysis_section("03", "结果与检查", "先核对关键统计量，再查看假设、图表和导出选项。")
+        render_preprocessing_record(output)
 
         for err in output.get("errors", []):
             if err["severity"] == "error":
                 st.error(f"❌ {err['message']}")
             else:
                 st.warning(f"⚠ {err['message']}")
+        if any(err.get("severity") == "error" for err in output.get("errors", [])):
+            st.info("本次分析未完成。请根据提示修正数据或分析设置后重新运行。")
+            st.stop()
+
+        if output.get("_workspace_summary"):
+            from src.ui.renderers import render_saved_analysis
+            render_saved_analysis(output)
+            st.stop()
+
+        result = output.get("result")
+        if result is not None:
+            with st.container(border=True, key="psy_results_card"):
+                st.subheader(output.get("test_name_zh", "分析结果"))
+                summary = format_result_summary(output)
+                if summary:
+                    st.text(summary)
+                render_result_table(result)
 
         # ── 行为感知：多次t检验检测（非向导模式） ──
         if not st.session_state.undergrad_mode:
             history = st.session_state.analysis_history
             recent_ttests = [
                 h for h in history[-6:]
-                if h["test_type"] in ("independent_ttest", "mann_whitney")
+                if isinstance(h, dict) and h.get("test_type") in ("independent_ttest", "mann_whitney")
             ]
             if len(recent_ttests) >= 3:
-                all_dvs = [tuple(h["dv"]) for h in recent_ttests]
+                all_dvs = [tuple(h.get("dv", [])) for h in recent_ttests]
                 if len(set(all_dvs)) <= 2:
                     st.markdown("""
                     <div class="error-box">
@@ -1255,7 +1236,9 @@ if mode == "📈 数据分析":
                     vals = cm.values
                 else:
                     vals = cm
-                high_corr = (abs(vals) > 0.5).sum() > 1
+                # 主对角线恒为自身相关，不能触发变量间的关联提示。
+                import numpy as np
+                high_corr = np.any(np.triu(np.abs(vals) > 0.5, k=1))
                 n_vars = cm.shape[0] if hasattr(cm, "shape") else len(vals)
                 if high_corr and n_vars >= 3:
                     st.markdown("""
@@ -1473,18 +1456,14 @@ if mode == "📈 数据分析":
                     for alt in reasoning.alternatives:
                         st.markdown(f"- {alt}")
 
-        result = output.get("result")
-        if result is not None:
-            st.subheader(f"📈 {output.get('test_name_zh', '分析结果')}")
-            summary = format_result_summary(output)
-            if summary:
-                st.info(summary)
-            render_result_table(result)
-
         charts_data = output.get("charts_data", {})
         if charts_data:
             st.subheader("📉 可视化图表")
-            render_charts(charts_data, df)
+            plotted = prepare_chart_frame(df, output)
+            if plotted is not None:
+                render_charts(charts_data, plotted, ctx={
+                    key: output.get(key) for key in ("snapshot_id", "test_type", "test_name_zh")
+                })
 
         # v4.8.1: 统计结果卡（APA 文本 + 效应量 + 通俗解释）
         try:
@@ -1500,6 +1479,7 @@ if mode == "📈 数据分析":
         # ── 档案标签输入 ──
         st.divider()
         st.subheader("📁 研究归档")
+        st.caption("本次分析已按运行时的标签尝试归档。在这里修改的标签用于后续分析。")
         col_tag1, col_tag2 = st.columns([3, 1])
         with col_tag1:
             tag_input = st.text_input(
@@ -1511,7 +1491,7 @@ if mode == "📈 数据分析":
             st.session_state.archive_tag = tag_input
 
         st.divider()
-        col_exp1, col_exp2, col_exp3, col_exp4 = st.columns(4)
+        col_exp1, col_exp2, col_excel, col_exp3, col_exp4 = st.columns(5)
         with col_exp1:
             if st.button("📥 导出报告 (HTML)", width="stretch"):
                 # 效应量检查
@@ -1523,6 +1503,9 @@ if mode == "📈 数据分析":
         with col_exp2:
             if st.button("📄 导出数据 (CSV)", width="stretch"):
                 export_csv(output)
+        with col_excel:
+            if st.button("导出 Excel 工作簿", width="stretch"):
+                export_excel(output)
         with col_exp3:
             if st.button("💾 保存快照", width="stretch"):
                 try:
@@ -2356,6 +2339,14 @@ elif mode == "📝 论文写作":
                 st.divider()
                 if render_export_gate(st.session_state):
                     render_export_panel(_bundle)
+            elif st.session_state.paper_engine.state.generated_sections:
+                from src.ui.paper_actions import render_draft_download, render_draft_preview
+                _engine = st.session_state.paper_engine
+                st.subheader("写作页初稿")
+                if _engine.state.draft_outdated:
+                    st.warning("写作资料已修改，当前展示的是上次生成的初稿。")
+                render_draft_download(st, _engine, panel=True)
+                render_draft_preview(st, _engine.assemble_manuscript())
             else:
                 st.info("暂无论文草稿。请先在「写作」标签页中生成论文内容。")
         except Exception as _paper_prev_err:

@@ -114,18 +114,14 @@ def test_dimension_scores_partial_missing_averages_over_survivors():
     assert list(scored.columns) == ["焦虑_mean", "焦虑_sum"]  # 没有任何有效题数列
 
 
-def test_dimension_scores_all_missing_row_gives_nan_mean_but_zero_sum():
-    """现网实况（钉）：整行缺失 ⇒ mean 是 NaN（正确），但 sum 是 **0.0**（与"真考了最低分"同形）。
-
-    0.0 在 1-5 尺上比最小可能分还小，属"看起来是一格"的假值；
-    本用例钉现状，修复（sum 也应 NaN 或带有效题数）后应转红。
-    """
+def test_dimension_scores_all_missing_row_has_no_mean_or_sum():
+    """没有可计分的作答时，均分和总分都为空，不能把缺失写成 0。"""
 
     df = pd.DataFrame({"Q1": [np.nan], "Q2": [np.nan]})
     dims = [ScaleDimension(name="抑郁", items=["Q1", "Q2"])]
     scored = compute_dimension_scores(df, dims)
     assert math.isnan(scored["抑郁_mean"].iloc[0])
-    assert scored["抑郁_sum"].iloc[0] == 0.0
+    assert math.isnan(scored["抑郁_sum"].iloc[0])
 
 
 @pytest.mark.parametrize(

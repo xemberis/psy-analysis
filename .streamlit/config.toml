@@ -13,8 +13,8 @@ fileWatcherType = "none"
 
 [theme]
 base = "light"
-primaryColor = "#1F5B83"
-backgroundColor = "#F7F8FA"
+primaryColor = "#176653"
+backgroundColor = "#F3F6F5"
 secondaryBackgroundColor = "#F1F4F7"
 textColor = "#172033"
 font = "sans-serif"

@@ -6,6 +6,7 @@ import numpy as np
 from scipy import stats
 from dataclasses import dataclass
 from typing import List, Optional
+from .group_sample import finite_measurement, grouped_sample
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +21,20 @@ class CorrResult:
     ci_low_matrix: Optional[pd.DataFrame] = None  # Fisher-z CI 下限矩阵
     ci_high_matrix: Optional[pd.DataFrame] = None  # Fisher-z CI 上限矩阵
 
+    @property
+    def uses_holm(self) -> bool:
+        return self.test_type in {"pearson", "spearman", "partial_pearson", "partial_spearman"}
 
+    def method_label(self, lang="zh") -> str:
+        labels = {
+            "pearson": ("Pearson 相关", "Pearson correlation"),
+            "spearman": ("Spearman 等级相关", "Spearman rank correlation"),
+            "partial_pearson": ("Pearson 偏相关", "Partial Pearson correlation"),
+            "partial_spearman": ("Spearman 偏相关", "Partial Spearman correlation"),
+            "point_biserial": ("点二列相关", "Point-biserial correlation"),
+        }
+        zh, en = labels.get(self.test_type, ("相关", "Correlation"))
+        return en if lang == "en" else zh
 
 
 def _stars(p: float) -> str:
@@ -73,6 +87,10 @@ def correlation_matrix(
     计算相关矩阵。
     method: "pearson" 或 "spearman"
     """
+    if method not in ("pearson", "spearman"):
+        raise ValueError("相关方法必须是 pearson 或 spearman。")
+    if len(set(columns)) != len(columns):
+        raise ValueError("相关分析的变量不可重复。")
     # 只保留数值列
     valid_cols = []
     for col in columns:
@@ -86,15 +104,16 @@ def correlation_matrix(
     if len(valid_cols) < 2:
         raise ValueError("至少需要2个数值型变量进行相关分析。")
 
-    data = df[valid_cols].apply(pd.to_numeric, errors="coerce")
+    data = df[valid_cols].apply(finite_measurement)
     n = len(valid_cols)
 
     corr_arr = np.zeros((n, n))
     p_arr = np.ones((n, n))
     n_arr = np.zeros((n, n))
 
+    # 每个变量对只计算一次，保留成对删除时各自的有效 N。
     for i in range(n):
-        for j in range(n):
+        for j in range(i, n):
             if i == j:
                 corr_arr[i, j] = 1.0
                 p_arr[i, j] = 0.0
@@ -106,7 +125,7 @@ def correlation_matrix(
                 x_clean, y_clean = x[mask], y[mask]
                 n_arr[i, j] = len(x_clean)
 
-                if len(x_clean) < 3:
+                if len(x_clean) < 3 or x_clean.nunique() < 2 or y_clean.nunique() < 2:
                     corr_arr[i, j] = np.nan
                     p_arr[i, j] = np.nan
                 elif method == "pearson":
@@ -117,6 +136,9 @@ def correlation_matrix(
                     r, p = stats.spearmanr(x_clean, y_clean)
                     corr_arr[i, j] = r
                     p_arr[i, j] = p
+                corr_arr[j, i] = corr_arr[i, j]
+                p_arr[j, i] = p_arr[i, j]
+                n_arr[j, i] = n_arr[i, j]
 
     corr_df = pd.DataFrame(corr_arr, index=valid_cols, columns=valid_cols)
     p_df = pd.DataFrame(p_arr, index=valid_cols, columns=valid_cols)
@@ -136,7 +158,7 @@ def correlation_matrix(
     # Fisher-z CI for each cell（Phase 1.3 补缺口）
     from .effect_size_ci import correlation_matrix_ci
     ci_low_df, ci_high_df = correlation_matrix_ci(
-        corr_matrix_rounded, n_df, confidence=0.95
+        corr_df, n_df, confidence=0.95
     )
 
     return CorrResult(
@@ -148,6 +170,24 @@ def correlation_matrix(
         ci_low_matrix=ci_low_df,
         ci_high_matrix=ci_high_df,
     )
+
+
+def _residual_partial(values, i, j):
+    """用中心化后的残差计算偏相关，避免伪逆把完全相关的符号反转。"""
+    controls = np.delete(values, [i, j], axis=1)
+    targets = values[:, [i, j]]
+    coefficients, _, rank, _ = np.linalg.lstsq(controls, targets, rcond=None)
+    if rank < controls.shape[1]:
+        return np.nan, np.nan
+    residuals = targets - controls @ coefficients
+    tolerance = np.finfo(float).eps * max(values.shape) * np.linalg.norm(values)
+    if (np.linalg.norm(residuals, axis=0) <= tolerance).any():
+        return np.nan, np.nan
+    r = stats.pearsonr(*residuals.T).statistic
+    if abs(r) == 1:
+        return r, 0.0
+    df = len(values) - rank - 2
+    return r, 2 * stats.t.sf(abs(r) * np.sqrt(df / (1 - r**2)), df)
 
 
 def partial_correlation(
@@ -162,15 +202,32 @@ def partial_correlation(
     """
     import pingouin as pg
 
-    data = df[columns].apply(pd.to_numeric, errors="coerce").dropna()
+    if method not in ("pearson", "spearman"):
+        raise ValueError("偏相关方法必须是 pearson 或 spearman。")
+    if len(columns) < 2 or len(set(columns)) != len(columns):
+        raise ValueError("偏相关需要至少两个不重复的变量。")
+    data = df[columns].apply(finite_measurement).dropna()
     n_vars = len(columns)
+    # 每对均控制其余列，检验自由度统一为 n - (k - 2) - 2。
+    testable = len(data) > n_vars
+    residual_input = None
+    if testable and n_vars > 2:
+        scores = data.rank() if method == "spearman" else data
+        # 先移除基准值，避免浮点常数列减均值后残留舍入误差。
+        shifted = scores - scores.iloc[0]
+        centered = (shifted - shifted.mean()).to_numpy()
+        scale = np.linalg.norm(centered, axis=0)
+        standardized = centered / np.where(scale > 0, scale, 1)
+        # df=1 时检验仍有效，但 Pingouin 同时计算的 Fisher 区间会除以零。
+        if len(data) == n_vars + 1 or np.linalg.matrix_rank(standardized.T @ standardized) < n_vars:
+            residual_input = standardized
 
     corr_arr = np.zeros((n_vars, n_vars))
     p_arr = np.ones((n_vars, n_vars))
     n_arr = np.full((n_vars, n_vars), len(data))
 
     for i in range(n_vars):
-        for j in range(n_vars):
+        for j in range(i, n_vars):
             if i == j:
                 corr_arr[i, j] = 1.0
                 p_arr[i, j] = 0.0
@@ -178,7 +235,11 @@ def partial_correlation(
                 # 控制变量 = 除 i, j 外的所有变量
                 covars = [columns[k] for k in range(n_vars) if k != i and k != j]
                 try:
-                    if not covars:
+                    if not testable:
+                        r, p = np.nan, np.nan
+                    elif residual_input is not None:
+                        r, p = _residual_partial(residual_input, i, j)
+                    elif not covars:
                         r, p = stats.pearsonr(data[columns[i]], data[columns[j]]) if method == "pearson" else stats.spearmanr(data[columns[i]], data[columns[j]])
                     else:
                         pc = pg.partial_corr(
@@ -189,13 +250,16 @@ def partial_correlation(
                             method=method,
                         )
                         r = pc["r"].values[0]
-                        p = pc["p-val"].values[0]
+                        # Pingouin 0.6 uses p_val; releases in the 0.5 line use p-val.
+                        p = pc["p_val" if "p_val" in pc else "p-val"].values[0]
                     corr_arr[i, j] = r
                     p_arr[i, j] = p
                 except Exception as exc:
                     logger.debug("pairwise 相关计算失败，置 NaN: %s", exc)
                     corr_arr[i, j] = np.nan
                     p_arr[i, j] = np.nan
+                corr_arr[j, i] = corr_arr[i, j]
+                p_arr[j, i] = p_arr[i, j]
 
     corr_df = pd.DataFrame(corr_arr, index=columns, columns=columns)
     p_df = pd.DataFrame(p_arr, index=columns, columns=columns)
@@ -210,9 +274,11 @@ def partial_correlation(
     corr_rounded = pd.DataFrame(corr_vals, index=columns, columns=columns)
     p_rounded = pd.DataFrame(p_vals, index=columns, columns=columns)
 
-    # Fisher-z CI for partial correlations
+    # Fisher-z standard error is 1/sqrt(n - controls - 3).
+    # Keep the observed sample size unchanged in the result.
     from .effect_size_ci import correlation_matrix_ci
-    ci_low_df, ci_high_df = correlation_matrix_ci(corr_rounded, n_df, confidence=0.95)
+    ci_n = n_df - max(n_vars - 2, 0)
+    ci_low_df, ci_high_df = correlation_matrix_ci(corr_df, ci_n, confidence=0.95)
 
     return CorrResult(
         test_type=f"partial_{method}",
@@ -235,9 +301,7 @@ def point_biserial_corr(
 
     返回格式与 CorrResult 兼容。
     """
-    data = df[[continuous_col, binary_col]].copy()
-    data[continuous_col] = pd.to_numeric(data[continuous_col], errors="coerce")
-    data = data.dropna()
+    data, _, _ = grouped_sample(df, continuous_col, binary_col)
 
     unique_vals = data[binary_col].dropna().unique()
     if len(unique_vals) != 2:
@@ -245,9 +309,11 @@ def point_biserial_corr(
 
     # 将分类变量编码为 0/1
     mapping = {unique_vals[0]: 0, unique_vals[1]: 1}
-    data["_binary"] = data[binary_col].map(mapping)
-
-    r, p = stats.pointbiserialr(data[continuous_col], data["_binary"])
+    binary = data[binary_col].map(mapping).to_numpy(dtype=float)
+    if len(data) < 3 or data[continuous_col].nunique() < 2:
+        r, p = np.nan, np.nan
+    else:
+        r, p = stats.pointbiserialr(binary, data[continuous_col])
 
     cols = [continuous_col, binary_col]
     corr_arr = np.array([[1.0, r], [r, 1.0]])

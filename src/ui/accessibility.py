@@ -32,6 +32,10 @@ ACCESSIBILITY_CSS = """
     text-decoration: none;
 }
 .psy-skip-link:focus { top: 1rem; }
+#psy-main-content { scroll-margin-top: 5rem; }
+[data-testid="stMain"] :where(button, input, textarea, [tabindex]):focus-visible {
+    scroll-margin-block: 5rem 1rem;
+}
 
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
@@ -48,7 +52,7 @@ ACCESSIBILITY_CSS = """
     }
 }
 </style>
-<a class="psy-skip-link" href="#psy-main-content">跳至主要内容</a>
+<a class="psy-skip-link" href="#psy-main-content" target="_self">跳至主要内容</a>
 <span id="psy-main-content" tabindex="-1"></span>
 """
 

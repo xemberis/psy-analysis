@@ -10,14 +10,20 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime
+from math import isfinite
+from numbers import Real
 from typing import Any, Optional
 
 import pandas as pd
 
 from .method_catalog import get_card_builder_id, resolve_method_id
 from .effect_size_ci import fisher_z_ci
+from .regression import RegressionResult
+from .assumption_router import assumption_passed
+from .group_sample import group_p_text, group_number, group_interval
 
 
 @dataclass
@@ -44,6 +50,9 @@ class AnalysisResultCard:
 
     def to_markdown(self) -> str:
         """导出为 Markdown 格式。"""
+        def bound(value):
+            return f"{value:.3g}" if 0 < abs(value) < .0005 else f"{value:.3f}"
+
         lines = [f"### {self.method_name}"]
         if self.apa_text:
             lines.append(f"\n**APA 结果**：{self.apa_text}")
@@ -57,7 +66,7 @@ class AnalysisResultCard:
                 part = f"{e['name']}={e['value']:.3f}"
                 lo, hi = e.get('ci_low'), e.get('ci_high')
                 if lo is not None and hi is not None:
-                    part += f"（95% CI [{lo:.3f}, {hi:.3f}]）"
+                    part += f"（{e.get('confidence_label', '95%')} CI [{bound(lo)}, {bound(hi)}]）"
                 es_parts.append(part)
             if es_parts:
                 lines.append(f"\n**效应量**：{', '.join(es_parts)}")
@@ -83,6 +92,13 @@ def build_card_from_output(output: dict[str, Any]) -> AnalysisResultCard:
         if hasattr(plan, "covariates") and plan.covariates:
             variables["covariates"] = list(plan.covariates)
 
+    fitted = output.get("result")
+    if isinstance(fitted, RegressionResult):
+        if fitted.dependent_var is not None:
+            variables["dependent"] = [fitted.dependent_var]
+        if "变量" in fitted.coef_table:
+            variables["independent"] = fitted.coef_table["变量"].iloc[1:].tolist()
+
     card = AnalysisResultCard(
         method_id=method_id,
         method_name=method_name,
@@ -93,6 +109,17 @@ def build_card_from_output(output: dict[str, Any]) -> AnalysisResultCard:
     assumptions_raw = output.get("assumptions", {})
     if assumptions_raw:
         for name, info in assumptions_raw.items():
+            if name == "homogeneity" and (method_id == "welch_anova" or info is None):
+                continue
+            if (method_id == "independent_ttest" and name == "normality"
+                    and isinstance(info, dict) and assumption_passed(info) is None):
+                for group, check in info.items():
+                    card.assumptions.append({
+                        "name": f"正态性（{group}组）",
+                        "passed": assumption_passed(check),
+                        "detail": check.get("message_zh", "") if isinstance(check, dict) else getattr(check, "message_zh", ""),
+                    })
+                continue
             if isinstance(info, dict):
                 card.assumptions.append({
                     "name": name,
@@ -103,10 +130,13 @@ def build_card_from_output(output: dict[str, Any]) -> AnalysisResultCard:
                 card.assumptions.append({"name": name, "passed": bool(info)})
         passed_count = sum(1 for a in card.assumptions if a.get("passed"))
         total = len(card.assumptions)
-        if total == 0:
+        unchecked = sum(a.get("passed") is None for a in card.assumptions)
+        if total == 0 or (method_id == "independent_ttest" and unchecked == total):
             card.assumption_status = "not_checked"
         elif passed_count == total:
             card.assumption_status = "passed"
+        elif method_id == "independent_ttest" and unchecked:
+            card.assumption_status = "partial"
         elif passed_count == 0:
             card.assumption_status = "failed"
         else:
@@ -167,108 +197,93 @@ def _cohen_d_magnitude(abs_d: float) -> str:
     return "微小"
 
 
-def _build_independent_ttest(card: AnalysisResultCard, output: dict):
+def _t_field(result, *names):
+    """零是有效值；非有限统计量不可被解释为『未发现差异』。"""
+    for name in names:
+        value = getattr(result, name, None)
+        if isinstance(value, Real) and isfinite(value):
+            return value
+    return None
+
+
+def _t_summary(card, output, kind):
+    method = {"independent": "独立样本 t 检验", "paired": "配对样本 t 检验",
+              "one_sample": "单样本 t 检验"}[kind]
     result = output.get("result")
     if not result:
-        card.warnings.append("t 检验未产生结果")
+        card.warnings.append(f"{method}未产生结果")
+        return
+    t_val = _t_field(result, "t_statistic", "t")
+    p_val = _t_field(result, "p_value", "p")
+    df = _t_field(result, "df", "dof")
+    d = _t_field(result, "cohens_d", "effect_size")
+    if t_val is None or p_val is None:
+        card.warnings.append(f"{method}结果缺少关键统计量")
         return
 
-    t_val = getattr(result, "t_statistic", None) or getattr(result, "t", None)
-    p_val = getattr(result, "p_value", None) or getattr(result, "p", None)
-    df = getattr(result, "df", None) or getattr(result, "dof", None)
-    d = getattr(result, "cohens_d", None) or getattr(result, "effect_size", None)
-
     dv = card.variables.get("dependent", ["因变量"])[0]
-    iv = card.variables.get("independent", ["分组变量"])[0]
-
-    if t_val is not None and p_val is not None:
-        sig = "显著" if p_val < 0.05 else "不显著"
-        apa = f"独立样本 t 检验结果表明，按{iv}分组的两组在{dv}上的差异{sig}"
-        if df is not None:
-            apa += f"，t({df:.0f}) = {t_val:.3f}, p = {p_val:.3f}"
-        else:
-            apa += f"，t = {t_val:.3f}, p = {p_val:.3f}"
-        # 各组样本量（来自 group_stats 的 N 列）
-        group_stats = getattr(result, "group_stats", None)
-        ns = []
-        if group_stats is not None and "N" in getattr(group_stats, "columns", []):
-            ns = [int(row["N"]) for _, row in group_stats.iterrows()]
-        if ns:
-            apa += f"（n = {'，'.join(str(v) for v in ns)}）"
-        # 均值差及其置信区间
-        md_val = getattr(result, "mean_diff", None)
-        md_lo = getattr(result, "ci_lower", None)
-        md_hi = getattr(result, "ci_upper", None)
-        if md_val is not None and md_lo is not None and md_hi is not None:
-            apa += f"，均值差 = {md_val:.3f}, 95% CI [{md_lo:.3f}, {md_hi:.3f}]"
-        if d is not None:
-            apa += f", Cohen's d = {d:.3f}"
-            es_entry: dict[str, Any] = {"name": "Cohen's d", "value": float(d)}
-            d_lo = getattr(result, "effect_size_ci_lower", None)
-            d_hi = getattr(result, "effect_size_ci_upper", None)
-            if d_lo is not None and d_hi is not None:
-                apa += f", 95% CI [{d_lo:.3f}, {d_hi:.3f}]"
-                es_entry["ci_low"] = float(d_lo)
-                es_entry["ci_high"] = float(d_hi)
-            card.effect_sizes.append(es_entry)
-            card.technical_notes.append(
-                f"效应量解读（Cohen, 1988）：|d| = {abs(d):.3f} 属{_cohen_d_magnitude(abs(d))}效应"
-                "（|d|≥0.2 小、≥0.5 中、≥0.8 大）。"
-            )
-        if getattr(result, "is_welch", False):
-            card.technical_notes.append("因方差异质，采用 Welch 校正 t 检验（自由度为校正值）。")
-        card.apa_text = apa + "。"
-        card.plain_language_summary = f"两组在{dv}上的差异{'达到统计显著水平' if p_val < 0.05 else '未达到统计显著水平'}。"
+    if kind == "independent":
+        iv = card.variables.get("independent", ["分组变量"])[0]
+        subject = f"按{iv}分组的两组在{dv}上"
+    elif kind == "paired":
+        subject = "两次配对测量之间"
     else:
-        card.warnings.append("t 检验结果缺少关键统计量")
+        reference = _t_field(result, "test_value", "mu")
+        if reference is None:
+            reference = _t_field(output.get("plan"), "test_value")
+        subject = f"{dv}与检验值({reference})" if reference is not None else f"{dv}与检验值"
 
-    if not card.effect_sizes:
+    sig = "显著" if p_val < 0.05 else "不显著"
+    t_label = f"t({df:g})" if df is not None else "t"
+    p_text = group_p_text(p_val)
+    if kind == "independent" and getattr(result, "is_welch", False):
+        method = "Welch 独立样本 t 检验"
+    apa = f"{method}结果表明，{subject}的差异{sig}，{t_label} = {t_val:.3f}, {p_text}"
+    n = _t_field(result, "n_used")
+    if kind == "independent":
+        stats = getattr(result, "group_stats", None)
+        if stats is not None and "N" in getattr(stats, "columns", []):
+            apa += f"（n = {'，'.join(map(str, stats['N']))}）"
+        if getattr(result, "is_welch", False):
+            card.technical_notes.append("采用 Welch 校正 t 检验（自由度为校正值）。")
+            card.warnings.append("Welch 检验不要求方差齐性，合并标准差的 Cohen's d 仅报告点估计，区间对应均值差。")
+    elif n is not None:
+        apa += f"（n = {n}）"
+    elif kind == "paired" and df is not None:
+        card.technical_notes.append(f"配对样本量 n = {int(df) + 1}（由 df = n−1 反推）。")
+
+    level = getattr(result, "confidence_label", "95%")
+    difference = _t_field(result, "mean_diff")
+    lo, hi = _t_field(result, "ci_lower"), _t_field(result, "ci_upper")
+    if difference is not None and lo is not None and hi is not None:
+        comparison = getattr(result, "comparison", "")
+        order = f"（{comparison}）" if comparison else ""
+        apa += f"，均值差{order} = {group_number(difference)}, {level} CI {group_interval(lo, hi)}"
+    if d is not None:
+        name = getattr(result, "effect_size_name", None) or "Cohen's d"
+        apa += f", {name} = {d:.3f}"
+        entry = {"name": name, "value": float(d)}
+        low, high = _t_field(result, "effect_size_ci_lower"), _t_field(result, "effect_size_ci_upper")
+        if low is not None and high is not None and not getattr(result, "is_welch", False):
+            apa += f", {level} CI [{low:.3f}, {high:.3f}]"
+            entry.update(ci_low=float(low), ci_high=float(high), confidence_label=level)
+        card.effect_sizes.append(entry)
+        card.technical_notes.append(
+            f"效应量解读（Cohen, 1988）：|d| = {abs(d):.3f} 属{_cohen_d_magnitude(abs(d))}效应"
+            "（|d|≥0.2 小、≥0.5 中、≥0.8 大）。"
+        )
+    else:
         card.warnings.append("缺少效应量（Cohen's d），建议补充")
+    card.apa_text = apa + "。"
+    card.plain_language_summary = f"{subject}的差异{'达到统计显著水平' if p_val < 0.05 else '未达到统计显著水平'}。"
+
+
+def _build_independent_ttest(card: AnalysisResultCard, output: dict):
+    _t_summary(card, output, "independent")
 
 
 def _build_paired_ttest(card: AnalysisResultCard, output: dict):
-    result = output.get("result")
-    if not result:
-        card.warnings.append("配对 t 检验未产生结果")
-        return
-
-    t_val = getattr(result, "t_statistic", None) or getattr(result, "t", None)
-    p_val = getattr(result, "p_value", None) or getattr(result, "p", None)
-    df = getattr(result, "df", None) or getattr(result, "dof", None)
-    d = getattr(result, "cohens_d", None) or getattr(result, "effect_size", None)
-
-    dvs = card.variables.get("dependent", ["测量1", "测量2"])
-
-    if t_val is not None and p_val is not None:
-        sig = "显著" if p_val < 0.05 else "不显著"
-        apa = f"配对样本 t 检验结果表明，前后测差异{sig}"
-        if df is not None:
-            apa += f"，t({df:.0f}) = {t_val:.3f}, p = {p_val:.3f}"
-        else:
-            apa += f"，t = {t_val:.3f}, p = {p_val:.3f}"
-        if d is not None:
-            apa += f", Cohen's d = {d:.3f}"
-            es_entry = {"name": "Cohen's d", "value": float(d)}
-            d_lo = getattr(result, "effect_size_ci_lower", None)
-            d_hi = getattr(result, "effect_size_ci_upper", None)
-            if d_lo is not None and d_hi is not None:
-                apa += f", 95% CI [{d_lo:.3f}, {d_hi:.3f}]"
-                es_entry["ci_low"] = float(d_lo)
-                es_entry["ci_high"] = float(d_hi)
-            card.effect_sizes.append(es_entry)
-            card.technical_notes.append(
-                f"效应量解读（Cohen, 1988）：|d| = {abs(d):.3f} 属{_cohen_d_magnitude(abs(d))}效应"
-                "（|d|≥0.2 小、≥0.5 中、≥0.8 大）。"
-            )
-        if df is not None:
-            card.technical_notes.append(f"配对样本量 n = {int(df) + 1}（由 df = n−1 反推）。")
-        card.apa_text = apa + "。"
-        card.plain_language_summary = f"两次测量之间的差异{'达到统计显著水平' if p_val < 0.05 else '未达到统计显著水平'}。"
-    else:
-        card.warnings.append("配对 t 检验结果缺少关键统计量")
-
-    if not card.effect_sizes:
-        card.warnings.append("缺少效应量（Cohen's d），建议补充")
+    _t_summary(card, output, "paired")
 
 
 def _build_one_way_anova(card: AnalysisResultCard, output: dict):
@@ -277,31 +292,44 @@ def _build_one_way_anova(card: AnalysisResultCard, output: dict):
         card.warnings.append("方差分析未产生结果")
         return
 
-    f_val = getattr(result, "f_statistic", None) or getattr(result, "F", None)
-    p_val = getattr(result, "p_value", None) or getattr(result, "p", None)
-    df_between = getattr(result, "df_between", None)
-    df_within = getattr(result, "df_within", None)
-    eta2 = getattr(result, "eta_squared", None) or getattr(result, "effect_size", None)
+    f_val = _t_field(result, "f_statistic", "F")
+    p_val = _t_field(result, "p_value", "p")
+    df_between = _t_field(result, "df_between")
+    df_within = _t_field(result, "df_within")
+    eta2 = _t_field(result, "eta_squared", "effect_size")
+    table = getattr(result, "table", None)
+    if isinstance(table, pd.DataFrame) and {"来源", "F", "p", "df"} <= set(table.columns):
+        between, within = table[table["来源"] == "组间"], table[table["来源"] == "组内"]
+        if len(between) == len(within) == 1:
+            row = between.iloc[0]
+            f_val, p_val = _t_field(row, "F"), _t_field(row, "p")
+            df_between, df_within = _t_field(row, "df"), _t_field(within.iloc[0], "df")
+    welch = getattr(result, "is_welch", False) or card.method_id == "welch_anova"
 
     dv = card.variables.get("dependent", ["因变量"])[0]
     iv = card.variables.get("independent", ["分组变量"])[0]
 
     if f_val is not None and p_val is not None:
         sig = "显著" if p_val < 0.05 else "不显著"
-        apa = f"单因素方差分析结果表明，{iv}对{dv}的主效应{sig}"
+        method = "Welch 单因素方差分析" if welch else "单因素方差分析"
+        apa = f"{method}结果表明，按{iv}分组时，{dv}的组间差异{sig}"
         if df_between is not None and df_within is not None:
-            apa += f"，F({df_between:.0f}, {df_within:.0f}) = {f_val:.3f}, p = {p_val:.3f}"
+            apa += f"，F({df_between:g}, {df_within:g}) = {f_val:.3f}, {group_p_text(p_val)}"
         else:
-            apa += f"，F = {f_val:.3f}, p = {p_val:.3f}"
+            apa += f"，F = {f_val:.3f}, {group_p_text(p_val)}"
         if eta2 is not None:
             apa += f", η² = {eta2:.3f}"
             es_entry = {"name": "η²", "value": float(eta2)}
             es_ci = getattr(result, "effect_size_ci", None)
             if es_ci:
                 try:
+                    if isinstance(es_ci, str):
+                        es_ci = json.loads(es_ci)
                     lo, hi = float(es_ci[0]), float(es_ci[1])
-                    if lo == lo and hi == hi:  # 非 NaN
-                        apa += f", 95% CI [{lo:.3f}, {hi:.3f}]"
+                    if 0 <= lo <= hi <= 1:
+                        level = f"{100 * getattr(result, 'confidence_level', .95):.10g}%"
+                        apa += f", {level} CI [{lo:.3f}, {hi:.3f}]"
+                        es_entry["confidence_label"] = level
                         es_entry["ci_low"] = lo
                         es_entry["ci_high"] = hi
                 except (TypeError, ValueError, IndexError):
@@ -329,6 +357,11 @@ def _build_corr_matrix_card(card: "AnalysisResultCard", result: Any, method_zh: 
     ci_hi_m = getattr(result, "ci_high_matrix", None)
     n_matrix = getattr(result, "n_matrix", None)
     cols = list(corr_matrix.columns)
+    mask = getattr(result, "sig_mask", None)
+    if mask is not None:
+        mask = mask.reindex_like(corr_matrix).fillna("")
+    holm = mask is not None and getattr(result, "uses_holm", False)
+    partial = getattr(result, "test_type", "").startswith("partial_")
 
     pairs: list[dict[str, Any]] = []
     for i in range(len(cols)):
@@ -351,6 +384,9 @@ def _build_corr_matrix_card(card: "AnalysisResultCard", result: Any, method_zh: 
             card.effect_sizes.append(entry)
             pairs.append({
                 "var1": a, "var2": b, "r": float(r_val),
+                "controls": "、".join(str(c) for k, c in enumerate(cols) if k not in (i, j)) if partial else "",
+                "sig": (mask.iat[i, j] in ("*", "**", "***") if mask is not None
+                        else pd.notna(p_val) and p_val < 0.05),
                 "p": (None if p_val is None or pd.isna(p_val) else float(p_val)),
                 "ci_low": (None if lo is None or pd.isna(lo) else float(lo)),
                 "ci_high": (None if hi is None or pd.isna(hi) else float(hi)),
@@ -363,20 +399,24 @@ def _build_corr_matrix_card(card: "AnalysisResultCard", result: Any, method_zh: 
 
     def _pair_apa(pr: dict[str, Any]) -> str:
         s = f"{pr['var1']}与{pr['var2']}：{stat_name} = {pr['r']:.3f}"
+        if pr["controls"]:
+            s = f"控制{pr['controls']}后，" + s
         if pr["p"] is not None:
-            s += f", p = {pr['p']:.3f}"
+            s += ", 原始 p < .0001" if pr["p"] < .0001 else f", 原始 p = {pr['p']:.4f}"
         if pr["ci_low"] is not None:
             s += f", 95% CI [{pr['ci_low']:.3f}, {pr['ci_high']:.3f}]"
         if pr["n"] is not None:
             s += f"（n = {pr['n']}）"
         return s
 
-    sig_pairs = [pr for pr in pairs if pr["p"] is not None and pr["p"] < 0.05]
-    headline = sig_pairs[0] if sig_pairs else pairs[0]
+    tested = [pr for pr in pairs if pr["p"] is not None]
+    sig_pairs = [pr for pr in tested if pr["sig"]]
+    headline = max(sig_pairs or tested or pairs, key=lambda pr: abs(pr["r"]))
+    basis = "Holm 校正后" if holm else "未校正"
     ns = {pr["n"] for pr in pairs if pr["n"] is not None}
     apa = f"{method_zh}相关分析（{len(pairs)} 对变量）表明，{_pair_apa(headline)}"
-    if sig_pairs and abs(headline["r"]) > 0:
-        apa += "，即该对变量间存在显著关联"
+    if sig_pairs:
+        apa += f"，{basis}达到统计显著水平"
     if len(pairs) > 1:
         apa += f"；其余 {len(pairs) - 1} 对逐一见效应量行"
     card.apa_text = apa + "。"
@@ -387,8 +427,8 @@ def _build_corr_matrix_card(card: "AnalysisResultCard", result: Any, method_zh: 
             card.technical_notes.append(f"各变量对样本量不一（成对删除），n 取值 {sorted(ns)}。")
     card.technical_notes.append("相关系数即效应量；大小解读视学科惯例，psy 场景常用 |r|≥0.5 强、≥0.3 中、≥0.1 弱。")
     card.plain_language_summary = (
-        f"共检验 {len(pairs)} 对变量的相关，其中 {len(sig_pairs)} 对达到统计显著水平"
-        f"（最强一对 {headline['var1']}与{headline['var2']}：{stat_name} = {headline['r']:.3f}）。"
+        f"共检验 {len(tested)} 对变量的相关，{basis}有 {len(sig_pairs)} 对达到统计显著水平。"
+        if tested else "没有可用于判断显著性的检验结果。"
     )
 
 
@@ -439,26 +479,33 @@ def _build_pearson_corr(card: AnalysisResultCard, output: dict):
         card.warnings.append("相关分析结果缺少关键统计量")
 
 
+def _regression_p(value):
+    return "p < .001" if value < .001 else f"p = {value:.5g}"
+
+
 def _build_multiple_regression(card: AnalysisResultCard, output: dict):
+    method = "简单线性回归" if card.method_id == "linear_regression" else "多元回归"
     result = output.get("result")
     if not result:
-        card.warnings.append("多元回归未产生结果")
+        card.warnings.append(f"{method}未产生结果")
         return
 
-    r2 = getattr(result, "r_squared", None) or getattr(result, "r2", None)
-    adj_r2 = getattr(result, "adj_r_squared", None) or getattr(result, "adj_r2", None)
-    f_val = getattr(result, "f_statistic", None) or getattr(result, "F", None)
-    p_val = getattr(result, "p_value", None) or getattr(result, "p", None)
-    coefficients = getattr(result, "coefficients", None) or getattr(result, "coefs", None)
+    r2 = _t_field(result, "r_squared", "r2")
+    adj_r2 = _t_field(result, "adj_r_squared", "adj_r2")
+    f_val = _t_field(result, "f_stat", "f_statistic", "F")
+    p_val = _t_field(result, "f_p", "p_value", "p")
+    n = _t_field(result, "n_used")
 
     dv = card.variables.get("dependent", ["因变量"])[0]
     ivs = card.variables.get("independent", ["自变量"])
 
     if r2 is not None:
-        apa = f"多元回归分析表明，{', '.join(ivs)}对{dv}的联合解释力"
-        sig = "显著" if (p_val is not None and p_val < 0.05) else ""
+        apa = f"{method}以{dv}为因变量，以{', '.join(ivs)}为预测变量"
+        if n is not None:
+            apa += f"，N = {n:g}"
         if f_val is not None and p_val is not None:
-            apa += f"{sig}，F = {f_val:.3f}, p = {p_val:.3f}"
+            sig = "显著" if p_val < 0.05 else "不显著"
+            apa += f"，整体模型{sig}，F = {f_val:.3f}, {_regression_p(p_val)}"
         apa += f", R² = {r2:.3f}"
         if adj_r2 is not None:
             apa += f", 调整 R² = {adj_r2:.3f}"
@@ -467,9 +514,9 @@ def _build_multiple_regression(card: AnalysisResultCard, output: dict):
         if adj_r2 is not None:
             card.effect_sizes.append({"name": "Adjusted R²", "value": float(adj_r2)})
         pct = r2 * 100
-        card.plain_language_summary = f"这些预测变量共同解释了{dv}变异的 {pct:.1f}%。"
+        card.plain_language_summary = f"回归模型解释了{dv}变异的 {pct:.1f}%。"
     else:
-        card.warnings.append("多元回归结果缺少 R² 统计量")
+        card.warnings.append(f"{method}结果缺少 R² 统计量")
 
 
 def _build_repeated_anova(card: AnalysisResultCard, output: dict):
@@ -507,11 +554,37 @@ def _build_mediation(card: AnalysisResultCard, output: dict):
         card.warnings.append("中介效应分析未产生结果")
         return
 
-    indirect = getattr(result, "indirect_effect", None) or getattr(result, "ab", None)
-    direct = getattr(result, "direct_effect", None) or getattr(result, "c_prime", None)
-    total = getattr(result, "total_effect", None) or getattr(result, "c", None)
-    ci_lower = getattr(result, "ci_lower", None) or getattr(result, "boot_ci_low", None)
-    ci_upper = getattr(result, "ci_upper", None) or getattr(result, "boot_ci_high", None)
+    if isinstance(getattr(result, "bootstrap_ci", None), pd.DataFrame):
+        from src.output.mediation_summary import mediation_summary, valid_intervals
+
+        rows = valid_intervals(result)
+        if not rows:
+            card.warnings.append("缺少有效的中介效应区间，请复核数据或重新分析。")
+            return
+        card.apa_text = mediation_summary(result)
+        card.plain_language_summary = "请按路径分别核对区间及有效重采样次数。"
+        for row in rows:
+            card.effect_sizes.append({
+                "name": row["效应"], "value": row["β"], "ci_low": row["CI下限"], "ci_high": row["CI上限"],
+            })
+        if getattr(result, "missing_warning", ""):
+            card.warnings.append(result.missing_warning)
+        return
+
+    # 兼容早期按属性存储的结果，0 是有效值。
+    def read(primary, fallback):
+        value = getattr(result, primary, None)
+        return value if value is not None else getattr(result, fallback, None)
+
+    indirect = read("indirect_effect", "ab")
+    direct = read("direct_effect", "c_prime")
+    total = read("total_effect", "c")
+    ci_lower = read("ci_lower", "boot_ci_low")
+    ci_upper = read("ci_upper", "boot_ci_high")
+    if any(v is not None and (not isinstance(v, Real) or not isfinite(v))
+           for v in (indirect, direct, total, ci_lower, ci_upper)):
+        card.warnings.append("中介效应记录含不可用的数值，请复核数据或重新分析。")
+        return
 
     ivs = card.variables.get("independent", ["X"])
     dvs = card.variables.get("dependent", ["Y"])
@@ -524,7 +597,7 @@ def _build_mediation(card: AnalysisResultCard, output: dict):
         sig = ""
         if ci_lower is not None and ci_upper is not None:
             sig = "显著" if (ci_lower > 0 or ci_upper < 0) else "不显著"
-        apa = f"中介效应分析（Bootstrap 5000 次）表明，{m}在{x}与{y}之间的中介效应{sig}"
+        apa = f"中介效应分析中，{m}在{x}与{y}之间的中介效应{sig}"
         apa += f"，间接效应 ab = {indirect:.4f}"
         if ci_lower is not None and ci_upper is not None:
             apa += f", 95% CI [{ci_lower:.4f}, {ci_upper:.4f}]"
@@ -539,7 +612,7 @@ def _build_mediation(card: AnalysisResultCard, output: dict):
             card.effect_sizes.append({"name": "中介效应占比", "value": float(ratio)})
             card.plain_language_summary = f"{x}与{y}的总效应中，约 {ratio*100:.1f}% 通过{m}传递。"
         else:
-            card.plain_language_summary = f"{m}在{x}与{y}之间{'存在' if sig == '显著' else '不存在'}显著中介效应。"
+            card.plain_language_summary = f"间接效应 ab = {indirect:.4f}。"
     else:
         card.warnings.append("中介效应分析结果缺少间接效应统计量")
 
@@ -585,27 +658,38 @@ def _build_cronbach_alpha(card: AnalysisResultCard, output: dict):
         card.warnings.append("信度分析未产生结果")
         return
 
-    alpha = getattr(result, "alpha", None) or getattr(result, "cronbach_alpha", None)
+    alpha = getattr(result, "alpha", None)
+    if alpha is None:
+        alpha = getattr(result, "cronbach_alpha", None)
     n_items = getattr(result, "n_items", None) or getattr(result, "num_items", None)
+    n_cases = getattr(result, "n_cases", None)
     item_total = getattr(result, "item_total_correlations", None)
 
-    if alpha is not None:
+    if isinstance(alpha, Real) and isfinite(alpha):
         level = "良好" if alpha >= 0.8 else ("可接受" if alpha >= 0.7 else "偏低")
         apa = f"Cronbach's α 信度分析结果为 α = {alpha:.3f}"
         if n_items is not None:
             apa += f"（{n_items} 个题项）"
+        if n_cases is not None:
+            apa += f"，有效 N = {n_cases}"
         apa += f"，内部一致性{level}"
         card.apa_text = apa + "。"
-        card.effect_sizes.append({"name": "Cronbach's α", "value": float(alpha)})
+        effect = {"name": "Cronbach's α", "value": float(alpha)}
+        lo, hi = getattr(result, "ci_lower", None), getattr(result, "ci_upper", None)
+        if all(isinstance(bound, Real) and isfinite(bound) for bound in (lo, hi)):
+            effect.update(ci_low=float(lo), ci_high=float(hi))
+        card.effect_sizes.append(effect)
         card.plain_language_summary = f"量表信度为 {alpha:.3f}，{'达到' if alpha >= 0.7 else '未达到'}可接受标准（0.70）。"
-        if alpha < 0.7:
-            card.warnings.append("Cronbach's α 低于 0.70，建议检查题项质量或删除弱相关题项")
+        if getattr(result, "warning", ""):
+            card.warnings.append(result.warning)
+        elif alpha < 0.7:
+            card.warnings.append("Cronbach's α 低于 0.70，建议检查题项质量")
         if item_total is not None and hasattr(item_total, '__iter__'):
             low_items = [i for i, v in enumerate(item_total) if v < 0.3]
             if low_items:
                 card.warnings.append(f"有 {len(low_items)} 个题项的题总相关低于 0.30，建议审视")
     else:
-        card.warnings.append("信度分析结果缺少 α 值")
+        card.warnings.append("信度分析结果缺少可估计的 α 值")
 
 
 def _build_two_way_anova(card: AnalysisResultCard, output: dict):
@@ -730,30 +814,33 @@ def _build_mann_whitney(card: AnalysisResultCard, output: dict):
         card.warnings.append("Mann-Whitney U 检验未产生结果")
         return
 
-    u_val = getattr(result, "u_statistic", None) or getattr(result, "U", None)
-    p_val = getattr(result, "p_value", None) or getattr(result, "p", None)
-    z_val = getattr(result, "z_value", None) or getattr(result, "z", None)
-    r_effect = getattr(result, "r_effect", None) or getattr(result, "rank_biserial", None)
+    u_val = _t_field(result, "statistic", "u_statistic", "U")
+    p_val = _t_field(result, "p_value", "p")
+    z_val = _t_field(result, "z_value", "z")
+    r_effect = _t_field(result, "effect_size", "r_effect", "rank_biserial")
     n1 = getattr(result, "n1", None)
     n2 = getattr(result, "n2", None)
+    groups = getattr(result, "group_stats", None)
+    if isinstance(groups, pd.DataFrame) and "N" in groups and len(groups) == 2:
+        n1, n2 = groups["N"].tolist()
 
     dv = card.variables.get("dependent", ["因变量"])[0]
     iv = card.variables.get("independent", ["分组变量"])[0]
 
-    if u_val is not None and p_val is not None:
+    if u_val is not None and p_val is not None and 0 <= p_val <= 1:
         sig = "显著" if p_val < 0.05 else "不显著"
         apa = f"Mann-Whitney U 检验结果表明，按{iv}分组的两组在{dv}上的秩差异{sig}，U = {u_val:.1f}"
         if z_val is not None:
             apa += f", Z = {z_val:.3f}"
-        apa += f", p = {p_val:.3f}"
+        apa += f", {group_p_text(p_val)}"
         if r_effect is not None:
             apa += f", r = {r_effect:.3f}"
-            card.effect_sizes.append({"name": "r (rank-biserial)", "value": float(r_effect)})
+            card.effect_sizes.append({"name": getattr(result, "effect_size_name", "r"), "value": float(r_effect)})
         if n1 is not None and n2 is not None:
             apa += f" (n₁ = {n1}, n₂ = {n2})"
         card.apa_text = apa + "。"
         card.plain_language_summary = f"两组在{dv}上的秩均值差异{'达到统计显著水平' if p_val < 0.05 else '未达到统计显著水平'}（非参数检验）。"
-        card.technical_notes.append("使用非参数检验（数据不满足正态性假设）")
+        card.technical_notes.append("使用两独立样本非参数秩和检验")
     else:
         card.warnings.append("Mann-Whitney U 检验结果缺少关键统计量")
 
@@ -764,30 +851,32 @@ def _build_wilcoxon(card: AnalysisResultCard, output: dict):
         card.warnings.append("Wilcoxon 符号秩检验未产生结果")
         return
 
-    w_val = getattr(result, "w_statistic", None) or getattr(result, "W", None) or getattr(result, "T", None)
-    p_val = getattr(result, "p_value", None) or getattr(result, "p", None)
-    z_val = getattr(result, "z_value", None) or getattr(result, "z", None)
-    r_effect = getattr(result, "r_effect", None) or getattr(result, "effect_size", None)
+    w_val = _t_field(result, "statistic", "w_statistic", "W", "T")
+    p_val = _t_field(result, "p_value", "p")
+    z_val = _t_field(result, "z_value", "z")
+    r_effect = _t_field(result, "effect_size", "r_effect", "rank_biserial")
     n = getattr(result, "n", None)
+    summary = getattr(result, "group_stats", None)
+    if isinstance(summary, pd.DataFrame) and "检验有效N" in summary and not summary.empty:
+        n = summary["检验有效N"].iloc[0]
 
     dv = card.variables.get("dependent", ["因变量"])[0]
 
-    if p_val is not None:
+    if w_val is not None and p_val is not None and 0 <= p_val <= 1:
         sig = "显著" if p_val < 0.05 else "不显著"
         apa = f"Wilcoxon 符号秩检验结果表明，前后测差异{sig}"
-        if w_val is not None:
-            apa += f"，W = {w_val:.1f}"
+        apa += f"，W = {w_val:.1f}"
         if z_val is not None:
             apa += f", Z = {z_val:.3f}"
-        apa += f", p = {p_val:.3f}"
+        apa += f", {group_p_text(p_val)}"
         if r_effect is not None:
             apa += f", r = {r_effect:.3f}"
-            card.effect_sizes.append({"name": "r (effect size)", "value": float(r_effect)})
+            card.effect_sizes.append({"name": getattr(result, "effect_size_name", "r"), "value": float(r_effect)})
         if n is not None:
             apa += f" (N = {n})"
         card.apa_text = apa + "。"
         card.plain_language_summary = f"两次测量在{dv}上的差异{'达到统计显著水平' if p_val < 0.05 else '未达到统计显著水平'}（非参数配对检验）。"
-        card.technical_notes.append("使用非参数配对检验（数据不满足正态性假设）")
+        card.technical_notes.append("使用非参数配对符号秩检验")
     else:
         card.warnings.append("Wilcoxon 检验结果缺少关键统计量")
 
@@ -798,29 +887,35 @@ def _build_kruskal_wallis(card: AnalysisResultCard, output: dict):
         card.warnings.append("Kruskal-Wallis 检验未产生结果")
         return
 
-    h_val = getattr(result, "h_statistic", None) or getattr(result, "H", None)
-    p_val = getattr(result, "p_value", None) or getattr(result, "p", None)
+    h_val = _t_field(result, "statistic", "h_statistic", "H")
+    p_val = _t_field(result, "p_value", "p")
     df = getattr(result, "df", None)
-    eta2 = getattr(result, "eta_squared", None) or getattr(result, "epsilon_squared", None)
+    groups = getattr(result, "group_stats", None)
+    if df is None and isinstance(groups, pd.DataFrame) and len(groups) >= 2:
+        df = len(groups) - 1
+    eta2 = _t_field(result, "effect_size", "eta_squared", "epsilon_squared")
 
     dv = card.variables.get("dependent", ["因变量"])[0]
     iv = card.variables.get("independent", ["分组变量"])[0]
 
-    if h_val is not None and p_val is not None:
+    if h_val is not None and p_val is not None and 0 <= p_val <= 1:
         sig = "显著" if p_val < 0.05 else "不显著"
         apa = f"Kruskal-Wallis 检验结果表明，按{iv}分组的多组在{dv}上的秩差异{sig}"
         if df is not None:
-            apa += f"，H({df}) = {h_val:.3f}, p = {p_val:.3f}"
+            apa += f"，H({df}) = {h_val:.3f}, {group_p_text(p_val)}"
         else:
-            apa += f"，H = {h_val:.3f}, p = {p_val:.3f}"
+            apa += f"，H = {h_val:.3f}, {group_p_text(p_val)}"
         if eta2 is not None:
             apa += f", η²H = {eta2:.3f}"
             card.effect_sizes.append({"name": "η²H", "value": float(eta2)})
         card.apa_text = apa + "。"
         card.plain_language_summary = f"多组在{dv}上的秩均值差异{'达到统计显著水平' if p_val < 0.05 else '未达到统计显著水平'}（非参数检验）。"
-        card.technical_notes.append("使用非参数多组比较（数据不满足正态性或方差齐性假设）")
+        card.technical_notes.append("使用非参数多组秩和检验")
         if p_val < 0.05:
-            card.technical_notes.append("建议进行事后两两比较（Dunn 检验或 Mann-Whitney U）")
+            if getattr(result, "post_hoc", None) is not None:
+                card.technical_notes.append("已进行 Dunn 事后两两比较，详见事后比较表。")
+            elif df != 1:
+                card.technical_notes.append("建议进行事后两两比较（Dunn 检验或 Mann-Whitney U）")
     else:
         card.warnings.append("Kruskal-Wallis 检验结果缺少关键统计量")
 
@@ -831,14 +926,23 @@ def _build_hierarchical_regression(card: AnalysisResultCard, output: dict):
         card.warnings.append("层级回归未产生结果")
         return
 
-    steps = getattr(result, "steps", None) or getattr(result, "model_steps", None)
-    final_r2 = getattr(result, "r_squared", None) or getattr(result, "r2", None)
-    final_adj_r2 = getattr(result, "adj_r_squared", None) or getattr(result, "adj_r2", None)
+    blocks = getattr(result, "block_tests", None)
+    if isinstance(blocks, pd.DataFrame):
+        steps = blocks.rename(columns={
+            "R²": "r2", "ΔR²": "delta_r2", "ΔF": "f_change", "ΔF p": "p_change",
+        }).to_dict(orient="records")
+    else:
+        steps = getattr(result, "steps", None) or getattr(result, "model_steps", None)
+    final_r2 = _t_field(result, "r_squared", "r2")
+    final_adj_r2 = _t_field(result, "adj_r_squared", "adj_r2")
 
     dv = card.variables.get("dependent", ["因变量"])[0]
     ivs = card.variables.get("independent", ["预测变量"])
 
-    parts = [f"层级回归分析以{dv}为因变量："]
+    parts = [f"层级回归分析以{dv}为因变量"]
+    n = _t_field(result, "n_used")
+    if n is not None:
+        parts.append(f"N = {n:g}")
 
     if steps and hasattr(steps, '__iter__'):
         for i, step in enumerate(steps):
@@ -852,10 +956,10 @@ def _build_hierarchical_regression(card: AnalysisResultCard, output: dict):
                     if delta_r2 is not None:
                         step_desc += f", ΔR² = {delta_r2:.3f}"
                         card.effect_sizes.append({"name": f"ΔR² (Step {i+1})", "value": float(delta_r2)})
-                    if f_change is not None and p_change is not None:
-                        step_desc += f", F变化 = {f_change:.3f}, p = {p_change:.3f}"
+                    if all(isinstance(v, Real) and isfinite(v) for v in (f_change, p_change)):
+                        step_desc += f", ΔF = {f_change:.5g}, {_regression_p(p_change)}"
                     parts.append(step_desc)
-    elif final_r2 is not None:
+    if final_r2 is not None:
         parts.append(f"最终模型 R² = {final_r2:.3f}")
         card.effect_sizes.append({"name": "R²", "value": float(final_r2)})
         if final_adj_r2 is not None:
@@ -911,25 +1015,39 @@ def _build_mcdonalds_omega(card: AnalysisResultCard, output: dict):
         card.warnings.append("McDonald's ω 分析未产生结果")
         return
 
-    omega = getattr(result, "omega", None) or getattr(result, "omega_total", None)
-    omega_h = getattr(result, "omega_hierarchical", None) or getattr(result, "omega_h", None)
+    def finite_stat(*fields):
+        for field in fields:
+            value = getattr(result, field, None)
+            if isinstance(value, Real) and isfinite(value):
+                return float(value)
+        return None
+
+    omega = finite_stat("omega_value", "omega", "omega_total")
+    omega_h = finite_stat("omega_hierarchical", "omega_h")
     n_items = getattr(result, "n_items", None) or getattr(result, "num_items", None)
-    alpha = getattr(result, "alpha", None)
+    # ReliabilityResult.alpha 存储当前方法的主指标，不能充当独立的 α 估计。
+    alpha = finite_stat("cronbach_alpha")
 
     if omega is not None:
         level = "良好" if omega >= 0.8 else ("可接受" if omega >= 0.7 else "偏低")
         apa = f"McDonald's ω 信度分析结果为 ω = {omega:.3f}"
         if n_items is not None:
             apa += f"（{n_items} 个题项）"
-        apa += f"，组合信度{level}"
+        if getattr(result, "n_cases", None) is not None:
+            apa += f"，有效 N = {result.n_cases}"
+        apa += f"，综合信度{level}"
         if omega_h is not None:
             apa += f"；层级 ω_h = {omega_h:.3f}"
             card.effect_sizes.append({"name": "ω_h", "value": float(omega_h)})
         if alpha is not None:
             apa += f"（对比 Cronbach's α = {alpha:.3f}）"
         card.apa_text = apa + "。"
-        card.effect_sizes.append({"name": "McDonald's ω", "value": float(omega)})
-        card.plain_language_summary = f"量表组合信度为 {omega:.3f}，{'达到' if omega >= 0.7 else '未达到'}可接受标准（0.70）。"
+        effect = {"name": "McDonald's ω", "value": omega}
+        lo, hi = finite_stat("ci_lower"), finite_stat("ci_upper")
+        if lo is not None and hi is not None and lo < hi:
+            effect.update(ci_low=lo, ci_high=hi)
+        card.effect_sizes.append(effect)
+        card.plain_language_summary = f"量表综合信度为 {omega:.3f}，{'达到' if omega >= 0.7 else '未达到'}可接受标准（0.70）。"
         if omega < 0.7:
             card.warnings.append("McDonald's ω 低于 0.70，建议检查量表结构")
     else:
@@ -978,36 +1096,7 @@ def _build_efa(card: AnalysisResultCard, output: dict):
 
 
 def _build_one_sample_ttest(card: AnalysisResultCard, output: dict):
-    result = output.get("result")
-    if not result:
-        card.warnings.append("单样本 t 检验未产生结果")
-        return
-
-    t_val = getattr(result, "t_statistic", None) or getattr(result, "t", None)
-    p_val = getattr(result, "p_value", None) or getattr(result, "p", None)
-    df = getattr(result, "df", None) or getattr(result, "dof", None)
-    d = getattr(result, "cohens_d", None) or getattr(result, "effect_size", None)
-    test_value = getattr(result, "test_value", None) or getattr(result, "mu", None) or 0
-
-    dv = card.variables.get("dependent", ["因变量"])[0]
-
-    if t_val is not None and p_val is not None:
-        sig = "显著" if p_val < 0.05 else "不显著"
-        apa = f"单样本 t 检验结果表明，{dv}与检验值({test_value})差异{sig}"
-        if df is not None:
-            apa += f"，t({df:.0f}) = {t_val:.3f}, p = {p_val:.3f}"
-        else:
-            apa += f"，t = {t_val:.3f}, p = {p_val:.3f}"
-        if d is not None:
-            apa += f", Cohen's d = {d:.3f}"
-            card.effect_sizes.append({"name": "Cohen's d", "value": float(d)})
-        card.apa_text = apa + "。"
-        card.plain_language_summary = f"样本在{dv}上的均值与检验值({test_value}){'存在显著差异' if p_val < 0.05 else '无显著差异'}。"
-    else:
-        card.warnings.append("单样本 t 检验结果缺少关键统计量")
-
-    if not card.effect_sizes:
-        card.warnings.append("缺少效应量（Cohen's d），建议补充")
+    _t_summary(card, output, "one_sample")
 
 
 def _build_spearman_corr(card: AnalysisResultCard, output: dict):
@@ -1049,6 +1138,12 @@ def _build_partial_corr(card: AnalysisResultCard, output: dict):
     result = output.get("result")
     if not result:
         card.warnings.append("偏相关分析未产生结果")
+        return
+
+    if isinstance(getattr(result, "corr_matrix", None), pd.DataFrame):
+        spearman = getattr(result, "test_type", "") == "partial_spearman"
+        _build_corr_matrix_card(card, result, "Spearman 偏" if spearman else "Pearson 偏",
+                                "ρ" if spearman else "r")
         return
 
     r_val = getattr(result, "r", None) or getattr(result, "partial_r", None) or getattr(result, "correlation", None)

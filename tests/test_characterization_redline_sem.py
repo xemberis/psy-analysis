@@ -4,8 +4,7 @@
 红线编号见 docs/optimization/2026-09-04/02-psy-analysis-优化方案.md 第 6 节：
   ◆3 sem.py R² 分母错误（用观测题目均值的方差，而非模型隐含的潜变量方差）
   ◆4 间接效应只报 a×b，无任何显著性检验（无 SE / CI / p）
-  ◆5 advanced.py 中介 bootstrap 失败路径置零：失败样本混入 CI，全失败时输出
-     NaN 却判定「不显著」（应为「无法计算」）
+  ◆5 2026-12-12 已修复中介 bootstrap 失败路径。恒定变量直接报无法计算。
 
 CHARACTERIZATION：断言固化"现状"，不是"正确值"。日间修复红线后应人工更新
 期望值；本文件的 diff 即行为变化清单。数据固定 RandomState(42)，离线确定性。
@@ -15,7 +14,7 @@ import pandas as pd
 import pytest
 
 from src.analysis.sem import structural_equation_model
-from src.analysis.advanced import mediation_analysis
+from src.analysis.advanced import MediationInputError, mediation_analysis
 
 N = 200
 
@@ -73,7 +72,7 @@ def _make_med_df(y_constant=False, n=150):
 
 
 class TestRedline5MediationBootstrap:
-    """◆5 bootstrap 失败路径：失败置 0/NaN 混入区间，全失败时误判「不显著」。"""
+    """◆5 保留正常数据的原区间，对无法计算的输入显式报错。"""
 
     def test_normal_run_pinned(self):
         r = mediation_analysis(_make_med_df(), "X", "M", "Y",
@@ -85,14 +84,6 @@ class TestRedline5MediationBootstrap:
         assert ci["Bootstrap n"] == 50
         assert ci["判断"] == "✅ 显著"
 
-    def test_all_bootstraps_fail_yields_nan_but_reports_not_significant(self):
-        """失败注入：Y 恒定 → 每次 OLS 退化 → CI 全 NaN，现状仍输出「⚠ 不显著」。
-
-        期望日间修复后：应判定「无法计算」并给出错误说明，而非「不显著」。"""
-        r = mediation_analysis(_make_med_df(y_constant=True), "X", "M", "Y",
-                               n_bootstrap=30, seed=42)
-        ci = r.bootstrap_ci.iloc[0].to_dict()
-        assert np.isnan(ci["CI下限"]) and np.isnan(ci["CI上限"])
-        assert ci["判断"] == "⚠ 不显著"
-        summary = {row["指标"]: row["值"] for row in r.model_summary.to_dict("records")}
-        assert np.isnan(summary["总间接效应"])
+    def test_constant_outcome_is_unavailable_not_a_negative_finding(self):
+        with pytest.raises(MediationInputError, match="无法计算.*恒定"):
+            mediation_analysis(_make_med_df(y_constant=True), "X", "M", "Y", n_bootstrap=30, seed=42)

@@ -23,6 +23,7 @@ from src.paper_writer.defense_qa import (
 
 
 from src.utils.i18n import t
+from src.ui.paper_actions import confirm_paper_file, paper_changed, paper_widget_key, render_draft_preview
 
 logger = logging.getLogger(__name__)
 
@@ -46,8 +47,29 @@ def render_paper_writing_ui():
 
     engine = st.session_state.paper_engine
 
+    def field_key(name):
+        return paper_widget_key(st.session_state, name)
+
     st.title("📝 论文写作")
     st.caption("填写研究信息 → 导入分析结果 → 搜索文献 → 回答确认问题 → 生成初稿")
+    # 固定标签页前的容器位置，提示消失时不重建用户已展开的面板。
+    with st.container():
+        if notice := st.session_state.pop("_paper_notice", ""):
+            st.success(notice)
+        if engine.state.results_omitted:
+            st.info("已保留写作内容。快照未保存论文引用的统计对象，重新生成前请核对并导入分析结果。")
+        if engine.state.analysis_results:
+            active = st.session_state.get("analysis_output") or {}
+            sources = [row.get("snapshot_id") for row in engine.state.analysis_results.values()
+                       if isinstance(row, dict) and row.get("snapshot_id")]
+            if sources:
+                st.caption("论文使用的分析快照 · " + "、".join(map(str, sources)))
+            if active.get("snapshot_id") and active["snapshot_id"] not in sources:
+                st.warning("当前分析与论文引用的结果不同。重新生成前请确认使用哪一次分析。")
+                if st.button("用本次分析替换论文中的结果", key="paper_replace_analysis"):
+                    engine.import_analysis_results({active.get("test_type", "unknown"): active})
+                    paper_changed(st.session_state, "已更新论文使用的分析结果。")
+                    st.rerun()
 
     # ---- 侧边栏 ----
     with st.sidebar:
@@ -82,6 +104,7 @@ def render_paper_writing_ui():
         # 重置
         if st.button("🔄 重置论文", width="stretch"):
             st.session_state.paper_engine = PaperEngine()
+            paper_changed(st.session_state, "论文已重置。", reset=True)
             st.rerun()
 
     # ---- 主区域：分步骤标签页 ----
@@ -92,28 +115,19 @@ def render_paper_writing_ui():
     # ============ 标签页1: 研究信息 ============
     with tab1:
         # 文件导入方法信息
-        with st.expander("📥 从文件导入方法信息（JSON/Excel）", expanded=False):
+        methods_key = "methods_file_upload" + st.session_state.get("_methods_file_upload_suffix", "")
+        with st.expander("📥 从文件导入方法信息（JSON/Excel）", expanded=st.session_state.get(methods_key) is not None):
             methods_file = st.file_uploader(
                 "上传方法信息文件",
                 type=["json", "xlsx", "xls"],
-                key="methods_file_upload",
+                key=methods_key,
                 help=(
                     "支持JSON和Excel格式。"
                     "JSON字段：participants_n, male_ratio, age_mean, age_sd, participants_desc, "
                     "materials, procedure, ethics, control_vars, theoretical, practical, limitations, future"
                 ),
             )
-            if methods_file is not None:
-                import tempfile
-                with tempfile.NamedTemporaryFile(delete=False, suffix=methods_file.name) as tmp:
-                    tmp.write(methods_file.getvalue())
-                    tmp_path = tmp.name
-                try:
-                    engine.import_methods_from_file(tmp_path)
-                    st.success(f"已导入方法信息！")
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"导入失败：{e}")
+            confirm_paper_file(st, methods_file, engine, methods=True)
 
         st.subheader("研究主题与假设")
 
@@ -123,14 +137,14 @@ def render_paper_writing_ui():
                 "研究主题",
                 value=engine.state.topic,
                 placeholder="例如：大学生社交焦虑与自尊的关系研究",
-                key="paper_topic",
+                key=field_key("paper_topic"),
             )
             title_hint = st.text_input(
                 "论文标题（可选，留空则自动生成）",
                 value=engine.state.title_hint,
                 placeholder="不超过25字",
                 help="超 25 字会在生成时按规约钳制（末位「…」标记）",
-                key="paper_title_hint",
+                key=field_key("paper_title_hint"),
             )
 
             # 研究问题
@@ -139,7 +153,7 @@ def render_paper_writing_ui():
                 value="\n".join(engine.state.research_questions),
                 placeholder="例如：\n社交焦虑与自尊之间存在怎样的关系？\n社交焦虑是否存在性别差异？",
                 height=100,
-                key="paper_rq",
+                key=field_key("paper_rq"),
             )
 
         with col_t2:
@@ -148,7 +162,7 @@ def render_paper_writing_ui():
                 value="\n".join(engine.state.hypotheses),
                 placeholder="例如：\nH1: 自尊负向预测社交焦虑\nH2: 社交焦虑存在显著的性别差异",
                 height=150,
-                key="paper_hyp",
+                key=field_key("paper_hyp"),
             )
 
         if st.button("✅ 保存研究主题", key="save_topic"):
@@ -160,7 +174,7 @@ def render_paper_writing_ui():
                 hypotheses=hyps,
                 title_hint=title_hint.strip(),
             )
-            st.success("研究主题已保存！")
+            paper_changed(st.session_state, "研究主题已更新。")
             st.rerun()
 
         st.divider()
@@ -168,46 +182,48 @@ def render_paper_writing_ui():
 
         col_m1, col_m2, col_m3 = st.columns(3)
         with col_m1:
-            n = st.number_input("被试人数", min_value=0, value=engine.state.participants_n, key="paper_n")
-            male_ratio = st.slider("男性比例", 0.0, 1.0, engine.state.male_ratio, 0.05, key="paper_male")
+            n = st.number_input("被试人数", min_value=0, value=engine.state.participants_n, key=field_key("paper_n"))
+            male_ratio = st.number_input("男性比例（0 到 1，可留空）", min_value=0.0, max_value=1.0,
+                                         value=engine.state.male_ratio, step=0.01, key=field_key("paper_male"))
         with col_m2:
-            age_mean = st.number_input("年龄 (M)", min_value=0.0, value=engine.state.age_mean, key="paper_age_m")
-            age_sd = st.number_input("年龄 (SD)", min_value=0.0, value=engine.state.age_sd, key="paper_age_sd")
+            age_mean = st.number_input("年龄 (M)", min_value=0.0, value=engine.state.age_mean, key=field_key("paper_age_m"))
+            age_sd = st.number_input("年龄 (SD)", min_value=0.0, value=engine.state.age_sd, key=field_key("paper_age_sd"))
         with col_m3:
             participants_desc = st.text_area(
                 "被试描述",
                 value=engine.state.participants_desc,
                 placeholder="例如：在校大学生，视力或矫正视力正常，无精神疾病史",
-                key="paper_p_desc",
+                key=field_key("paper_p_desc"),
             )
 
         procedure = st.text_area(
             "施测程序",
             value=engine.state.procedure,
             placeholder="例如：采用网络问卷形式，通过Credamo平台发放，被试在阅读并签署知情同意书后开始作答，完成时间约15-20分钟。",
-            key="paper_proc",
+            key=field_key("paper_proc"),
         )
         ethics = st.text_input(
             "伦理审批信息",
             value=engine.state.ethics,
             placeholder="例如：XX大学伦理委员会批准（批准号：XXX）",
-            key="paper_ethics",
+            key=field_key("paper_ethics"),
         )
 
         # 量表信息
         st.markdown("**测量工具（量表）**")
-        n_materials = st.number_input("量表数量", min_value=0, max_value=10, value=max(1, len(engine.state.materials)), key="n_materials")
+        n_materials = st.number_input("量表数量", min_value=0, max_value=max(10, len(engine.state.materials)),
+                                      value=max(1, len(engine.state.materials)), key=field_key("n_materials"))
         materials = []
         for i in range(int(n_materials)):
             existing = engine.state.materials[i] if i < len(engine.state.materials) else {}
             col_mat1, col_mat2, col_mat3 = st.columns(3)
             with col_mat1:
-                name = st.text_input(f"量表{i+1}名称", value=existing.get("name", ""), key=f"mat_name_{i}")
+                name = st.text_input(f"量表{i+1}名称", value=existing.get("name", ""), key=field_key(f"mat_name_{i}"))
             with col_mat2:
-                items = st.text_input(f"量表{i+1}题数", value=existing.get("items", ""), key=f"mat_items_{i}")
+                items = st.text_input(f"量表{i+1}题数", value=existing.get("items", ""), key=field_key(f"mat_items_{i}"))
             with col_mat3:
-                alpha = st.text_input(f"量表{i+1} α系数", value=existing.get("alpha", ""), key=f"mat_alpha_{i}")
-            source = st.text_input(f"量表{i+1}来源", value=existing.get("source", ""), key=f"mat_src_{i}")
+                alpha = st.text_input(f"量表{i+1} α系数", value=existing.get("alpha", ""), key=field_key(f"mat_alpha_{i}"))
+            source = st.text_input(f"量表{i+1}来源", value=existing.get("source", ""), key=field_key(f"mat_src_{i}"))
             if name:
                 materials.append({"name": name, "items": items, "alpha": alpha, "source": source})
 
@@ -220,33 +236,33 @@ def render_paper_writing_ui():
                 "理论贡献（每行一个）",
                 value="\n".join(engine.state.theoretical_contributions),
                 placeholder="例如：\n揭示了自尊对社交焦虑的影响机制\n拓展了XX理论在中文样本中的应用",
-                key="paper_theo",
+                key=field_key("paper_theo"),
             )
             limit = st.text_area(
                 "研究局限（每行一个）",
                 value="\n".join(engine.state.limitations),
                 placeholder="例如：\n横断设计无法推断因果关系\n样本代表性有限",
-                key="paper_limit",
+                key=field_key("paper_limit"),
             )
         with col_d2:
             pract = st.text_area(
                 "实践意义（每行一个）",
                 value="\n".join(engine.state.practical_implications),
                 placeholder="例如：\n为学校心理健康教育提供实证依据\n为大学生社交焦虑干预提供参考",
-                key="paper_pract",
+                key=field_key("paper_pract"),
             )
             future = st.text_area(
                 "未来方向（每行一个）",
                 value="\n".join(engine.state.future_directions),
                 placeholder="例如：\n采用纵向追踪设计验证因果关系\n扩大样本范围提高代表性",
-                key="paper_future",
+                key=field_key("paper_future"),
             )
 
         control_vars = st.text_input(
             "控制变量（用逗号分隔）",
             value=", ".join(engine.state.control_vars),
             placeholder="例如：性别, 年龄, 年级",
-            key="paper_cvars",
+            key=field_key("paper_cvars"),
         )
 
         if st.button("✅ 保存方法信息", key="save_methods", type="primary"):
@@ -259,7 +275,7 @@ def render_paper_writing_ui():
                 materials=materials,
                 procedure=procedure.strip(),
                 ethics=ethics.strip(),
-                control_vars=[c.strip() for c in control_vars.split(",") if c.strip()],
+                control_vars=[c.strip() for c in control_vars.replace("，", ",").split(",") if c.strip()],
             )
             engine.set_discussion(
                 theoretical=[t.strip() for t in theo.split("\n") if t.strip()],
@@ -267,30 +283,21 @@ def render_paper_writing_ui():
                 limitations=[l.strip() for l in limit.split("\n") if l.strip()],
                 future=[f.strip() for f in future.split("\n") if f.strip()],
             )
-            st.success("方法信息已保存！")
+            paper_changed(st.session_state, "方法信息已更新。")
             st.rerun()
 
     # ============ 标签页2: 文献管理 ============
     with tab2:
         # 文件导入文献
-        with st.expander("📥 从文件导入文献（BibTeX / CSV / JSON）", expanded=False):
+        lit_key = "lit_file_upload" + st.session_state.get("_lit_file_upload_suffix", "")
+        with st.expander("📥 从文件导入文献（BibTeX / CSV / JSON）", expanded=st.session_state.get(lit_key) is not None):
             lit_file = st.file_uploader(
                 "上传文献文件",
                 type=["bib", "csv", "json"],
-                key="lit_file_upload",
+                key=lit_key,
                 help="支持BibTeX (.bib)、CSV (.csv) 和 JSON (.json) 格式的文献引用文件。",
             )
-            if lit_file is not None:
-                import tempfile
-                with tempfile.NamedTemporaryFile(delete=False, suffix=lit_file.name) as tmp:
-                    tmp.write(lit_file.getvalue())
-                    tmp_path = tmp.name
-                try:
-                    engine.import_literature_from_file(tmp_path)
-                    st.success(f"已导入文献！")
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"导入失败：{e}")
+            confirm_paper_file(st, lit_file, engine, methods=False)
 
         st.subheader("文献搜索与管理")
 
@@ -299,7 +306,7 @@ def render_paper_writing_ui():
             lit_search_kw = st.text_input(
                 "搜索关键词（用空格分隔）",
                 placeholder="例如：自尊 社交焦虑 中介效应",
-                key="lit_search_kw",
+                key=field_key("lit_search_kw"),
             )
         with col_l2:
             st.markdown("<br>", unsafe_allow_html=True)
@@ -327,6 +334,7 @@ def render_paper_writing_ui():
                 try:
                     results = future.result()
                     engine.state.suggested_literature = results
+                    paper_changed(st.session_state)
                     engine.state.current_step = "literature_searched"
                     engine.state.logs.append(f"✅ 已搜索到{len(results)}篇相关文献")
                     if results:
@@ -374,17 +382,17 @@ def render_paper_writing_ui():
         st.markdown("**手动添加文献：**")
         col_ua1, col_ua2 = st.columns(2)
         with col_ua1:
-            ua_authors = st.text_input("作者（用逗号分隔）", key="ua_authors", placeholder="温忠麟, 叶宝娟")
-            ua_year = st.text_input("年份", key="ua_year", placeholder="2014")
-            ua_title = st.text_input("标题", key="ua_title", placeholder="中介效应分析: 方法和模型发展")
+            ua_authors = st.text_input("作者（用逗号分隔）", key=field_key("ua_authors"), placeholder="温忠麟, 叶宝娟")
+            ua_year = st.text_input("年份", key=field_key("ua_year"), placeholder="2014")
+            ua_title = st.text_input("标题", key=field_key("ua_title"), placeholder="中介效应分析: 方法和模型发展")
         with col_ua2:
-            ua_journal = st.text_input("期刊", key="ua_journal", placeholder="心理科学进展")
-            ua_relevance = st.text_input("与本文的相关性", key="ua_relevance", placeholder="中介分析方法学参考文献")
-        ua_is_chinese = st.checkbox("中文文献", value=True, key="ua_is_chinese")
+            ua_journal = st.text_input("期刊", key=field_key("ua_journal"), placeholder="心理科学进展")
+            ua_relevance = st.text_input("与本文的相关性", key=field_key("ua_relevance"), placeholder="中介分析方法学参考文献")
+        ua_is_chinese = st.checkbox("中文文献", value=True, key=field_key("ua_is_chinese"))
 
         if st.button("➕ 添加文献", key="add_user_lit"):
             if ua_authors.strip() and ua_title.strip():
-                authors_list = [a.strip() for a in ua_authors.split(",") if a.strip()]
+                authors_list = [a.strip() for a in ua_authors.replace("，", ",").split(",") if a.strip()]
                 engine.add_user_literature([{
                     "key": f"user_{authors_list[0] if authors_list else 'anon'}{ua_year}",
                     "authors": authors_list,
@@ -395,7 +403,7 @@ def render_paper_writing_ui():
                     "source": "user",
                     "relevance": ua_relevance.strip(),
                 }])
-                st.success("文献已添加！")
+                paper_changed(st.session_state, "文献已添加。")
                 st.rerun()
             else:
                 st.error("作者和标题为必填项！")
@@ -408,6 +416,7 @@ def render_paper_writing_ui():
         if st.button("🔮 生成确认问题", type="primary", key="gen_qa"):
             with st.spinner("正在分析信息缺口并生成问题..."):
                 questions = engine.generate_questions()
+                paper_changed(st.session_state)
             st.success(f"已生成 {len(questions)} 个确认问题")
             st.rerun()
 
@@ -425,7 +434,7 @@ def render_paper_writing_ui():
                     answer = st.text_area(
                         "您的回答：",
                         value=current_answer,
-                        key=f"qa_{qid}",
+                        key=field_key(f"qa_{qid}"),
                         height=80,
                         placeholder=q.get("hint", ""),
                     )
@@ -435,7 +444,7 @@ def render_paper_writing_ui():
             if answers:
                 if st.button("💾 保存回答", type="primary", key="save_qa"):
                     engine.answer_questions(answers)
-                    st.success(f"已保存 {len(answers)} 条回答！")
+                    paper_changed(st.session_state, f"已更新 {len(answers)} 条回答。")
                     st.rerun()
 
             # 显示未回答的高优问题
@@ -458,13 +467,16 @@ def render_paper_writing_ui():
             with st.spinner("正在生成论文初稿（可能需要几十秒）..."):
                 try:
                     sections = engine.generate_full_paper()
-                    st.success("论文初稿生成完毕！")
-                    st.balloons()
-                except Exception as e:
-                    st.error(f"生成失败：{e}")
+                    paper_changed(st.session_state, "论文初稿生成完毕。", generated=True)
+                    st.rerun()
+                except Exception as exc:
+                    logger.warning("初稿生成失败（%s）", type(exc).__name__)
+                    st.error("初稿生成失败。请核对方法、文献和导入的分析结果。")
 
         sections = engine.state.generated_sections
         if sections:
+            if engine.state.draft_outdated:
+                st.warning("写作资料已更新，下方仍为上次初稿。请先核对，再决定是否重新生成。")
             st.divider()
             st.subheader("📄 论文预览")
 
@@ -473,119 +485,14 @@ def render_paper_writing_ui():
                 content = sections.get(key, "")
                 if content:
                     with st.expander(f"{label}", expanded=(key in ["title", "abstract"])):
-                        if key == "title":
-                            st.markdown(f"# {content}")
-                        elif key == "abstract":
-                            st.markdown(f"**摘要：** {content}")
-                        elif key == "keywords":
-                            st.markdown(f"**关键词：** {content}")
-                        elif key == "references":
-                            # references is a list
-                            if isinstance(content, list):
-                                for ref in content:
-                                    st.markdown(ref)
-                            else:
-                                st.markdown(content)
-                        else:
-                            st.markdown(content)
+                        render_draft_preview(st, "\n\n".join(content) if isinstance(content, list) else content)
 
             # 导出
             st.divider()
             st.subheader("📥 导出论文")
 
-            export_fmt = st.radio(
-                "选择导出格式",
-                ["📄 Markdown (.md)", "📕 Word (.docx)", "🌐 HTML (.html)"],
-                horizontal=True,
-                key="paper_export_fmt",
-            )
-
-            if st.button("📥 导出论文", type="primary", key="export_paper"):
-                manuscript = engine.assemble_manuscript()
-                if export_fmt.startswith("📄 Markdown"):
-                    import base64
-                    b64 = base64.b64encode(manuscript.encode("utf-8")).decode()
-                    title = sections.get("title", "论文初稿").replace("/", "-")
-                    href = f'<a href="data:text/markdown;base64,{b64}" download="{title}.md">点击下载 Markdown 文件 (.md)</a>'
-                    st.markdown(href, unsafe_allow_html=True)
-                    st.success("✅ Markdown 文件已生成。")
-
-                elif export_fmt.startswith("📕 Word"):
-                    try:
-                        import base64
-                        from docx import Document
-                        from docx.shared import Pt, Cm
-                        import io
-
-                        doc = Document()
-                        style = doc.styles["Normal"]
-                        font = style.font
-                        font.name = "SimSun"
-                        font.size = Pt(12)
-
-                        title_text = sections.get("title", "心理学实证研究")
-                        doc.add_heading(title_text, level=0)
-
-                        doc.add_heading("摘要", level=1)
-                        doc.add_paragraph(sections.get("abstract", ""))
-                        doc.add_paragraph(f"关键词：{sections.get('keywords', '')}")
-
-                        for key, label in section_order:
-                            if key in ["title", "abstract", "keywords", "references"]:
-                                continue
-                            content = sections.get(key, "")
-                            if content:
-                                doc.add_heading(label, level=1)
-                                for para in content.split("\n\n"):
-                                    if para.strip():
-                                        doc.add_paragraph(para.strip())
-
-                        doc.add_heading("参考文献", level=1)
-                        refs = sections.get("references", [])
-                        if isinstance(refs, list):
-                            for ref in refs:
-                                doc.add_paragraph(ref, style="List Number")
-                        else:
-                            doc.add_paragraph(refs)
-
-                        buf = io.BytesIO()
-                        doc.save(buf)
-                        b64 = base64.b64encode(buf.getvalue()).decode()
-                        title = title_text.replace("/", "-")
-                        href = f'<a href="data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,{b64}" download="{title}.docx">点击下载 Word 文档 (.docx)</a>'
-                        st.markdown(href, unsafe_allow_html=True)
-                        st.success("✅ Word 文档已生成。")
-                    except Exception as e:
-                        st.error(f"Word 导出失败：{e}。已为您准备 Markdown 版本。")
-                        import base64
-                        b64 = base64.b64encode(manuscript.encode("utf-8")).decode()
-                        href = f'<a href="data:text/markdown;base64,{b64}" download="论文初稿.md">点击下载 Markdown 文件 (.md)</a>'
-                        st.markdown(href, unsafe_allow_html=True)
-
-                elif export_fmt.startswith("🌐 HTML"):
-                    import base64
-                    title = sections.get("title", "论文初稿")
-                    html_content = f"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<title>{title}</title>
-<style>
-body {{ font-family: 'SimSun', 'Microsoft YaHei', serif; max-width: 800px; margin: 0 auto; padding: 2rem; line-height: 2; }}
-h1 {{ text-align: center; font-size: 1.5em; }}
-h2 {{ border-bottom: 1px solid #333; }}
-ref {{ font-size: 0.9em; }}
-</style>
-</head>
-<body>
-{manuscript.replace(chr(10), '<br>').replace('# ', '<h1>').replace('## ', '<h2>').replace('---', '<hr>').replace('**', '<b>').replace('</b><b>', '')}
-</body>
-</html>"""
-                    b64 = base64.b64encode(html_content.encode("utf-8")).decode()
-                    title_safe = title.replace("/", "-")
-                    href = f'<a href="data:text/html;base64,{b64}" download="{title_safe}.html">点击下载 HTML 文件 (.html)</a>'
-                    st.markdown(href, unsafe_allow_html=True)
-                    st.success("✅ HTML 文件已生成。")
+            from src.ui.paper_actions import render_draft_download
+            render_draft_download(st, engine)
 
     # ============ 标签页5: 答辩模拟 ============
     with tab5:
@@ -600,7 +507,7 @@ ref {{ font-size: 0.9em; }}
                     output = st.session_state.analysis_output
                     test_type = output.get("test_type", "unknown")
                     engine.import_analysis_results({test_type: output})
-                    st.success("分析结果已导入！")
+                    paper_changed(st.session_state, "已导入本次分析的结果。")
                     st.rerun()
 
     st.divider()

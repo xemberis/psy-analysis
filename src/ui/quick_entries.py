@@ -8,9 +8,13 @@
 每个入口一键跳转对应模块，并自动预填合理默认参数。
 """
 
+from html import escape
+
 import streamlit as st
 import pandas as pd
 from typing import Dict, Optional
+
+from src.ui.workspace_chrome import render_analysis_section
 
 
 QUICK_ENTRIES = [
@@ -99,24 +103,11 @@ QUICK_ENTRIES = [
 
 
 def render_quick_entry_homepage(df: Optional[pd.DataFrame] = None):
-    """渲染智能默认首页：三大快捷入口"""
-    st.subheader("选择分析任务")
-    st.caption("从常用研究问题开始；完整方法列表仍保留在页面底部。")
+    """Browse task-oriented starting points before selecting parameters."""
+    render_analysis_section("02", "选择分析任务", "按研究问题找方法。也可以先看任务要求，再上传数据。")
 
-    # v3.7.9: 明确告知用户上传入口位置
-    cur_df = df if df is not None else st.session_state.get("df")
-    if cur_df is not None:
-        n_rows, n_cols = cur_df.shape
-        st.success(f"✅ 已加载数据：{st.session_state.get('file_name', '未知文件')} | {n_rows} 行 × {n_cols} 列")
-    else:
-        st.info(
-            "👆 **第一步**：在 **页面顶部「📁 数据上传」** 处上传你的数据文件（CSV / Excel / SPSS）\n\n"
-            "👇 **第二步**：选择下方的分析类型一键进入"
-        )
-
-    # 4 个入口：2×2 网格
     n = len(QUICK_ENTRIES)
-    per_row = 2 if n >= 4 else n
+    per_row = 3 if n >= 3 else n
     rows_needed = (n + per_row - 1) // per_row
     idx = 0
     for _ in range(rows_needed):
@@ -127,16 +118,18 @@ def render_quick_entry_homepage(df: Optional[pd.DataFrame] = None):
             entry = QUICK_ENTRIES[idx]
             idx += 1
             with cols[c]:
-                with st.container(border=True):
-                    st.subheader(entry["title"])
-                    st.caption(entry["subtitle"])
-                    st.markdown(f"<small>{entry['description']}</small>", unsafe_allow_html=True)
-
-                    st.divider()
-                    st.caption(f"💡 {entry['example']}")
-
+                with st.container(border=True, key=f"psy_task_{entry['id']}"):
+                    cloud = entry["id"] == "ai_item_review"
+                    st.markdown(
+                        f"""<div class="psy-task-copy">
+                        <span class="psy-task-copy__method">{escape('可选 · 需配置 AI' if cloud else entry['subtitle'])}</span>
+                        <h3>{escape(entry['title'])}</h3>
+                        <p>{escape(entry['description'])}</p></div>""",
+                        unsafe_allow_html=True,
+                    )
+                    st.caption(entry["example"])
                     if st.button(f"进入 {entry['title']}", key=f"quick_{entry['id']}",
-                                 type="primary", width="stretch"):
+                                 type="secondary", width="stretch"):
                         st.session_state.quick_entry = entry
                         st.session_state.show_quick_detail = True
                         st.rerun()
@@ -197,35 +190,11 @@ def render_quick_entry_detail():
     df = st.session_state.get("df")
     inspector = st.session_state.get("inspector")
 
-    # v3.7.9: 顶部固定返回按钮 + 面包屑导航——比单纯的 ← 返回更醒目
-    nav_cols = st.columns([1, 4, 1])
-    with nav_cols[0]:
-        if st.button("⬅️ 返回首页", key="back_to_home", type="secondary",
-                     width="stretch"):
-            st.session_state.pop("quick_entry", None)
-            st.session_state.pop("show_quick_detail", None)
-            st.rerun()
-    with nav_cols[1]:
-        st.markdown(
-            f"<div style='padding-top:6px;color:#666;font-size:0.9em;'>"
-            f"📊 数据分析 &nbsp;›&nbsp; <strong>{entry['title']}</strong>"
-            f"</div>",
-            unsafe_allow_html=True,
-        )
-    with nav_cols[2]:
-        if st.button("🏠 主页", key="back_to_main_home", type="secondary",
-                     width="stretch",
-                     help="回到三大快捷入口主页"):
-            st.session_state.pop("quick_entry", None)
-            st.session_state.pop("show_quick_detail", None)
-            st.rerun()
-
-    st.divider()
-
-    st.title(f"{entry['icon']} {entry['title']}")
-    st.caption(entry.get("subtitle", ""))
-
-    st.divider()
+    if st.button("⬅️ 返回分析任务", key="back_to_home", type="secondary"):
+        st.session_state.pop("quick_entry", None)
+        st.session_state.pop("show_quick_detail", None)
+        st.rerun()
+    render_analysis_section("02", entry["title"], entry.get("subtitle", "设置本次分析的变量。"))
 
     # ── 数据未加载提示（v3.7.9 路径 B 优雅处理） ──
     if df is None or inspector is None:
@@ -690,38 +659,45 @@ def _run_quick_analysis(df, test_type: str, dv: str = None, iv: str = None,
     )
 
     with st.spinner("正在执行统计分析..."):
+        from src.ui.analysis_state import apply_free_analysis
+
         output = run_analysis(df, plan)
-        st.session_state.analysis_output = output
-        st.session_state.plan = plan
+        applied = apply_free_analysis(st.session_state, plan, output)
+        failed = any(err.get("severity") == "error" for err in output.get("errors", []))
+        if failed:
+            # 交还主界面显示错误。失败尝试不参与多重比较计数，也不归档为已完成的分析。
+            if not applied:
+                details = " ".join(err["message"] for err in output["errors"] if err["severity"] == "error")
+                st.session_state["_quick_analysis_error"] = f"快捷分析未完成，已保留上次成功的结果。{details}"
+            st.session_state.pop("quick_entry", None)
+            st.session_state.pop("show_quick_detail", None)
+            st.rerun()
+            return
 
         # 记录历史
+        st.session_state["_pending_quick_save"] = True
         history_entry = {
             "test_type": test_type,
             "dv": dep_vars,
             "iv": ind_vars,
         }
-        if "analysis_history" not in st.session_state:
-            st.session_state.analysis_history = []
-        st.session_state.analysis_history.append(history_entry)
+        st.session_state.analysis_history = [*st.session_state.get("analysis_history", []), history_entry]
 
         # 自动归档
         try:
             from src.output.formatter import build_apa7_report
             from src.utils.archive_manager import archive_analysis
+            from src.analysis.runner import analysis_record_settings
             tag = st.session_state.get("archive_tag", "")
             report_md = build_apa7_report(output)
-            params = {
-                "test_type": test_type,
-                "test_name_zh": output.get("test_name_zh", ""),
-                "dependent_vars": dep_vars,
-                "independent_vars": ind_vars,
-                "confidence_level": 0.95,
-            }
+            params = analysis_record_settings(output)
             archive_analysis(df, output, report_md, params,
                            tag=tag, file_name=st.session_state.get("file_name", ""))
         except Exception as exc:
             # s919-13：原先静默 pass ⇒ 用户看到结果却不知道没存档（s918-27 遗留段 L721）
-            st.warning(f"⚠️ 结果已生成，但归档失败（{type(exc).__name__}: {str(exc)[:120]}）")
+            message = f"⚠️ 结果已生成，但归档失败（{type(exc).__name__}）。请下载结果或手动保存工作区。"
+            st.session_state["_quick_archive_notice"] = message
+            st.warning(message)
 
     # 清除快捷入口，让正常流程渲染结果
     st.session_state.pop("quick_entry", None)

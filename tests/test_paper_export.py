@@ -60,6 +60,81 @@ def test_apply_paper_style_layout_is_publication_grade(sample_fig):
     assert styled.layout.template.layout.plot_bgcolor in ("white", "rgba(255,255,255,1)")
 
 
+def test_interval_bands_paths_and_bubble_sizes_survive_paper_style():
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=[0, 1, 2], y=[1, 2, 0], mode="markers", marker_size=[8, 14, 23]))
+    fig.add_trace(go.Scatter(x=[0, 1, 2], y=[1, 2, 0], mode="lines", fill="toself",
+                             line_width=0, fillcolor="rgba(241,80,96,0.25)"))
+    fig.add_annotation(x=1, y=2, text="path", showarrow=True, bordercolor="blue", arrowcolor="blue")
+    styled = apply_paper_style(fig, "mono")
+    assert list(styled.data[0].marker.size) == [8, 14, 23]
+    assert styled.data[1].line.width == 0 and styled.data[1].fillcolor == "rgba(80,80,80,0.18)"
+    assert styled.layout.annotations[0].arrowcolor == styled.layout.annotations[0].bordercolor == "#000000"
+    assert fig.layout.annotations[0].bordercolor == "blue"
+
+
+def test_render_batch_uses_local_scripts_closes_on_error_and_does_not_leak_between_calls(monkeypatch):
+    import os
+    import sys
+    from types import SimpleNamespace
+    import src.visualization.paper_export as pe
+
+    events = []
+
+    class Browser:
+        def __init__(self, **config):
+            assert config["mathjax"] is False and config["plotlyjs"].startswith("file:")
+            assert config["path"] == "temporary-browser" and config["n"] == 1
+
+        async def __aenter__(self):
+            events.append("open")
+            return self
+
+        async def __aexit__(self, *_):
+            events.append("close")
+
+        async def calc_fig(self, fig, opts):
+            events.append(fig)
+            if fig == "bad":
+                raise ValueError("sample-path")
+            return b"png"
+
+    monkeypatch.setitem(sys.modules, "kaleido", SimpleNamespace(Kaleido=Browser))
+    monkeypatch.setattr(pe, "_find_local_chromium", lambda: "temporary-browser")
+    monkeypatch.setenv("BROWSER_PATH", "unchanged")
+    with pytest.raises(ValueError, match="end"):
+        with pe.figure_batch():
+            assert pe._render_static_image("one") == b"png"
+            with pytest.raises(pe.FigureRenderError) as error:
+                pe._render_static_image("bad")
+            assert "sample-path" not in str(error.value)
+            assert pe._render_static_image("two") == b"png"
+            raise ValueError("end")
+    assert pe._render_static_image("three") == b"png"
+    assert events == ["open", "one", "bad", "two", "close", "open", "three", "close"]
+    assert os.environ["BROWSER_PATH"] == "unchanged"
+
+
+def test_renderer_start_failure_does_not_launch_again_until_next_batch(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import src.visualization.paper_export as pe
+
+    starts = []
+
+    def missing(**kwargs):
+        starts.append(True)
+        raise OSError("private-path")
+
+    monkeypatch.setitem(sys.modules, "kaleido", SimpleNamespace(Kaleido=missing))
+    with pe.figure_batch():
+        for _ in range(3):
+            with pytest.raises(pe.KaleidoMissingError) as error:
+                pe._render_static_image(None)
+            assert "private-path" not in str(error.value)
+    assert len(starts) == 1
+
+
 def test_get_palette_label_returns_chinese():
     assert "灰度" in get_palette_label("grayscale")
     assert "彩色" in get_palette_label("color")

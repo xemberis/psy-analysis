@@ -25,3 +25,8 @@ LEGACY_META_FILE = APP_HOME / "autosave_meta.json"
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent.parent
 ARCHIVE_ROOT = _configured_path("PSY_ANALYSIS_ARCHIVE_DIR", REPOSITORY_ROOT / "archive")
 LOG_DIR = _configured_path("PSY_ANALYSIS_LOG_DIR", Path("logs"))
+RECENT_DATASETS_DIR = _configured_path(
+    "PSY_ANALYSIS_RECENT_DIR",
+    APP_HOME / "recent_datasets" if os.environ.get("PSY_ANALYSIS_HOME", "").strip()
+    else REPOSITORY_ROOT / "data" / "recent_datasets",
+)

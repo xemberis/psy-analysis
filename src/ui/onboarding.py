@@ -15,6 +15,7 @@ ONBOARDING_KEY = "onboarding_completed"
 ONBOARDING_STAGE_KEY = "_onboarding_stage"  # welcome / loading / running / done
 SKIP_KEY = "_onboarding_skipped"
 FORCE_SHOW_KEY = "_onboarding_force_show"
+DEMO_KEY = "_onboarding_demo"
 
 
 def is_first_visit() -> bool:
@@ -36,6 +37,7 @@ def mark_onboarding_done():
     st.session_state[ONBOARDING_KEY] = True
     st.session_state.pop(ONBOARDING_STAGE_KEY, None)
     st.session_state.pop(FORCE_SHOW_KEY, None)
+    st.session_state.pop(DEMO_KEY, None)
     try:
         from src.utils.user_prefs import update_pref
         update_pref(ONBOARDING_KEY, True)
@@ -48,6 +50,8 @@ def skip_onboarding():
     st.session_state[SKIP_KEY] = True
     st.session_state[ONBOARDING_KEY] = True
     st.session_state.pop(FORCE_SHOW_KEY, None)
+    st.session_state.pop(ONBOARDING_STAGE_KEY, None)
+    st.session_state.pop(DEMO_KEY, None)
     try:
         from src.utils.user_prefs import update_pref
         update_pref(ONBOARDING_KEY, True)
@@ -62,6 +66,7 @@ def restart_onboarding():
     st.session_state[SKIP_KEY] = False
     st.session_state[FORCE_SHOW_KEY] = True
     st.session_state[ONBOARDING_STAGE_KEY] = "welcome"
+    st.session_state.pop(DEMO_KEY, None)
     try:
         from src.utils.user_prefs import update_pref
         update_pref(ONBOARDING_KEY, False)
@@ -84,6 +89,8 @@ def render_onboarding_card() -> bool:
             _render_loading()
         elif stage == "running":
             _render_running()
+        elif stage == "preview":
+            _render_isolated_preview()
 
     return True
 
@@ -94,14 +101,13 @@ def _render_welcome():
         """
 <div class="psy-hero">
 <span class="psy-hero__eyebrow">5 分钟开始研究</span>
-<h2>👋 欢迎使用心理学研究工具</h2>
+<h1>欢迎使用心理学研究工具</h1>
 <p class="psy-hero__lead">
-你将看到一个完整的<strong>本科论文产出流程</strong>：
-从数据分析到 Word 论文初稿、答辩备战手册、论文版图表，一气呵成。
+可以先用一份<strong>模拟问卷</strong>练习从数据分析到查看结果，也可以直接导入自己的研究数据。
 </p>
 <p class="psy-hero__meta">
-🎯 <strong>5 分钟体验</strong>：用演示数据走完一遍，看看每个产出物长什么样。<br>
-🚀 <strong>直接开始</strong>：跳过演示，进入向导从你自己的研究开始。
+<strong>5 分钟体验</strong>会带你核对样本量、运行检验。<br>
+<strong>直接开始</strong>会跳过演示，进入当前工作区。
 </p>
 </div>
 """,
@@ -144,18 +150,20 @@ def _render_loading():
         """
 <div class="psy-hero psy-hero--info">
 <span class="psy-hero__eyebrow">新手体验 · 1/3</span>
-<h3>📊 加载演示数据</h3>
-<p>正在加载一份模拟的<strong>大学生社交焦虑问卷</strong>（n=200）：</p>
+<h1>加载演示数据</h1>
+<p>本次练习使用一份模拟的<strong>大学生社交焦虑问卷</strong>（n=200）。</p>
 <ul style="margin-top:8px;">
 <li>因变量：社交焦虑总分、自尊总分</li>
 <li>自变量：性别、年级</li>
-<li>含 ~3% 随机缺失（演示数据真实性）</li>
+<li>部分变量含约 3% 的随机缺失</li>
 </ul>
 </div>
 """,
         unsafe_allow_html=True,
     )
 
+    if st.session_state.get(FORCE_SHOW_KEY):
+        st.info("本次演示单独运行。退出演示后，将返回当前研究。")
     if st.button(
         "▶ 加载演示数据并继续",
         type="primary",
@@ -166,10 +174,8 @@ def _render_loading():
         from src.data.inspector import inspect_dataframe
 
         df = generate_demo_questionnaire_data(200)
-        st.session_state.df = df
-        st.session_state.file_name = "演示数据_社交焦虑问卷.csv"
-        st.session_state.meta = {"source_type": "csv", "row_count": 200, "col_count": 10}
-        st.session_state.inspector = inspect_dataframe(df)
+        # 写入主数据会使首次访问判定提前结束，也会覆盖重新打开引导前的项目。
+        st.session_state[DEMO_KEY] = {"df": df, "inspector": inspect_dataframe(df)}
         st.session_state[ONBOARDING_STAGE_KEY] = "running"
         st.rerun()
 
@@ -185,7 +191,7 @@ def _render_running():
         """
 <div class="psy-hero psy-hero--success">
 <span class="psy-hero__eyebrow">新手体验 · 2/3</span>
-<h3>🔬 自动运行 t 检验</h3>
+<h1>自动运行 t 检验</h1>
 <p>系统将自动运行<strong>「比较性别在社交焦虑总分上的差异」</strong>，
 等价于：进入向导 → 选「比较组间差异」→ 推荐独立样本 t 检验 → 一键运行。</p>
 </div>
@@ -193,6 +199,15 @@ def _render_running():
         unsafe_allow_html=True,
     )
 
+    demo = st.session_state.get(DEMO_KEY)
+    if not demo:
+        st.session_state[ONBOARDING_STAGE_KEY] = "loading"
+        st.rerun()
+    df = demo["df"]
+    from src.analysis.data_quality import preview_listwise_missing
+
+    preview = preview_listwise_missing(df, None)
+    st.caption(f"演示数据 {preview.input_rows} 行。按默认缺失处理将保留 {preview.retained_rows} 行。")
     if st.button(
         "▶ 一键运行 t 检验",
         type="primary",
@@ -200,25 +215,36 @@ def _render_running():
         key="ob_run_demo",
     ):
         try:
-            from src.parser.intent_resolver import resolve as resolve_intent
+            from src.parser.intent_resolver import AnalysisPlan
             from src.analysis.runner import run_analysis
 
-            df = st.session_state.df
-            inspector = st.session_state.inspector
-            plan = resolve_intent(
-                df, "比较 性别 各组在 社交焦虑总分 上的差异",
-                col_info=inspector,
-            )
+            inspector = demo["inspector"]
+            plan = AnalysisPlan("independent_ttest", dependent_vars=["社交焦虑总分"], independent_vars=["性别"])
             output = run_analysis(df, plan)
+            failure = next((e for e in output.get("errors", []) if e.get("severity") == "error"), None)
+            if failure or output.get("result") is None:
+                st.error(failure["message"] if failure else "演示未生成有效的检验结果。")
+                return
+            sample_size = int(output["result"].group_stats["N"].sum())
+            if st.session_state.get(FORCE_SHOW_KEY) or st.session_state.get("df") is not None:
+                demo["output"] = output
+                st.session_state[ONBOARDING_STAGE_KEY] = "preview"
+                st.rerun()
 
             # 注入向导上下文（让第 7 步就有数据）
+            from src.utils.workspace import get_upstream_state
+            get_upstream_state(st.session_state)["phase"] = "wizard"
+            st.session_state.df = df
+            st.session_state.file_name = "演示数据_社交焦虑问卷.csv"
+            st.session_state.meta = {"source_type": "csv", "row_count": len(df), "col_count": len(df.columns)}
+            st.session_state.inspector = inspector
             wiz_data = st.session_state.setdefault("undergrad_wizard_data", {})
             wiz_data["df"] = df
             wiz_data["inspector"] = inspector
             wiz_data["wizard_results_context"] = {
                 "test_type": output.get("test_type", "independent_ttest"),
                 "test_name_zh": output.get("test_name_zh", "独立样本t检验"),
-                "sample_size": len(df),
+                "sample_size": sample_size,
                 "dv": "社交焦虑总分",
                 "iv": "性别",
                 "variables": list(df.columns),
@@ -239,6 +265,7 @@ def _render_running():
             wiz_data["plan"] = plan
             wiz_data["analysis_output"] = output
 
+            st.session_state["_post_demo_highlight_pending"] = True
             mark_onboarding_done()
             st.rerun()
         except Exception as e:
@@ -253,9 +280,27 @@ def _render_running():
         st.rerun()
 
 
+def _render_isolated_preview():
+    """已打开研究项目时演示只用临时数据，退出时保留原项目和向导进度。"""
+    from src.ui.renderers import export_excel, export_html, render_result_table, render_preprocessing_record
+
+    demo = st.session_state.get(DEMO_KEY) or {}
+    output = demo.get("output")
+    if output:
+        st.title("演示结果")
+        st.caption("新手体验 · 3/3 · 以下仅为模拟数据")
+        render_preprocessing_record(output)
+        render_result_table(output["result"])
+        export_html(output, demo["df"])
+        export_excel(output)
+    if st.button("返回当前研究", key="ob_return", type="primary"):
+        mark_onboarding_done()
+        st.rerun()
+
+
 def render_post_demo_highlight():
     """演示完成后在第 7 步顶部显示亮点引导（仅一次）。"""
-    if st.session_state.get("_post_demo_highlight_shown"):
+    if not st.session_state.get("_post_demo_highlight_pending"):
         return
     if not st.session_state.get(ONBOARDING_KEY):
         return
@@ -271,4 +316,4 @@ def render_post_demo_highlight():
         "4. **🎁 一键打包论文交付包** — Word + PDF + 图表 + README\n\n"
         "完成体验后，回到侧边栏切换到「📈 数据分析」上传你自己的数据即可。"
     )
-    st.session_state["_post_demo_highlight_shown"] = True
+    st.session_state.pop("_post_demo_highlight_pending", None)

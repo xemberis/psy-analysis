@@ -52,11 +52,12 @@ class TestGoldenWilcoxon:
         assert result.group_stats is not None
         assert len(result.group_stats) == 3
 
-    def test_wilcoxon_effect_ci(self):
+    def test_wilcoxon_effect_without_pearson_fisher_ci(self):
         from src.analysis.nonparametric import wilcoxon_signed_rank
         result = wilcoxon_signed_rank(self.df, col1="pre", col2="post")
-        assert result.effect_size_ci is not None
-        assert "[" in result.effect_size_ci
+        # 此例所有非零差都为负。匹配对秩双列相关不适用 Pearson 的 Fisher 区间。
+        assert result.effect_size == -1
+        assert result.effect_size_ci is None
 
 
 # ===========================================================================

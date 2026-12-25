@@ -20,12 +20,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
+import re
+import stat
 import tempfile
 import threading
 import uuid
 from functools import wraps
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -40,6 +41,27 @@ INDEX_FILE = PROJECTS_DIR / "index.json"
 _IO_LOCK = threading.RLock()
 
 
+def _project_path(identifier: str) -> Path:
+    """索引中的项目编号只能表示当前项目目录内的一份普通工作区文件。"""
+    if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", identifier):
+        raise ValueError("项目编号格式错误。")
+    path = PROJECTS_DIR / f"{identifier}.json"
+    if path == INDEX_FILE:
+        raise ValueError("项目编号不可与索引重名。")
+    return path
+
+
+def _regular_file(path: Path) -> bool:
+    try:
+        state = path.lstat()
+    except FileNotFoundError:
+        return False
+    if (not stat.S_ISREG(state.st_mode) or state.st_nlink != 1
+            or getattr(state, "st_file_attributes", 0) & 0x400):
+        raise OSError("工作区或索引必须为独立的普通文件。")
+    return True
+
+
 @dataclass
 class Project:
     """单个研究项目的元信息。"""
@@ -51,13 +73,16 @@ class Project:
 
     @property
     def file_path(self) -> Path:
-        return PROJECTS_DIR / f"{self.id}.json"
+        return _project_path(self.id)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Project":
+        _project_path(d["id"])
+        if not all(isinstance(d.get(field, ""), str) for field in ("name", "created_at", "updated_at", "note")):
+            raise ValueError("项目名称、时间或备注格式错误。")
         return cls(
             id=d["id"], name=d["name"],
             created_at=d.get("created_at", ""),
@@ -82,8 +107,10 @@ def _locked(func):
     """
     @wraps(func)
     def wrapper(*args, **kwargs):
-        with project_lock(PROJECTS_DIR):
-            with _IO_LOCK:
+        # 文件锁的重入深度按进程计数。先串行本机线程，保证文件锁按同线程嵌套顺序释放。
+        # 否则后台保存与页面读取交错退出时，最外层先退出，后退出的内层不会清除锁文件。
+        with _IO_LOCK:
+            with project_lock(PROJECTS_DIR):
                 return func(*args, **kwargs)
     return wrapper
 
@@ -139,7 +166,7 @@ def _new_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
-def _atomic_write_json(path: Path, payload: Any, *, indent: int | None = None) -> None:
+def _atomic_write_json(path: Path, payload: Any, *, indent: int | None = None, before_replace=None) -> None:
     """在目标目录写临时文件后原子替换，避免中断写盘损坏原项目。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path: Path | None = None
@@ -156,6 +183,8 @@ def _atomic_write_json(path: Path, payload: Any, *, indent: int | None = None) -
             json.dump(payload, temp_file, ensure_ascii=False, default=str, indent=indent)
             temp_file.flush()
             os.fsync(temp_file.fileno())
+        if before_replace is not None:
+            before_replace()
         os.replace(temp_path, path)
     except Exception:
         if temp_path is not None:
@@ -175,11 +204,14 @@ def _recover_index_from_workspaces() -> List[Project]:
         if workspace_file == INDEX_FILE:
             continue
         try:
+            _project_path(workspace_file.stem)
+            if not _regular_file(workspace_file):
+                continue
             modified = datetime.fromtimestamp(workspace_file.stat().st_mtime).strftime(
                 "%Y-%m-%d %H:%M:%S"
             )
-        except OSError:
-            modified = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        except (OSError, ValueError):
+            continue
         recovered.append(Project(
             id=workspace_file.stem,
             name=f"恢复的项目 {workspace_file.stem}",
@@ -192,22 +224,38 @@ def _recover_index_from_workspaces() -> List[Project]:
 
 def _read_index() -> List[Project]:
     with _IO_LOCK:
-        if not INDEX_FILE.exists():
-            return []
+        if not _regular_file(INDEX_FILE):
+            # 索引单独丢失时，仅从本程序生成的编号恢复，不能把任意 JSON 当项目打开。
+            recovered = [p for p in _recover_index_from_workspaces() if re.fullmatch("[0-9a-f]{12}", p.id)]
+            if recovered:
+                _write_index(recovered)
+            return recovered
+        valid = {}
         try:
             with open(INDEX_FILE, encoding="utf-8") as f:
                 data = json.load(f)
             if not isinstance(data, list):
                 raise ValueError("项目索引根节点不是列表")
-            return [Project.from_dict(d) for d in data if isinstance(d, dict)]
-        except (json.JSONDecodeError, OSError, KeyError, TypeError, ValueError):
+            for row in data:
+                try:
+                    project = Project.from_dict(row)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                valid.setdefault(project.file_path, project)
+            if len(valid) != len(data):
+                raise ValueError("项目索引中存在异常条目或重复编号")
+            return list(valid.values())
+        except ValueError:
             # 先隔离损坏索引，再从 workspace 文件重建；隔离失败就抛出，
             # 防止后续 create_project 把唯一的损坏证据覆盖掉。
             backup = INDEX_FILE.with_name(
                 f"index.corrupt.{datetime.now().strftime('%Y%m%d_%H%M%S')}.{uuid.uuid4().hex[:6]}.bak"
             )
             os.replace(INDEX_FILE, backup)
-            recovered = _recover_index_from_workspaces()
+            # 有效条目的名称、时间、备注不因个别坏行丢失。
+            for project in _recover_index_from_workspaces():
+                valid.setdefault(project.file_path, project)
+            recovered = list(valid.values())
             _write_index(recovered)
             logger.error(
                 "项目索引损坏，已隔离到 %s 并恢复 %d 个工作区",
@@ -221,6 +269,14 @@ def _read_index() -> List[Project]:
 def _write_index(projects: List[Project]):
     _ensure_dir()
     _atomic_write_json(INDEX_FILE, [p.to_dict() for p in projects], indent=2)
+
+
+def _mark_recent(projects: List[Project], project: Project) -> None:
+    """同一秒内多次操作也以最后访问的项目为先，保留原时间字段格式。"""
+    project.updated_at = _now_str()
+    projects.remove(project)
+    projects.insert(0, project)
+    _write_index(projects)
 
 
 # --------------------------------------------------------------------------- #
@@ -244,8 +300,8 @@ def get_project(project_id: str) -> Optional[Project]:
 
 
 @_locked
-def create_project(name: str, *, note: str = "") -> Project:
-    """新建空项目，返回 Project。同名允许（用 ID 区分）。"""
+def create_project(name: str, *, note: str = "", initial_workspace: Optional[Dict[str, Any]] = None) -> Project:
+    """先完整写入工作区，再发布索引，避免保存失败留下空白项目。"""
     if not name.strip():
         name = "未命名项目"
     _ensure_dir()
@@ -255,10 +311,21 @@ def create_project(name: str, *, note: str = "") -> Project:
         created_at=now, updated_at=now, note=note,
     )
     projects = _read_index()
-    projects.append(proj)
-    _write_index(projects)
-    # 创建空工作区文件
-    save_workspace(proj.id, {"_schema": "v2.9", "_version": "2.9", "_saved_at": now})
+    if _regular_file(proj.file_path) or any(p.id == proj.id for p in projects):
+        raise FileExistsError("项目编号已存在，未覆盖原项目。")
+    projects.insert(0, proj)
+    workspace = initial_workspace if initial_workspace is not None else {
+        "_schema": "v2.9", "_version": "2.9", "_saved_at": now,
+    }
+    if not isinstance(workspace, dict):
+        raise ValueError("项目工作区应为 JSON 对象。")
+    _atomic_write_json(proj.file_path, workspace)
+    try:
+        _write_index(projects)
+    except Exception:
+        # 仅清理刚刚创建的文件。索引与已有项目保持原样。
+        proj.file_path.unlink(missing_ok=True)
+        raise
     return proj
 
 
@@ -272,8 +339,7 @@ def rename_project(project_id: str, new_name: str) -> bool:
     for p in projects:
         if p.id == project_id:
             p.name = new_name
-            p.updated_at = _now_str()
-            _write_index(projects)
+            _mark_recent(projects, p)
             return True
     return False
 
@@ -284,8 +350,21 @@ def update_note(project_id: str, note: str) -> bool:
     for p in projects:
         if p.id == project_id:
             p.note = note
-            p.updated_at = _now_str()
-            _write_index(projects)
+            _mark_recent(projects, p)
+            return True
+    return False
+
+
+@_locked
+def update_project_details(project_id: str, name: str, note: str) -> bool:
+    """同一次索引提交保存名称与备注，不重写研究数据。"""
+    if not name.strip():
+        return False
+    projects = _read_index()
+    for project in projects:
+        if project.id == project_id:
+            project.name, project.note = name.strip(), note
+            _mark_recent(projects, project)
             return True
     return False
 
@@ -297,29 +376,29 @@ def delete_project(project_id: str) -> bool:
     target = next((p for p in projects if p.id == project_id), None)
     if target is None:
         return False
-    if target.file_path.exists():
+    exists = _regular_file(target.file_path)
+    # 先发布索引，发布失败时原件未动。文件被占用时恢复索引，不报告删除成功。
+    _write_index([p for p in projects if p.id != project_id])
+    if exists:
         try:
             target.file_path.unlink()
-        except Exception:
-            logger.debug("project_manager: 操作失败", exc_info=True)
-            pass
-    projects = [p for p in projects if p.id != project_id]
-    _write_index(projects)
+        except OSError:
+            _write_index(projects)
+            raise
     return True
 
 
 @_locked
-def copy_project(project_id: str, new_name: Optional[str] = None) -> Optional[Project]:
+def copy_project(project_id: str, new_name: Optional[str] = None, *, note=None) -> Optional[Project]:
     """复制一个项目（含工作区数据），返回新项目。"""
     src = get_project(project_id)
     if src is None:
         return None
     new_name = (new_name or f"{src.name} (副本)").strip()
-    new_proj = create_project(new_name, note=src.note)
-    # 复制工作区文件
-    if src.file_path.exists():
-        shutil.copy2(src.file_path, new_proj.file_path)
-    return new_proj
+    workspace = load_workspace(project_id)
+    if not isinstance(workspace, dict):
+        raise ValueError("源项目工作区缺失或无法读取，未创建副本。")
+    return create_project(new_name, note=src.note if note is None else note, initial_workspace=workspace)
 
 
 @_locked
@@ -328,8 +407,7 @@ def touch_project(project_id: str) -> bool:
     projects = _read_index()
     for p in projects:
         if p.id == project_id:
-            p.updated_at = _now_str()
-            _write_index(projects)
+            _mark_recent(projects, p)
             return True
     return False
 
@@ -340,15 +418,30 @@ def touch_project(project_id: str) -> bool:
 
 @_locked
 def save_workspace(project_id: str, workspace: Dict[str, Any]) -> bool:
-    proj = get_project(project_id)
+    projects = _read_index()
+    proj = next((p for p in projects if p.id == project_id), None)
     if proj is None:
         return False
     _ensure_dir()
+    index_updated = False
+
+    def publish_index():
+        # 工作区临时文件已完整落盘。先提交索引，避免索引失败时覆盖唯一的旧工作区。
+        nonlocal index_updated
+        updated = replace(proj, updated_at=_now_str())
+        _write_index([updated, *(p for p in projects if p.id != project_id)])
+        index_updated = True
+
     try:
-        _atomic_write_json(proj.file_path, workspace)
-        touch_project(project_id)
+        _regular_file(proj.file_path)
+        _atomic_write_json(proj.file_path, workspace, before_replace=publish_index)
         return True
     except Exception:
+        if index_updated:
+            try:
+                _write_index(projects)
+            except OSError:
+                logger.warning("工作区未替换，最近访问顺序回退失败。", exc_info=True)
         logger.debug("project_manager: 操作失败", exc_info=True)
         return False
 
@@ -356,9 +449,11 @@ def save_workspace(project_id: str, workspace: Dict[str, Any]) -> bool:
 @_read_locked
 def load_workspace(project_id: str) -> Optional[Dict[str, Any]]:
     proj = get_project(project_id)
-    if proj is None or not proj.file_path.exists():
+    if proj is None:
         return None
     try:
+        if not _regular_file(proj.file_path):
+            return None
         with open(proj.file_path, encoding="utf-8") as f:
             return json.load(f)
     except Exception:
@@ -387,8 +482,9 @@ def migrate_legacy_autosave() -> Optional[Project]:
         logger.debug("project_manager: 操作失败", exc_info=True)
         return None
 
-    proj = create_project(name="自动恢复的工作区", note="从 v3.0 autosave 迁移")
-    save_workspace(proj.id, ws)
+    if not isinstance(ws, dict):
+        return None
+    proj = create_project(name="自动恢复的工作区", note="从 v3.0 autosave 迁移", initial_workspace=ws)
 
     # 清理旧文件
     try:
@@ -413,8 +509,17 @@ def get_active_project_id(session_state: Any) -> Optional[str]:
 
 
 def set_active_project(session_state: Any, project_id: str):
-    session_state[ACTIVE_PROJECT_KEY] = project_id
     touch_project(project_id)
+    if get_active_project_id(session_state) != project_id:
+        # 直接切换的入口也必须丢弃旧项目的时间、错误与在途回执。
+        from src.utils import autosave
+        for key in (
+            autosave.SESSION_RECEIPT_KEY, autosave.SESSION_LAST_PROJECT_KEY,
+            autosave.SESSION_LAST_SAVE_KEY, autosave.SESSION_LAST_SAVED_LABEL_KEY,
+            autosave.SESSION_LAST_ERROR_KEY,
+        ):
+            session_state.pop(key, None)
+    session_state[ACTIVE_PROJECT_KEY] = project_id
 
 
 def get_active_project(session_state: Any) -> Optional[Project]:

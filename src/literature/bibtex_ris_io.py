@@ -52,44 +52,69 @@ class BibEntry:
         return "\n".join(lines)
 
 
+def _bracketed(text: str, start: int) -> tuple[str, int]:
+    """读取嵌套花括号或引号中的字段，保留 LaTeX 的内层分组和转义字符。"""
+    opening = text[start]
+    depth = 0
+    i = start + 1
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}" and depth:
+            depth -= 1
+        elif depth == 0 and ch == ("}" if opening == "{" else '"'):
+            return text[start + 1:i], i + 1
+        i += 1
+    raise ValueError("文献条目的引号或花括号未闭合。")
+
+
 def parse_bibtex(text: str) -> list[BibEntry]:
-    """解析 BibTeX 字符串，返回条目列表。"""
+    """解析常用 BibTeX 条目，包括行内条目、带引号的字段和未加引号的年份。"""
     entries = []
-    pattern = r"@(\w+)\s*\{([^,]*),(.*?)\n\}"
-    matches = re.finditer(pattern, text, re.DOTALL)
-
-    for m in matches:
-        entry_type = m.group(1).lower()
-        citation_key = m.group(2).strip()
-        body = m.group(3)
-
-        entry = BibEntry(entry_type=entry_type, citation_key=citation_key)
-        field_pattern = r"(\w+)\s*=\s*\{(.*?)\}"
-        for fm in re.finditer(field_pattern, body, re.DOTALL):
-            key = fm.group(1).lower()
-            val = fm.group(2).strip()
-            if key == "title":
-                entry.title = val
-            elif key == "author":
-                entry.author = val
-            elif key == "year":
-                entry.year = val
-            elif key == "journal":
-                entry.journal = val
-            elif key == "volume":
-                entry.volume = val
-            elif key == "number":
-                entry.number = val
-            elif key == "pages":
-                entry.pages = val
-            elif key == "doi":
-                entry.doi = val
-            elif key == "abstract":
-                entry.abstract = val
-            elif key == "keywords":
-                entry.keywords = val
+    entry_pattern = re.compile(r"@(\w+)\s*[{(]\s*([^,\n})]+),")
+    field_pattern = re.compile(r"([\w-]+)\s*=\s*")
+    pos = 0
+    while match := entry_pattern.search(text, pos):
+        pos = match.end()
+        kind = match.group(1).lower()
+        if kind in ("comment", "string", "preamble"):
+            continue
+        entry = BibEntry(entry_type=kind, citation_key=match.group(2).strip())
+        while pos < len(text):
+            if text[pos] in "})":
+                pos += 1
+                break
+            if text[pos].isspace() or text[pos] == ",":
+                pos += 1
+                continue
+            if text[pos] == "%":
+                pos = text.find("\n", pos)
+                if pos < 0:
+                    raise ValueError("文献条目未闭合。")
+                continue
+            field = field_pattern.match(text, pos)
+            if not field or field.end() == len(text):
+                raise ValueError(f"第 {len(entries) + 1} 条文献的字段格式有误。")
+            key = field.group(1).lower()
+            pos = field.end()
+            if text[pos] in '{"':
+                val, pos = _bracketed(text, pos)
             else:
-                entry.extra[key] = val
+                end = pos
+                while end < len(text) and text[end] not in ",})":
+                    end += 1
+                val, pos = text[pos:end], end
+            if key in ("title", "author", "year", "journal", "volume", "number", "pages",
+                       "doi", "abstract", "keywords"):
+                setattr(entry, key, val.strip())
+            else:
+                entry.extra[key] = val.strip()
+        else:
+            raise ValueError("文献条目未闭合。")
         entries.append(entry)
     return entries
 

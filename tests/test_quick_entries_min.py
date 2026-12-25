@@ -115,6 +115,29 @@ def test_archiving_is_attempted_once_per_analysis(fake_st):
     _rerun(qe._run_quick_analysis, DF, "independent_ttest", dv="分数", iv="组别")
 
     assert len(fake_st.archive_calls) == 1
+    assert fake_st.session_state["_pending_quick_save"] is True
+
+
+def test_failed_quick_entry_does_not_archive_or_reuse_prior_request_cache(fake_st):
+    state = fake_st.session_state
+    state.update(_analysis_cache_key="previous", _ws_export_json="old", _ws_export_ts="old",
+                 _confirmed_multi_run=("stale",), analysis_history=[{"test_type": "descriptive"}])
+    _rerun(qe._run_quick_analysis, DF, "independent_ttest", dv="分数")
+    assert any(e["severity"] == "error" for e in state["analysis_output"]["errors"])
+    assert not fake_st.archive_calls
+    assert state["analysis_history"] == [{"test_type": "descriptive"}]
+    assert not {"_analysis_cache_key", "_ws_export_json", "_ws_export_ts", "_confirmed_multi_run"} & state.keys()
+
+
+def test_failed_quick_entry_preserves_successful_work_and_warns_after_rerun(fake_st):
+    state = fake_st.session_state
+    previous = {"test_type": "descriptive", "errors": [], "snapshot_id": "prior"}
+    state.update(analysis_output=previous, _analysis_cache_key="current",
+                 analysis_history=[{"test_type": "descriptive"}], quick_entry="test")
+    _rerun(qe._run_quick_analysis, DF, "independent_ttest", dv="分数")
+    assert state["analysis_output"] is previous and state["_analysis_cache_key"] == "current"
+    assert "上次成功" in state["_quick_analysis_error"] and "quick_entry" not in state
+    assert not fake_st.archive_calls and "_pending_quick_save" not in state
 
 
 def test_archiving_failure_lands_results_but_warns(fake_st, monkeypatch):
@@ -132,3 +155,5 @@ def test_archiving_failure_lands_results_but_warns(fake_st, monkeypatch):
     assert "analysis_output" in fake_st.session_state          # ① 控制流未变
     assert len(fake_st.warnings) == 1                          # ② 恰好一条提示
     assert "归档失败" in fake_st.warnings[0] and "OSError" in fake_st.warnings[0]
+    assert fake_st.session_state["_quick_archive_notice"] == fake_st.warnings[0]
+    assert "disk full" not in fake_st.warnings[0]

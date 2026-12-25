@@ -82,9 +82,9 @@ def _render_assumption_status(card: AnalysisResultCard) -> None:
         return
 
     status = card.assumption_status
-    if status == "met":
+    if status in ("met", "passed"):
         st.success("✅ 前提假设满足")
-    elif status == "violated":
+    elif status in ("violated", "failed"):
         st.warning("⚠️ 前提假设不满足，结果需谨慎解读")
     elif status == "partial":
         st.info("ℹ️ 部分前提假设满足")

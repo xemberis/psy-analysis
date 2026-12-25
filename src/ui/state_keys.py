@@ -32,3 +32,8 @@ RECIPE_EXECUTED_KEY = "recipe_executed"
 # 导出
 EXPORT_ALLOWED_KEY = "export_allowed"
 EXPORT_BLOCK_REASONS_KEY = "export_block_reasons"
+
+
+def current_frame(state):
+    """旧项目只有 uploaded_df。主表一旦初始化，清空和替换后都不能回读旧模板。"""
+    return state.get(DATA_FRAME_KEY, state.get("uploaded_df"))

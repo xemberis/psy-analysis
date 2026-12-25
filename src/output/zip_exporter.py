@@ -21,7 +21,37 @@ from __future__ import annotations
 import io
 import json
 import zipfile
+from dataclasses import fields, replace
 from datetime import datetime
+from types import SimpleNamespace
+
+
+def _checked_figures(bundle, warnings):
+    """校验原始 PNG，缺图保留编号，避免坏图破坏整份 Word。"""
+    if not bundle.figures:
+        return bundle
+    from PIL import Image
+
+    figures = []
+    for number, figure in enumerate(bundle.figures, 1):
+        try:
+            with Image.open(io.BytesIO(figure.png_bytes), formats=["PNG"]) as image:
+                image.verify()
+        except (AttributeError, TypeError, ValueError, OSError, SyntaxError, Image.DecompressionBombError):
+            warnings.append(f"figures/figure_{number}.png 未导出，图片缺失或损坏。")
+            figures.append(SimpleNamespace(png_bytes=None, caption="图片缺失或损坏"))
+        else:
+            figures.append(figure)
+    return replace(bundle, figures=figures)
+
+
+def _card_json_value(value):
+    """结果卡只保留数据框尺寸，避免将原始数据写入 JSON。"""
+    if hasattr(value, "to_csv") and hasattr(value, "shape"):
+        return f"<DataFrame shape={value.shape}>"
+    if hasattr(value, "item") and getattr(value, "ndim", None) == 0:
+        return value.item()
+    raise TypeError(f"结果卡包含不可序列化的类型 {type(value).__name__}")
 
 
 def build_deliverable_zip(bundle, mode: str = "standard") -> bytes:
@@ -36,6 +66,8 @@ def build_deliverable_zip(bundle, mode: str = "standard") -> bytes:
     """
     buf = io.BytesIO()
     manifest_entries = []
+    warnings = []
+    bundle = _checked_figures(bundle, warnings)
 
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         # paper.md
@@ -47,26 +79,27 @@ def build_deliverable_zip(bundle, mode: str = "standard") -> bytes:
         try:
             from src.output.docx_exporter import build_deliverable_docx
             docx_bytes = build_deliverable_docx(bundle, mode=mode)
+            if not docx_bytes:
+                raise ValueError("empty DOCX")
+        except Exception:
+            docx_bytes = None
+            warnings.append("paper.docx 生成失败，未导出 Word 和 PDF。")
+        else:
             zf.writestr("paper.docx", docx_bytes)
             manifest_entries.append({"path": "paper.docx", "type": "paper", "format": "docx"})
-        except Exception:
-            pass
 
         # analysis_cards/
         if bundle.analysis_cards:
             for i, card in enumerate(bundle.analysis_cards):
-                card_data = card if isinstance(card, dict) else (card.to_dict() if hasattr(card, "to_dict") else str(card))
-                # s1114：df 等 pandas 对象不可 JSON 序列化——card 带 df 时此处 TypeError 曾使整包导出炸裂
-                # （tables 分支用原始 card 独立循环，不受此剥离影响）。DataFrame 以 to_csv 摘要代替。
-                if isinstance(card_data, dict):
-                    _json_safe = {}
-                    for _k, _v in card_data.items():
-                        if hasattr(_v, "to_csv") and hasattr(_v, "shape"):
-                            _json_safe[_k] = f"<DataFrame shape={_v.shape}>"
-                        else:
-                            _json_safe[_k] = _v
-                    card_data = _json_safe
-                card_json = json.dumps(card_data, ensure_ascii=False, indent=2)
+                if isinstance(card, dict):
+                    card_data = card
+                elif hasattr(card, "to_dict"):
+                    card_data = card.to_dict()
+                else:
+                    from src.analysis.result_card import AnalysisResultCard
+                    card_data = ({f.name: getattr(card, f.name) for f in fields(AnalysisResultCard)}
+                                 if isinstance(card, AnalysisResultCard) else str(card))
+                card_json = json.dumps(card_data, ensure_ascii=False, indent=2, default=_card_json_value)
                 card_path = f"analysis_cards/card_{i + 1}.json"
                 zf.writestr(card_path, card_json)
                 manifest_entries.append({"path": card_path, "type": "analysis_card"})
@@ -93,33 +126,36 @@ def build_deliverable_zip(bundle, mode: str = "standard") -> bytes:
             from src.output.apa_tables import generate_tables_from_card, table_to_csv, table_to_markdown
             apa_tables_data = []
             tbl_num = 0
-            for card in bundle.analysis_cards:
+            for card_number, card in enumerate(bundle.analysis_cards, 1):
                 card_dict = card if isinstance(card, dict) else (card.__dict__ if hasattr(card, '__dict__') else {})
                 try:
                     tables = generate_tables_from_card(card_dict)
-                    for tbl in tables:
-                        tbl_num += 1
-                        tbl.apa_number = tbl_num
-                        # CSV
-                        csv_path = f"tables/table_{tbl_num:03d}_{tbl.table_id}.csv"
-                        zf.writestr(csv_path, table_to_csv(tbl))
-                        manifest_entries.append({"path": csv_path, "type": "table", "format": "csv", "table_id": tbl.table_id})
-                        # Markdown
-                        md_path = f"tables/table_{tbl_num:03d}_{tbl.table_id}.md"
-                        zf.writestr(md_path, table_to_markdown(tbl))
-                        manifest_entries.append({"path": md_path, "type": "table", "format": "markdown", "table_id": tbl.table_id})
-                        # Collect for JSON summary
-                        apa_tables_data.append({
-                            "table_number": tbl_num,
-                            "table_id": tbl.table_id,
-                            "method_id": tbl.method_id,
-                            "title": tbl.title,
-                            "note": tbl.note,
-                            "columns": tbl.columns,
-                            "row_count": len(tbl.rows),
-                        })
                 except Exception:
-                    pass
+                    warnings.append(f"结果卡 {card_number} 的 APA 表格生成失败。")
+                    continue
+                for tbl in tables:
+                    tbl_num += 1
+                    tbl.apa_number = tbl_num
+                    try:
+                        csv_data = table_to_csv(tbl)
+                        md_data = table_to_markdown(tbl)
+                    except Exception:
+                        warnings.append(f"结果卡 {card_number} 的表 {tbl_num} 未导出 CSV 和 Markdown。")
+                        continue
+                    for ext, fmt, data in (("csv", "csv", csv_data), ("md", "markdown", md_data)):
+                        path = f"tables/table_{tbl_num:03d}_{tbl.table_id}.{ext}"
+                        zf.writestr(path, data)
+                        manifest_entries.append({"path": path, "type": "table", "format": fmt, "table_id": tbl.table_id})
+                    apa_tables_data.append({
+                        "card_number": card_number,
+                        "table_number": tbl_num,
+                        "table_id": tbl.table_id,
+                        "method_id": tbl.method_id,
+                        "title": tbl.title,
+                        "note": tbl.note,
+                        "columns": tbl.columns,
+                        "row_count": len(tbl.rows),
+                    })
             if apa_tables_data:
                 zf.writestr("tables/apa_tables.json", json.dumps(apa_tables_data, ensure_ascii=False, indent=2))
                 manifest_entries.append({"path": "tables/apa_tables.json", "type": "table_index"})
@@ -147,24 +183,19 @@ def build_deliverable_zip(bundle, mode: str = "standard") -> bytes:
 
         # paper.pdf (best-effort, never blocks main export)
         pdf_status = "not_attempted"
-        try:
-            from src.output.pdf_exporter import convert_docx_to_pdf
-            docx_for_pdf = None
+        if docx_bytes:
             try:
-                from src.output.docx_exporter import build_deliverable_docx
-                docx_for_pdf = build_deliverable_docx(bundle, mode=mode)
+                from src.output.pdf_exporter import convert_docx_to_pdf
+                pdf_result = convert_docx_to_pdf(docx_bytes)
             except Exception:
-                pass
-            if docx_for_pdf:
-                pdf_result = convert_docx_to_pdf(docx_for_pdf)
+                pdf_status = "error"
+            else:
                 if pdf_result.success and pdf_result.pdf_bytes:
                     zf.writestr("paper.pdf", pdf_result.pdf_bytes)
                     manifest_entries.append({"path": "paper.pdf", "type": "paper", "format": "pdf"})
                     pdf_status = f"success ({pdf_result.method})"
                 else:
-                    pdf_status = f"unavailable: {pdf_result.error}"
-        except Exception as e:
-            pdf_status = f"error: {e}"
+                    pdf_status = "unavailable"
 
         # v5.4: AI 使用声明
         ai_disclosure = _generate_ai_disclosure(bundle)
@@ -190,6 +221,7 @@ def build_deliverable_zip(bundle, mode: str = "standard") -> bytes:
             "file_count": len(manifest_entries) + 1,
             "files": manifest_entries,
             "pdf_status": pdf_status,
+            "warnings": warnings,
         }
         zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
 
@@ -209,7 +241,9 @@ def _generate_paper_md(bundle) -> str:
         lines.append("\n## 统计结果\n")
         for card in bundle.analysis_cards:
             if isinstance(card, dict):
-                lines.append(f"- {card.get('method', '')}: {card.get('apa_text', '')}")
+                lines.append(f"- {card.get('method') or card.get('method_id', '')}: {card.get('apa_text', '')}")
+            elif hasattr(card, "to_markdown"):
+                lines.append(card.to_markdown())
 
     return "\n".join(lines)
 

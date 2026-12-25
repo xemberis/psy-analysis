@@ -1,11 +1,10 @@
 """统一数据加载：CSV / Excel / SPSS，自动检测编码"""
 
 import os
-import logging
 import pandas as pd
-from typing import Tuple, Optional, BinaryIO
+from typing import Tuple
 
-logger = logging.getLogger(__name__)
+from src.data.tabular import DataImportError, check_header, excel_sheets, read_csv, read_excel
 
 MAX_FILE_SIZE_MB = 50
 
@@ -13,84 +12,51 @@ MAX_FILE_SIZE_MB = 50
 def _check_file_size(file_obj):
     """检查文件大小，超过限制则抛出异常"""
     size_bytes = None
-    if hasattr(file_obj, "getvalue"):
-        size_bytes = len(file_obj.getvalue())
-    elif hasattr(file_obj, "seek") and hasattr(file_obj, "tell"):
+    if hasattr(file_obj, "seek") and hasattr(file_obj, "tell"):
         pos = file_obj.tell()
         file_obj.seek(0, 2)
         size_bytes = file_obj.tell()
         file_obj.seek(pos)
-    elif isinstance(file_obj, str) and os.path.exists(file_obj):
+    elif hasattr(file_obj, "getvalue"):
+        size_bytes = len(file_obj.getvalue())
+    elif isinstance(file_obj, (str, os.PathLike)) and os.path.exists(file_obj):
         size_bytes = os.path.getsize(file_obj)
 
     if size_bytes is not None:
         size_mb = size_bytes / (1024 * 1024)
         if size_mb > MAX_FILE_SIZE_MB:
-            raise ValueError(
+            raise DataImportError(
                 f"文件过大（{size_mb:.1f} MB），系统限制为 {MAX_FILE_SIZE_MB} MB。\n"
                 f"建议：只保留分析所需的列，或拆分数据后分批上传。"
             )
 
 
-def load_csv(file_path: str, usecols=None) -> Tuple[pd.DataFrame, dict]:
-    """加载CSV文件，自动检测编码。支持 usecols 只加载指定列以节省内存。"""
-    encodings_to_try = ["utf-8", "gbk", "gb2312", "gb18030", "latin-1"]
-    detected_encoding = None
-    df = None
-
-    read_kwargs = {}
-    if usecols is not None:
-        read_kwargs["usecols"] = usecols
-
-    for enc in encodings_to_try:
-        try:
-            df = pd.read_csv(file_path, encoding=enc, **read_kwargs)
-            detected_encoding = enc
-            break
-        except (UnicodeDecodeError, UnicodeError):
-            continue
-
-    if df is None:
-        raise ValueError(
-            f"无法识别文件编码，已尝试: {encodings_to_try}\n"
-            "请将文件另存为 UTF-8 或 GBK 编码后重试。"
-        )
-
-    meta = {
-        "source_type": "csv",
-        "encoding": detected_encoding,
-        "row_count": len(df),
-        "col_count": len(df.columns),
-    }
-    return df, meta
+def load_csv(file_path, usecols=None, *, text_columns=None) -> Tuple[pd.DataFrame, dict]:
+    """通过与上传预览相同的编码和分隔符检测读取 CSV。"""
+    return read_csv(file_path, usecols=usecols, text_columns=text_columns)
 
 
-def load_excel(file_path: str, sheet_name=None, usecols=None) -> Tuple[pd.DataFrame, dict]:
-    """加载Excel文件，支持指定Sheet名称或索引，以及只加载指定列。
+def load_excel(file_path, sheet_name=None, usecols=None, *, text_columns=None) -> Tuple[pd.DataFrame, dict]:
+    """加载一个工作表，未指定时显式取首个，避免返回表名字典。"""
+    return read_excel(file_path, sheet_name=sheet_name, usecols=usecols, text_columns=text_columns)
 
-    v5.8: pandas 3.x 下 sheet_name=None 永远返回 {sheet: DataFrame} 字典
-    （即使只有一个表），直接崩 'dict' object has no attribute 'columns'。
-    未指定时显式取第一个 sheet 并按名称读取。
-    """
-    if sheet_name is None:
-        try:
-            xls = pd.ExcelFile(file_path, engine="openpyxl")
-            sheet_name = xls.sheet_names[0] if xls.sheet_names else 0
-        except Exception:
-            sheet_name = 0  # ExcelFile 探测失败时退回索引 0
 
-    read_kwargs = {"engine": "openpyxl", "sheet_name": sheet_name}
-    if usecols is not None:
-        read_kwargs["usecols"] = usecols
-    df = pd.read_excel(file_path, **read_kwargs)
-    meta = {
-        "source_type": "excel",
-        "encoding": None,
-        "row_count": len(df),
-        "col_count": len(df.columns),
-        "sheet_name": sheet_name,
-    }
-    return df, meta
+def preview_columns(file_obj, sheet_name=None) -> list:
+    """只读列名。预览失败时让调用方展示错误，避免回退到加载整张表。"""
+    _check_file_size(file_obj)
+    name = str(getattr(file_obj, "name", file_obj)).lower()
+    if name.endswith((".csv", ".tsv")):
+        df, _ = read_csv(file_obj, nrows=0)
+    elif name.endswith((".xlsx", ".xls")):
+        df, _ = read_excel(file_obj, sheet_name=sheet_name, nrows=0)
+    else:
+        return []
+    return df.columns.tolist()
+
+
+def preview_sheets(file_obj) -> list:
+    _check_file_size(file_obj)
+    return excel_sheets(file_obj)
 
 
 def load_spss(file_path: str) -> Tuple[pd.DataFrame, dict]:
@@ -135,76 +101,18 @@ def load_jspsych_json(file_obj) -> Tuple[pd.DataFrame, dict]:
     Returns:
         (DataFrame, metadata_dict)
     """
-    import io
-    import json as _json
+    from src.data.trial_records import read_trial_frame
+    from src.experiment_design.jspsych_data_importer import (
+        _flatten_json_data_column,
+        _normalize_jspsych_columns,
+    )
 
-    # 读出文本
-    if hasattr(file_obj, "read"):
-        raw = file_obj.read()
-        if isinstance(raw, bytes):
-            text = raw.decode("utf-8-sig", errors="replace")
-        else:
-            text = raw
-    elif isinstance(file_obj, (bytes, bytearray)):
-        text = file_obj.decode("utf-8-sig", errors="replace")
-    else:
-        with open(file_obj, "r", encoding="utf-8-sig") as f:
-            text = f.read()
-
-    text = text.lstrip("﻿").strip()
-    if not text:
-        raise ValueError("jsPsych JSON 文件为空。")
-
-    trials = []
-    fmt = ""
-    if text.startswith("["):
-        # JSON 数组
-        try:
-            trials = _json.loads(text)
-        except _json.JSONDecodeError as exc:
-            raise ValueError(f"jsPsych JSON 数组解析失败：{exc}")
-        if not isinstance(trials, list):
-            raise ValueError("jsPsych JSON 顶层不是数组。")
-        fmt = "json_array"
-    else:
-        # JSONL（每行一对象）
-        for ln, line in enumerate(text.splitlines(), 1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                trials.append(_json.loads(line))
-            except _json.JSONDecodeError:
-                # 容错：跳过坏行
-                continue
-        fmt = "jsonl"
-
-    if not trials:
-        raise ValueError("未能从 jsPsych JSON 文件解析到任何试次数据。")
-
-    df = pd.DataFrame(trials)
-
-    # 展开 data 列（jsPsych v6 经典字段）
-    try:
-        from src.experiment_design.jspsych_data_importer import (
-            _flatten_json_data_column,
-            _normalize_jspsych_columns,
-        )
-        warnings: list = []
-        df = _flatten_json_data_column(df, warnings)
-        df = _normalize_jspsych_columns(df)
-    except Exception:
-        logger.debug("jsPsych JSON 高级解析跳过", exc_info=True)
-
-    meta = {
-        "source_type": "jspsych_json",
-        "encoding": "utf-8",
-        "row_count": len(df),
-        "col_count": len(df.columns),
-        "format": fmt,
-        "n_trials": len(trials),
+    frame, meta = read_trial_frame(file_obj)
+    df = _normalize_jspsych_columns(_flatten_json_data_column(frame, meta["warnings"]))
+    return df, {
+        "source_type": "jspsych_json", "encoding": "utf-8",
+        "row_count": len(df), "col_count": len(df.columns), **meta,
     }
-    return df, meta
 
 
 def pivot_jspsych_to_wide(
@@ -263,7 +171,7 @@ def pivot_jspsych_to_wide(
     cond = _resolve(condition_col, ["trial_type", "condition_name", "条件", "stimulus_type"])
     val = _resolve(value_col, ["反应时_ms", "反应时", "rt", "RT", "response_time"])
 
-    agg_func = "mean" if str(agg).lower() == "mean" else "median"
+    agg_func = "median" if str(agg).lower() == "median" else "mean"
     wide = df.pivot_table(
         index=sub, columns=cond, values=val, aggfunc=agg_func
     )
@@ -284,6 +192,31 @@ def pivot_jspsych_to_wide(
     return wide, meta
 
 
+def _document_frame(header, body):
+    """文档表格没有原生数值类型。保留带前导零的编码，拒绝猜测缺格位置。"""
+    check_header(header)
+    for pos, name in enumerate(header, 1):
+        if not name:
+            raise DataImportError(f"表格第 {pos} 列缺少列名，请补全表头。")
+    for pos, row in enumerate(body, 2):
+        if len(row) != len(header):
+            raise DataImportError(f"表格第 {pos} 行有 {len(row)} 列，表头有 {len(header)} 列，请核对单元格。")
+    df = pd.DataFrame(body, columns=header).replace("", pd.NA)
+    text_columns = []
+    for col in df:
+        if df[col].astype("string").str.fullmatch(r"0[0-9]+|[0-9]{16,}").any():
+            df[col] = df[col].astype("string")
+            text_columns.append(col)
+            continue
+        try:
+            df[col] = pd.to_numeric(df[col], errors="raise")
+        except (ValueError, TypeError):
+            pass
+    if text_columns:
+        df.attrs["text_columns"] = text_columns
+    return df
+
+
 def load_word_table(file_obj, table_index: int = 0) -> Tuple[pd.DataFrame, dict]:
     """v3.7 N7+: 从 Word (.docx) 文档中提取表格作为数据源。
 
@@ -297,37 +230,22 @@ def load_word_table(file_obj, table_index: int = 0) -> Tuple[pd.DataFrame, dict]
     try:
         from docx import Document
     except ImportError as exc:
-        raise ValueError("缺少 python-docx 依赖，无法解析 Word 文件。") from exc
+        raise DataImportError("缺少 python-docx 依赖，无法解析 Word 文件。") from exc
 
     doc = Document(file_obj)
     tables = doc.tables
     if not tables:
-        raise ValueError("Word 文档中未找到表格。请将数据存为 CSV/Excel 或在 Word 中插入表格后重试。")
+        raise DataImportError("Word 文档中未找到表格。请将数据存为 CSV/Excel 或在 Word 中插入表格后重试。")
 
     if not (0 <= table_index < len(tables)):
-        raise ValueError(f"表格索引越界：文档共 {len(tables)} 个表格，请求第 {table_index + 1} 个。")
+        raise DataImportError(f"表格索引越界：文档共 {len(tables)} 个表格，请求第 {table_index + 1} 个。")
 
     tbl = tables[table_index]
     rows = [[cell.text.strip() for cell in row.cells] for row in tbl.rows]
     if not rows:
-        raise ValueError("Word 表格为空。")
+        raise DataImportError("Word 表格为空。")
     header, *body = rows
-    if not body:
-        # 仅有表头无数据
-        df = pd.DataFrame(columns=header)
-    else:
-        # 列数不齐时按表头长度截断/补齐
-        n_cols = len(header)
-        norm_body = [r[:n_cols] + [""] * (n_cols - len(r)) for r in body]
-        df = pd.DataFrame(norm_body, columns=header)
-
-    # 数值列尽力转 numeric（失败保留原值）
-    for col in df.columns:
-        try:
-            converted = pd.to_numeric(df[col], errors="raise")
-            df[col] = converted
-        except (ValueError, TypeError):
-            pass
+    df = _document_frame(header, body)
 
     meta = {
         "source_type": "word",
@@ -376,42 +294,40 @@ def load_markdown_table(file_obj, table_index: int = 0) -> Tuple[pd.DataFrame, d
         if "|" in s:
             cur.append(s)
         else:
-            if len(cur) >= 2 and any(sep_re.match(x) for x in cur):
+            if len(cur) >= 2 and sep_re.match(cur[1]):
                 tables.append(cur)
             cur = []
-    if len(cur) >= 2 and any(sep_re.match(x) for x in cur):
+    if len(cur) >= 2 and sep_re.match(cur[1]):
         tables.append(cur)
 
     if not tables:
-        raise ValueError(
+        raise DataImportError(
             "Markdown 文件中未找到表格（GFM 管道格式）。\n"
             "若这是问卷题目而非被试数据，请到「📋 问卷设计 → 📤 上传现有题目」上传。"
         )
     if not (0 <= table_index < len(tables)):
-        raise ValueError(f"表格索引越界：共 {len(tables)} 个表格。")
+        raise DataImportError(f"表格索引越界：共 {len(tables)} 个表格。")
 
     block = tables[table_index]
     parsed_rows = []
-    for ln in block:
-        if sep_re.match(ln):
+    for index, ln in enumerate(block):
+        # 每侧只去掉一个边界符。连续竖线表示空单元格，转义竖线属于正文。
+        cells = _re.split(r"(?<!\\)\|", ln)
+        if not cells[0]:
+            cells.pop(0)
+        if cells and not cells[-1]:
+            cells.pop()
+        if index == 1:
+            if len(cells) != len(parsed_rows[0]):
+                raise DataImportError("Markdown 表格分隔行与表头列数不一致。")
             continue
-        # 切分单元格
-        cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+        cells = [c.strip().replace(r"\|", "|") for c in cells]
         parsed_rows.append(cells)
     if len(parsed_rows) < 2:
-        raise ValueError("Markdown 表格至少需要表头 + 一行数据。")
+        raise DataImportError("Markdown 表格至少需要表头 + 一行数据。")
 
     header, *body = parsed_rows
-    n_cols = len(header)
-    norm_body = [r[:n_cols] + [""] * (n_cols - len(r)) for r in body]
-    df = pd.DataFrame(norm_body, columns=header)
-
-    for col in df.columns:
-        try:
-            converted = pd.to_numeric(df[col], errors="raise")
-            df[col] = converted
-        except (ValueError, TypeError):
-            pass
+    df = _document_frame(header, body)
 
     meta = {
         "source_type": "markdown",
@@ -424,12 +340,13 @@ def load_markdown_table(file_obj, table_index: int = 0) -> Tuple[pd.DataFrame, d
     return df, meta
 
 
-def load_data(file_path_or_bytes, sheet_name=None, usecols=None) -> Tuple[pd.DataFrame, dict]:
+def load_data(file_path_or_bytes, sheet_name=None, usecols=None, *, text_columns=None) -> Tuple[pd.DataFrame, dict]:
     """
     统一入口：根据文件扩展名或BytesIO对象加载数据。
-    支持 CSV (.csv), Excel (.xlsx/.xls), SPSS (.sav), jsPsych (.json/.jsonl),
+    支持 CSV/TSV (.csv/.tsv), Excel (.xlsx/.xls), SPSS (.sav), jsPsych (.json/.jsonl),
     Word 表格 (.docx), Markdown 表格 (.md/.markdown)
     usecols: 只加载指定列（列名列表），可显著降低大文件内存占用。
+    text_columns: CSV/TSV 或 Excel 中按文本保留的列名，只有空字段记作缺失。
     返回 (DataFrame, metadata_dict)
     """
     if hasattr(file_path_or_bytes, "name"):
@@ -449,10 +366,12 @@ def load_data(file_path_or_bytes, sheet_name=None, usecols=None) -> Tuple[pd.Dat
 
     _check_file_size(file_obj)
 
-    if file_name.endswith(".csv"):
-        return load_csv(file_obj, usecols=usecols)
+    if file_name.endswith((".csv", ".tsv")):
+        return load_csv(file_obj, usecols=usecols, text_columns=text_columns)
     elif file_name.endswith((".xlsx", ".xls")):
-        return load_excel(file_obj, sheet_name=sheet_name, usecols=usecols)
+        return load_excel(file_obj, sheet_name=sheet_name, usecols=usecols, text_columns=text_columns)
+    elif text_columns:
+        raise DataImportError("按文本保留列仅支持 CSV、TSV 和 Excel 文件。")
     elif file_name.endswith(".sav"):
         if usecols is not None:
             st = __import__("streamlit", fromlist=["warning"])
@@ -460,28 +379,28 @@ def load_data(file_path_or_bytes, sheet_name=None, usecols=None) -> Tuple[pd.Dat
         return load_spss(file_obj)
     elif file_name.endswith((".json", ".jsonl")):
         df, meta = load_jspsych_json(file_obj)
-        if usecols is not None:
-            df = df[[c for c in usecols if c in df.columns]]
-            meta["col_count"] = len(df.columns)
-        return df, meta
     elif file_name.endswith(".docx"):
         df, meta = load_word_table(file_obj)
-        if usecols is not None:
-            df = df[[c for c in usecols if c in df.columns]]
-            meta["col_count"] = len(df.columns)
-        return df, meta
     elif file_name.endswith((".md", ".markdown")):
         df, meta = load_markdown_table(file_obj)
-        if usecols is not None:
-            df = df[[c for c in usecols if c in df.columns]]
-            meta["col_count"] = len(df.columns)
-        return df, meta
     else:
         raise ValueError(
             f"不支持的文件格式: {file_name}\n"
-            "支持的格式：CSV (.csv), Excel (.xlsx/.xls), SPSS (.sav), "
+            "支持的格式：CSV/TSV (.csv/.tsv), Excel (.xlsx/.xls), SPSS (.sav), "
             "jsPsych (.json/.jsonl), Word (.docx), Markdown (.md)"
         )
+
+    if usecols is not None:
+        selected = list(usecols)
+        if not selected or len(set(selected)) != len(selected) or not set(selected) <= set(df.columns):
+            raise DataImportError("所选列为空、重复或不存在，请核对导入列名。")
+        df = df[selected]
+        meta["col_count"] = len(df.columns)
+    marked = df.attrs.pop("text_columns", ())
+    names = [col for col in df if col in marked]
+    if names:
+        df.attrs["text_columns"] = meta["text_columns"] = names
+    return df, meta
 
 
 def validate_data(df: pd.DataFrame) -> list:
@@ -496,19 +415,16 @@ def validate_data(df: pd.DataFrame) -> list:
         issues.append("⚠ 未检测到任何列。")
         return issues
 
-    # 检查全空列
-    all_na_cols = [c for c in df.columns if df[c].isna().all()]
-    if all_na_cols:
-        issues.append(f"⚠ 以下列全为空值：{', '.join(all_na_cols)}")
-
-    # 检查重复列名
     dup_cols = df.columns[df.columns.duplicated()].tolist()
     if dup_cols:
-        issues.append(f"⚠ 存在重复列名：{', '.join(dup_cols)}")
+        issues.append(f"⚠ 存在重复列名：{', '.join(map(str, dup_cols))}")
 
-    # 检查缺失率
+    # 统一按列计算一次，重复列名和数值表头也可安全检查。
     missing_rate = df.isna().mean()
-    high_missing = missing_rate[missing_rate > 0.2]
+    all_na_cols = missing_rate[missing_rate == 1].index.tolist()
+    if all_na_cols:
+        issues.append(f"⚠ 以下列全为空值：{', '.join(map(str, all_na_cols))}")
+    high_missing = missing_rate[(missing_rate > 0.2) & (missing_rate < 1)]
     for col, rate in high_missing.items():
         issues.append(f"⚠ 列'{col}'缺失率 {rate:.1%}")
 

@@ -23,6 +23,9 @@ def descriptive_stats(df: pd.DataFrame, columns: list = None) -> pd.DataFrame:
         s = pd.to_numeric(df[col], errors="coerce").dropna()
         if len(s) == 0:
             continue
+        # pandas 可空整数在小样本下的偏度、峰度等会返回 pd.NA，统一为可展示的 NaN。
+        if isinstance(s.dtype, pd.api.extensions.ExtensionDtype):
+            s = s.astype(float)
 
         results.append({
             "变量": col,
@@ -54,6 +57,8 @@ def grouped_descriptive(
         s = pd.to_numeric(group[dv], errors="coerce").dropna()
         if len(s) == 0:
             continue
+        if isinstance(s.dtype, pd.api.extensions.ExtensionDtype):
+            s = s.astype(float)
         results.append({
             "组别": str(name),
             "N": len(s),

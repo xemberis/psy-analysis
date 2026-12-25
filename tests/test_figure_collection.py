@@ -109,6 +109,22 @@ def test_serialize_and_restore_preserves_figure(fig, fig2):
     assert len(e0.fig_object.data) == 1
 
 
+def test_restored_collection_keeps_versions_and_repairs_duplicate_widget_keys(fig):
+    first = FigureCollection()
+    signature = dict(test_type="pearson_corr", variables=["a", "b"], chart_type="散点图")
+    first.add(title="同名", fig_object=fig, **signature)
+    first.add(title="同名", fig_object=fig, **signature, snapshot_id="snap_a")
+    rows = first.to_serializable()
+    rows[0].pop("snapshot_id")
+    rows[1]["figure_id"] = rows[0]["figure_id"]
+    restored = FigureCollection.from_serializable(rows)
+    assert len({e.figure_id for e in restored.entries}) == 2
+    assert [e.snapshot_id for e in restored.entries] == ["", "snap_a"]
+    assert restored.find_duplicate(**signature, snapshot_id="snap_b") is None
+    assert restored.find_duplicate(**signature, snapshot_id="snap_a") is restored.entries[1]
+    assert restored.find_duplicate(**{**signature, "variables": ["b", "a"]}, snapshot_id="snap_a") is None
+
+
 def test_session_state_helper_initializes_empty():
     fake_state = {}
     coll = get_collection_from_session(fake_state)

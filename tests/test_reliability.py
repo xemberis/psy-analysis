@@ -1,6 +1,7 @@
 """测试信度分析模块"""
 import pandas as pd
 import numpy as np
+import pytest
 from src.analysis.reliability import cronbach_alpha, split_half_reliability, ReliabilityResult
 
 
@@ -48,3 +49,23 @@ def test_split_half_basic():
     assert isinstance(result, ReliabilityResult)
     assert result.split_half_r is not None
     assert 0 <= result.alpha <= 1
+
+
+def test_split_half_interval_transforms_fisher_bounds():
+    first = np.array([2, 4, 6, 8, 10, 12])
+    second = np.array([2, 6, 4, 10, 8, 11])
+    frame = pd.DataFrame({"q1": 1, "q2": 1, "q3": first - 1, "q4": second - 1})
+    result = split_half_reliability(frame, list(frame.columns))
+
+    assert result.alpha == 0.932
+    # scipy.stats.pearsonr(first, second).confidence_interval() followed
+    # by the monotone Spearman–Brown correction at each endpoint.
+    assert (result.ci_lower, result.ci_upper) == (0.351, 0.993)
+
+
+def test_split_half_perfect_negative_correlation_is_not_zero_reliability():
+    first = np.arange(1, 7)
+    frame = pd.DataFrame({"q1": 1, "q2": 1, "q3": first, "q4": 7 - first})
+
+    with pytest.raises(ValueError, match="反向"):
+        split_half_reliability(frame, list(frame.columns))

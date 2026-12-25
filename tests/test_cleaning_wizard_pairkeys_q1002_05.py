@@ -6,7 +6,7 @@
 :194 写 current_file_name ⇒ :199 读的前置写依赖。
 
 钉法＝AST 源级特征化（UI 函数不经 streamlit session_state 实跑）：
-- 首帧/一键应用/撤销三处成对写逐处断言「两键同写」（同一 if 块内连续两行
+- 首帧/共用 apply/撤销三处成对写逐处断言「两键同写」（同一块内连续两行
   st.session_state[df_key]=… / st.session_state[log_key]=…）；
 - 模板空 data 分支（df is None ⇒ 不进 :125 块）＝「两键零写」由三处成对写穷尽性支撑：
   全文件 df_key 赋值点必须恰为三处且全部成对（多一处裸写即红）；
@@ -37,7 +37,7 @@ def _paired_writes(func):
     """在函数体内找「同块内先写 <x>_df 后写 <x>_log」的成对赋值语句索引集。"""
     pairs = []
     for node in ast.walk(func):
-        if isinstance(node, (ast.If, ast.For, ast.While, ast.Try, ast.With)):
+        if isinstance(node, (ast.FunctionDef, ast.If, ast.For, ast.While, ast.Try, ast.With)):
             body = list(getattr(node, "body", []))
             for a, b in zip(body, body[1:]):
                 if _is_sub_assign(a, "_df") and _is_sub_assign(b, "_log"):
@@ -98,10 +98,18 @@ def test_first_frame_pair_write_lines_are_adjacent():
 
 
 def test_apply_all_pair_write_present():
-    """一键应用分支（矿 :244-245 时点）成对写仍在（同块相邻）。"""
-    pairs = _paired_writes(WIZ)
-    assert len(pairs) >= 2, f"成对写形态缩水：{pairs}"
-    assert any(abs(b - a) == 1 for a, b in pairs), pairs
+    """一键处理和逐项处理均走同一个校验并成对提交数据和日志的函数。"""
+    pairs = _paired_writes(_func(WIZ, "apply"))
+    assert len(pairs) == 1 and pairs[0][1] == pairs[0][0] + 1
+    calls = [node for node in ast.walk(WIZ)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "apply"]
+    assert len(calls) == 6
+    assert any(ast.unparse(node) == "apply(new_df, *steps)" for node in calls)
+    assert {ast.unparse(node.args[0].value.func) for node in calls
+            if isinstance(node.args[0], ast.Starred)} == {
+                "drop_constant_columns", "drop_rows_with_missing", "impute_mean",
+                "impute_median", "winsorize_outliers",
+            }
 
 
 def test_undo_pair_write_present():
@@ -111,13 +119,11 @@ def test_undo_pair_write_present():
 
 
 def test_df_key_writes_exhaustively_paired():
-    """穷尽性：全文件 df 键赋值点恰 8 处（现取 195/244/254/275/280/285/308/320）——
-    3 处成对写（首帧/一键应用/撤销）＋5 处逐项按钮写（df 写＋log.append 步进配对，
-    非「整 log 覆盖」形态）。任何**删除**成对写/裸增 df 写点都会使计数漂移而红。"""
+    """首帧 / apply / 撤销三处都要成对写入，不允许任何单写数据或单写日志。"""
     df_lines = sorted(_all_df_assign_lines(WIZ))
-    assert len(df_lines) == 8, f"df 键赋值点数漂移：{df_lines}"
-    paired_firsts = {a for a, _ in _paired_writes(WIZ)}
-    assert paired_firsts <= set(df_lines), "成对写的 df 行不在赋值点集内（解析漂移）"
+    log_lines = sorted(n.lineno for n in ast.walk(WIZ) if _is_sub_assign(n, "_log"))
+    assert len(df_lines) == len(log_lines) == 3
+    assert sorted(_paired_writes(WIZ)) == list(zip(df_lines, log_lines))
 
 
 # ---------- template_center_panel 前置写依赖 ----------

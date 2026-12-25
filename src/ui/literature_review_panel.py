@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from hashlib import sha256
 from typing import Any, Dict, List, Optional
 
 import streamlit as st
@@ -816,17 +817,18 @@ def _get_llm_config() -> Optional[Dict[str, Any]]:
 _DROP_SUMMARIES_KEY = "_lr_drop_summaries"   # List[PaperSummary.__dict__-like]
 _DROP_REVIEW_KEY = "_lr_drop_review"         # dict: markdown/title/warnings/ok
 _DROP_TOPIC_KEY = "_lr_drop_topic"
+_DROP_PREFLIGHT_KEY = "_lr_drop_preflight"
+_DROP_PARTIAL_KEY = "_lr_drop_include_partial"
 
 
 def _render_drop_and_review_section(upstream: Dict[str, Any]) -> None:
     """上传文献 → 逐篇摘要 → 合成综述 → 导出 Word 的自包含区块。"""
     with st.expander("📥 丢文献 → 自动写综述（上传 PDF / Word / txt）", expanded=False):
-        from src.llm_gateway.active_config import is_llm_active
-
         st.caption(
-            "上传一批文献，系统先对每篇生成结构化摘要，再合成一篇连贯的中文文献综述，可导出 Word。"
-            "给定研究主题时会围绕主题组织。"
+            "先在本机检查文献的文字提取情况，再决定是否交给已配置的 AI 模型生成综述。"
+            "本机检查不调用 AI，也不做 OCR；可替换为带文字层的 PDF，或把缺页文字另存为 TXT 后重新检查。"
         )
+        st.caption("Word 提取范围为正文段落和表格，不含页眉、页脚及脚注。")
 
         default_topic = (upstream.get("research_question") or "").strip()
         topic = st.text_input(
@@ -843,20 +845,15 @@ def _render_drop_and_review_section(upstream: Dict[str, Any]) -> None:
             key="_lr_drop_uploader",
         )
 
-        if not is_llm_active():
-            st.warning("⚠️ 尚未激活 AI 模型（见左上「🤖 AI 模型」）。未激活时只能解析文件，无法生成摘要/综述。")
+        files = [(f.name, f.getvalue()) for f in (uploaded or [])]
+        signature = tuple((name, sha256(content).hexdigest()) for name, content in files)
+        checked = st.session_state.get(_DROP_PREFLIGHT_KEY)
+        if checked and checked[0] != signature:
+            for key in (_DROP_PREFLIGHT_KEY, _DROP_PARTIAL_KEY, _DROP_SUMMARIES_KEY, _DROP_REVIEW_KEY):
+                st.session_state.pop(key, None)
+            checked = None
 
-        run = st.button(
-            "🚀 开始：逐篇摘要 + 合成综述",
-            type="primary",
-            disabled=not uploaded,
-            key="_lr_drop_run",
-        )
-
-        if run and uploaded:
-            files = [(f.name, f.getvalue()) for f in uploaded]
-            # s1004-19 P0（s930-42 普查落地）：ingest 是脏文件常态高概率外部调用面，
-            # 裸奔时任一坏文件拖全页红——包 try 降级为页内 st.error，其余区域不受影响。
+        if st.button("检查文件（仅本机）", disabled=not files, key="_lr_drop_check") and files:
             try:
                 with st.spinner(f"正在解析 {len(files)} 个文件……"):
                     docs = ingest_files(files)
@@ -865,30 +862,70 @@ def _render_drop_and_review_section(upstream: Dict[str, Any]) -> None:
                     f"文献解析失败，已放弃本次批量导入（其余功能不受影响）。"
                     f"请检查文件是否损坏或格式受支持后重试。原因：{exc}"
                 )
-                docs = []
+                st.session_state.pop(_DROP_PREFLIGHT_KEY, None)
+                checked = None
+            else:
+                checked = (signature, docs)
+                st.session_state[_DROP_PREFLIGHT_KEY] = checked
 
-            # 解析告警
+        if checked:
+            docs = checked[1]
+            usable = []
             for d in docs:
+                count = len(d.full_text.strip())
+                can_use = d.extraction_ok and bool(count)
+                state = "部分提取" if can_use and d.is_partial else "可用" if can_use else "不可用"
+                pages = f" · 有文字 {d.pages_extracted}/{d.pages_total} 页" if d.pages_total is not None else ""
+                st.text(f"{d.source_filename}：{state} · {count} 字符{pages}")
                 if d.warnings:
-                    st.warning(f"「{d.source_filename}」：{'；'.join(d.warnings)}")
+                    st.warning("；".join(d.warnings))
+                if can_use:
+                    usable.append(d)
 
-            with st.spinner("正在逐篇生成摘要……（依赖网络，文献多时较慢）"):
-                summaries = summarize_papers(docs, topic=topic, model=None)
-            with st.spinner("正在合成综述正文……"):
-                review = synthesize_review(summaries, topic=topic, model=None)
+            include_partial = False
+            if any(d.is_partial for d in usable):
+                include_partial = st.checkbox(
+                    "同时使用部分提取的文献（仅发送已提取文字）", key=_DROP_PARTIAL_KEY,
+                )
+            selected = [d for d in usable if not d.is_partial or include_partial]
+            st.caption(f"将发送 {len(selected)} / {len(docs)} 个文件中已提取的文字；未选文件不会发送。")
+            # Explicit second step: stage one must not inspect credentials or call a model.
+            if st.button("交给 AI：逐篇摘要 + 合成综述", type="primary", disabled=not selected, key="_lr_drop_run") and selected:
+                from src.llm_gateway.active_config import is_llm_active
 
-            # 持久化到 session_state
-            st.session_state[_DROP_TOPIC_KEY] = topic
-            st.session_state[_DROP_SUMMARIES_KEY] = [
-                {"title": s.title, "structured": s.structured, "ok": s.ok, "error": s.error}
-                for s in summaries
-            ]
-            st.session_state[_DROP_REVIEW_KEY] = {
-                "markdown": review.markdown, "title": review.title,
-                "warnings": review.warnings, "ok": review.ok, "error": review.error,
-            }
+                if not is_llm_active():
+                    st.warning("尚未激活 AI 模型。本机检查已保留；请先在左上「AI 模型」中配置。")
+                else:
+                    _generate_checked_review(selected, topic, total_files=len(docs))
 
         _render_drop_results()
+
+
+def _generate_checked_review(docs, topic: str, *, total_files: int) -> None:
+    with st.spinner("正在逐篇生成摘要……（依赖网络，文献多时较慢）"):
+        summaries = summarize_papers(docs, topic=topic, model=None)
+    with st.spinner("正在合成综述正文……"):
+        review = synthesize_review(summaries, topic=topic, model=None)
+
+    st.session_state[_DROP_TOPIC_KEY] = topic
+    st.session_state[_DROP_SUMMARIES_KEY] = [
+        {"title": s.title, "structured": s.structured, "ok": s.ok, "error": s.error}
+        for s in summaries
+    ]
+    partial_count = sum(doc.is_partial for doc in docs)
+    omitted_count = total_files - len(docs)
+    scope_lines = []
+    if partial_count:
+        scope_lines.append(f"{partial_count} 个文件仅使用提取到的部分文字")
+    if omitted_count:
+        scope_lines.append(f"{omitted_count} 个文件未纳入摘要")
+    markdown = review.markdown
+    if markdown and scope_lines:
+        markdown = f"**文献覆盖说明：** {'；'.join(scope_lines)}。\n\n{markdown}"
+    st.session_state[_DROP_REVIEW_KEY] = {
+        "markdown": markdown, "title": review.title,
+        "warnings": review.warnings, "ok": review.ok, "error": review.error,
+    }
 
 
 def _render_drop_results() -> None:

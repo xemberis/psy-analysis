@@ -81,16 +81,15 @@ class TestMatrixWiring:
 
     def test_weak_pair_star_is_holm_controlled(self):
         # 3 变量族=3：最小 Holm 乘数=3。裸 p∈(0.05/3, 0.05) 的对裸星 "*" 必被拨掉
-        rng = np.random.default_rng(11)
-        n = 60
-        x1 = rng.normal(size=n)
-        x3 = rng.normal(size=n)
-        x2 = 0.25 * x1 + np.sqrt(1 - 0.25**2) * rng.normal(size=n)  # ρ≈0.25
+        # 先去中心再正交化，样本相关固定为 .28、0、0，不再因随机波动跳过关键断言。
+        samples = np.random.default_rng(11).normal(size=(60, 3))
+        axes, _ = np.linalg.qr(samples - samples.mean(axis=0))
+        x1, residual, x3 = axes.T
+        x2 = 0.28 * x1 + np.sqrt(1 - 0.28**2) * residual
         df = pd.DataFrame({"x1": x1, "x2": x2, "x3": x3})
         r = correlation_matrix(df, columns=["x1", "x2", "x3"], method="pearson")
         p_weak = float(r.p_matrix.iloc[0, 1])
-        if not (0.05 / 3 < p_weak < 0.05):
-            pytest.skip("样本未落在 Holm 拨星演示区（语义由 known_family_demotion 钉死）")
+        assert 0.05 / 3 < p_weak < 0.05
         assert r.sig_mask.iloc[0, 1] == ""
 
     def test_partial_correlation_mask_equals_holm_helper(self):

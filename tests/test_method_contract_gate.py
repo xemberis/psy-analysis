@@ -47,7 +47,7 @@ gate 首跑原始输出（完成标准第 3 条要求原文入账）
 `test_alias_group_table_snapshot` 拦**（BASELINE_ALIAS_GROUPS 逐字比对），本件拦不到——
 collapse_cards 变异实测：把 44 个键全塌成一个 builder 时本文件 17 例**全绿**（见 `TestGateBlindSpots`
 第一条注释，那是在陈述失明面而非在检测它）。本件另补的是 gate 接线、三条判据的牙，
-以及"15 个已注册方法无可达专用卡"这一 gate 自己看不见的面（`TestCardCoverageLedger`）。
+以及"13 个已注册方法无可达专用卡"这一 gate 自己看不见的面（`TestCardCoverageLedger`）。
 
 红线：全程只用合成假对象/字典副本驱动 gate，未改 `src/` 任何字节，不涉任何统计数值结论。
 """
@@ -65,7 +65,7 @@ CARD_KEYS_AT_IMPORT = frozenset(result_card._CARD_BUILDERS)
 BASELINE_GATE_ERRORS: list = []
 
 # catalog 中声明了 card 目标的定义数 ⇒ 两张空表时第三条判据应逐条报出这么多条
-CARD_TARGET_DECLARATIONS = 33
+CARD_TARGET_DECLARATIONS = 35
 
 # 注册键里属于"别名 id"的那 6 个（能过 gate，因为它们在 _BY_ID 里）
 REGISTRY_ALIAS_KEYS = frozenset({
@@ -77,8 +77,8 @@ REGISTRY_ALIAS_KEYS = frozenset({
 REGISTERED_WITHOUT_REACHABLE_CARD = frozenset({
     "ai_item_review", "cohens_kappa", "composite_reliability", "criterion_validity",
     "cvi", "fleiss_kappa", "friedman", "icc", "known_groups_validity",
-    "linear_regression", "manova", "point_biserial", "split_half",
-    "test_retest", "welch_anova",
+    "manova", "point_biserial", "split_half",
+    "test_retest",
 })
 
 MSG_MISSING_IN_CATALOG = "registered method is missing from catalog: {}"
@@ -158,7 +158,7 @@ class TestGateTeeth:
         ]
 
     def test_declarative_sweep_covers_every_card_declaration(self):
-        """第三条判据是"全量声明式普查"：两张空表应逐条报出全部 33 处 card 声明。"""
+        """第三条判据是"全量声明式普查"：两张空表应逐条报出全部 35 处 card 声明。"""
         errors = validate_method_contracts({}, {})
         assert len(errors) == CARD_TARGET_DECLARATIONS, errors[:3]
         prefix = "catalog card target is not registered: "
@@ -241,7 +241,7 @@ class TestCardCoverageLedger:
         )
 
     def test_ledger_members_really_take_the_generic_card_branch(self):
-        """账上 15 条今日都真的落到 `暂无专用结果卡模板` 分支（防"清单是抄来的"）。
+        """账上 13 条今日都真的落到 `暂无专用结果卡模板` 分支（防"清单是抄来的"）。
         只用 `{"test_type": id}` 的合成 output 驱动派发，不喂任何统计数值。"""
         for method_id in sorted(REGISTERED_WITHOUT_REACHABLE_CARD):
             card = result_card.build_card_from_output({"test_type": method_id})

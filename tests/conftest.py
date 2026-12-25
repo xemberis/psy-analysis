@@ -18,6 +18,8 @@ import pytest
 
 
 _APP_TEST_FILES = {
+    "test_analysis_html_report.py",
+    "test_pipeline_recipe_ui.py",
     "test_e2e_rendering.py",
     "test_e2e_ui.py",
     "test_e2e_v52_paths.py",

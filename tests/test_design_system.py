@@ -1,6 +1,7 @@
 """前端设计系统与人体工学契约。"""
 
 from pathlib import Path
+import re
 
 from src.ui.design_system import DESIGN_SYSTEM_CSS
 
@@ -15,7 +16,7 @@ def test_design_tokens_and_ergonomic_targets_are_centralized():
         "--psy-text-muted",
         "--psy-radius-md",
         "min-height: 44px",
-        "max-width: 1180px",
+        "max-width: 1280px",
         "@media (max-width: 900px)",
         "flex-wrap: wrap",
         "stFileUploaderDropzone",
@@ -36,7 +37,11 @@ def test_app_renders_design_system_before_accessibility_support():
     assert design_pos < accessibility_pos
     assert "background-color: #fff0f0" not in source
     assert 'initial_sidebar_state="auto"' in source
-    assert source.count('st.title("📈 数据分析")') == 1
+    chrome = (ROOT / "src" / "ui" / "workspace_chrome.py").read_text(encoding="utf-8")
+    assert chrome.count("<h1>数据分析</h1>") == 1
+    assert source.count("render_analysis_header(") == 1
+    assert 'st.title("📈 数据分析")' not in source
+    assert 'aria-current="step"' in chrome
     assert 'value=st.session_state.undergrad_mode' not in source
     assert '"undergrad_mode_toggle" not in st.session_state' in source
 
@@ -64,6 +69,10 @@ def test_wizard_uses_design_system_hero_and_semantic_stepper():
 
 def test_streamlit_theme_matches_design_tokens():
     config = (ROOT / ".streamlit" / "config.toml").read_text(encoding="utf-8")
-    assert 'primaryColor = "#1F5B83"' in config
-    assert 'backgroundColor = "#F7F8FA"' in config
-    assert 'textColor = "#172033"' in config
+    tokens = dict(re.findall(r"--psy-([a-z-]+): (#[0-9a-f]{6});", DESIGN_SYSTEM_CSS))
+    assert tokens["primary"] == "#176653"
+    assert tokens["bg"] == "#f3f6f5"
+    assert tokens["text"] == "#172033"
+    for parameter, name in (("primaryColor", "primary"), ("backgroundColor", "bg"),
+                            ("secondaryBackgroundColor", "surface-soft"), ("textColor", "text")):
+        assert f'{parameter} = "{tokens[name].upper()}"' in config

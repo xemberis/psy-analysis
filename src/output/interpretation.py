@@ -3,6 +3,7 @@
 import pandas as pd
 from typing import Dict, Any
 
+from src.analysis.group_sample import group_p_text, group_number
 from src.analysis.ttest import TTestResult
 from src.analysis.anova import ANOVAResult
 from src.analysis.correlation import CorrResult
@@ -26,6 +27,10 @@ def generate_interpretation(output: Dict[str, Any]) -> str:
     test_name = output.get("test_name_zh", "")
 
     if result is None:
+        desc = output.get("descriptive")
+        if (test_type == "descriptive" and isinstance(desc, pd.DataFrame)
+                and not desc.empty and {"变量", "N"}.issubset(desc.columns)):
+            return _interpret_descriptive(desc)
         return "未能生成解释，因为分析没有产生有效结果。"
 
     if isinstance(result, TTestResult):
@@ -70,20 +75,20 @@ def _interpret_ttest(r: TTestResult, test_type: str) -> str:
         )
 
         g1, g2 = r.group_stats["组别"].values[:2]
-        m1, m2 = r.group_stats["M"].values[:2]
+        m1, m2 = (group_number(v, 2) for v in r.group_stats["M"].values[:2])
 
         if r.p_value < alpha:
-            direction = "高于" if m1 > m2 else "低于"
+            direction = "高于" if r.t_statistic > 0 else "低于"
             lines.append(f"\n✅ **结论：存在显著差异**")
             lines.append(
                 f"{g1}组的均值（{m1}）显著{direction}{g2}组（{m2}），"
-                f"t({r.df:.2f})={r.t_statistic:.3f}, p={r.p_value:.4f}。"
+                f"t({r.df:.2f})={r.t_statistic:.3f}, {group_p_text(r.p_value, 4)}。"
             )
         else:
             lines.append(f"\n❌ **结论：未发现显著差异**")
             lines.append(
                 f"{g1}组（{m1}）和{g2}组（{m2}）之间的差异未达到统计显著水平，"
-                f"t({r.df:.2f})={r.t_statistic:.3f}, p={r.p_value:.4f}。"
+                f"t({r.df:.2f})={r.t_statistic:.3f}, {group_p_text(r.p_value, 4)}。"
             )
 
         lines.append(f"\n📏 **效应量：{r.effect_size_name} = {r.effect_size:.3f}**")
@@ -96,17 +101,18 @@ def _interpret_ttest(r: TTestResult, test_type: str) -> str:
         )
 
         if r.p_value < alpha:
-            direction = "上升" if r.mean_diff > 0 else "下降"
+            # paired_ttest 用第一列减第二列。不能将正差写成第二次测量上升。
+            direction = "高于" if r.t_statistic > 0 else "低于"
             lines.append(f"\n✅ **结论：存在显著差异**")
             lines.append(
-                f"第二次测量得分显著{direction}（相对第一次测量，均值差={r.mean_diff:.3f}），"
-                f"t({r.df})={r.t_statistic:.3f}, p={r.p_value:.4f}。"
+                f"第一列测量均值显著{direction}第二列（第一列减第二列，均值差={group_number(r.mean_diff)}），"
+                f"t({r.df})={r.t_statistic:.3f}, {group_p_text(r.p_value, 4)}。"
             )
         else:
             lines.append(f"\n❌ **结论：未发现显著变化**")
             lines.append(
                 f"前后测之间未发现显著差异，"
-                f"t({r.df})={r.t_statistic:.3f}, p={r.p_value:.4f}。"
+                f"t({r.df})={r.t_statistic:.3f}, {group_p_text(r.p_value, 4)}。"
             )
 
         lines.append(f"\n📏 **效应量：{r.effect_size_name} = {r.effect_size:.3f}**")
@@ -118,19 +124,19 @@ def _interpret_ttest(r: TTestResult, test_type: str) -> str:
         )
 
         if r.p_value < alpha:
-            direction = "高于" if r.mean_diff > 0 else "低于"
+            direction = "高于" if r.t_statistic > 0 else "低于"
             lines.append(f"\n✅ **结论：存在显著差异**")
             lines.append(
-                f"样本均值显著{direction}检验值（均值差={r.mean_diff:.3f}），"
-                f"t({r.df})={r.t_statistic:.3f}, p={r.p_value:.4f}。"
+                f"样本均值显著{direction}检验值（均值差={group_number(r.mean_diff)}），"
+                f"t({r.df})={r.t_statistic:.3f}, {group_p_text(r.p_value, 4)}。"
             )
 
-    # Welch校正提示
+        else:
+            lines.append(f"样本均值与检验值的差异未达到统计显著水平，"
+                         f"t({r.df})={r.t_statistic:.3f}, {group_p_text(r.p_value, 4)}。")
+
     if r.is_welch:
-        lines.append(
-            "\n⚠ 由于两组方差不齐（Levene检验p<0.05），已自动使用Welch校正，"
-            "结果仍可靠。"
-        )
+        lines.append("已采用 Welch t 检验，自由度为校正值。合并标准差的 Cohen's d 仅报告点估计。")
 
     return "\n".join(lines)
 
@@ -139,35 +145,27 @@ def _interpret_anova(r: ANOVAResult, test_type: str) -> str:
     """解释ANOVA结果"""
     lines = ["📊 **结果解读：方差分析（ANOVA）**\n"]
 
-    if test_type == "one_way_anova":
-        lines.append(
-            "单因素方差分析用于比较**三个或更多组**在某项指标上的均值是否存在显著差异。"
-        )
-
+    if test_type in ("one_way_anova", "welch_anova"):
+        welch = r.is_welch or test_type == "welch_anova"
+        method = "Welch 单因素方差分析" if welch else "单因素方差分析"
         f_row = r.table[r.table["来源"] == "组间"].iloc[0]
+        error = r.table[r.table["来源"] == "组内"].iloc[0]
         p_val = float(f_row["p"])
-
-        if p_val < 0.05:
-            lines.append(f"\n✅ **结论：存在显著组间差异**")
-            lines.append(
-                f"至少有一组与其他组之间存在显著差异，"
-                f"F({f_row['df']}, {r.table[r.table['来源']=='组内'].iloc[0]['df']})"
-                f"={f_row['F']}, p={f_row['p']}。"
-            )
-        else:
-            lines.append(f"\n❌ **结论：未发现显著组间差异**")
-            lines.append(f"各组之间无显著差异，F={f_row['F']}, p={f_row['p']}。")
-
+        conclusion = "存在显著组间差异" if p_val < 0.05 else "未发现显著组间差异"
+        lines.append(f"{method}（α = .05）**{conclusion}**，"
+                     f"F({f_row['df']:g}, {error['df']:g})={f_row['F']}，{group_p_text(p_val, 4)}。")
         lines.append(f"\n📏 **效应量：{r.effect_size_name} = {r.effect_size:.3f}**")
         lines.append(_interpret_eta_sq(r.effect_size))
 
-        # 事后检验（s1008-01/Tukey 文案层：声明 p 已族校正——_tukey_hsd 用 studentized
-        # range 分布 p=studentized_range.sf(q,k,df_error)，⭐ 为校正后显著，非裸 0.05 星）
         if r.post_hoc is not None and not r.post_hoc.empty:
-            lines.append("\n🔍 **事后多重比较（Tukey HSD，p 已做族内校正）：**")
-            sig_pairs = r.post_hoc[r.post_hoc["p (Tukey HSD)"] < 0.05]
+            post_method = "Games-Howell" if welch else "Tukey HSD"
+            column = f"p ({post_method})"
+            lines.append(f"\n🔍 **事后多重比较（{post_method}，p 已做族内校正）：**")
+            sig_pairs = r.post_hoc[r.post_hoc[column] < 0.05]
             for _, row in sig_pairs.iterrows():
-                lines.append(f"  • {row['比较']}：p(校正后)={row['p (Tukey HSD)']:.4f} ⭐")
+                lines.append(f"  • {row['比较']}：p(校正后)={row[column]:.6g} ⭐")
+            if sig_pairs.empty:
+                lines.append("校正后未发现显著的两两差异。")
 
     elif test_type == "two_way_anova":
         lines.append(
@@ -181,7 +179,7 @@ def _interpret_anova(r: ANOVAResult, test_type: str) -> str:
                 lines.append(f"\n{icon} {row['来源']}：{sig}（F={row['F']}, p={row['p']}）")
 
     # 假设检验提示
-    if r.assumption_homogeneity and not r.assumption_homogeneity.get("passed", True):
+    if not r.is_welch and r.assumption_homogeneity and not r.assumption_homogeneity.get("passed", True):
         lines.append(
             "\n⚠ 方差齐性假设未满足，建议考虑使用Welch ANOVA或非参数检验。"
         )
@@ -191,37 +189,36 @@ def _interpret_anova(r: ANOVAResult, test_type: str) -> str:
 
 def _interpret_correlation(r: CorrResult) -> str:
     """解释相关分析结果"""
-    lines = ["📊 **结果解读：相关分析**\n"]
-    method = "Pearson" if r.test_type == "pearson" else "Spearman"
-    lines.append(
-        f"{method}相关分析用于衡量两个变量之间的**线性关联程度**。\n"
-        "r的取值范围为[-1, 1]：正值表示正相关（一个变量增大，另一个也增大），"
-        "负值表示负相关（一个变量增大，另一个减小）。"
-    )
-
-    # 找出显著相关（只看下三角）
-    n_vars = len(r.corr_matrix)
+    basis = "Holm 校正后" if r.uses_holm else "未校正"
+    lines = [f"结果解读 · {r.method_label()}", "", f"星号使用{basis}的 p 值，表中的原始 p 值仅供核对。"]
+    if r.test_type.startswith("partial_"):
+        lines.append("每个变量对均控制其余所选变量。")
     sig_pairs = []
-    for i in range(n_vars):
-        for j in range(i + 1, n_vars):
-            p = r.p_matrix.iloc[i, j]
-            if pd.notna(p) and p < 0.05:
-                r_val = r.corr_matrix.iloc[i, j]
-                sig = r.sig_mask.iloc[i, j]
-                sig_pairs.append((
-                    r.corr_matrix.index[i],
-                    r.corr_matrix.columns[j],
-                    r_val, p, sig,
-                ))
+    valid = 0
+    total = 0
+    # 必须读取检验时的标记。四位小数的原始 p 不能还原校正或舍入前的判定。
+    for i in range(len(r.corr_matrix)):
+        for j in range(i + 1, len(r.corr_matrix)):
+            total += 1
+            p, rv = r.p_matrix.iat[i, j], r.corr_matrix.iat[i, j]
+            if pd.isna(p) or pd.isna(rv):
+                continue
+            valid += 1
+            sig = r.sig_mask.iat[i, j]
+            if sig in ("*", "**", "***"):
+                sig_pairs.append((r.corr_matrix.index[i], r.corr_matrix.columns[j], rv, p, sig))
 
     if sig_pairs:
-        lines.append("\n**显著相关：**")
+        lines.append(f"\n按{basis}的 p 值，有 {len(sig_pairs)} 对达到显著性标准。")
         for v1, v2, rv, pv, sig in sorted(sig_pairs, key=lambda x: abs(x[2]), reverse=True):
-            strength = _correlation_strength(abs(rv))
-            lines.append(f"  • {v1} ↔ {v2}：r={rv:.3f}{sig}, p={pv:.4f}（{strength}）")
+            raw_p = "<0.0001" if pv == 0 else f"={pv:.4f}"
+            lines.append(f"  • {v1} ↔ {v2}，相关系数={rv:.3f}{sig}，原始 p{raw_p}")
+    elif valid:
+        lines.append(f"可计算的 {valid} 对中，没有变量对达到{basis}的显著性标准。")
     else:
-        lines.append("\n未发现显著相关（所有p > 0.05）。")
-
+        lines.append("没有可用于判断显著性的变量对。")
+    if total > valid:
+        lines.append(f"另有 {total-valid} 对缺少有效的相关系数或 p 值，请检查样本量和变量取值。")
     return "\n".join(lines)
 
 
@@ -264,38 +261,41 @@ def _interpret_nonparametric(r: NonParamResult) -> str:
             g1, g2 = r.group_stats.iloc[0], r.group_stats.iloc[1]
             if r.p_value < alpha:
                 lines.append(f"✅ **结论：存在显著差异**")
-                lines.append(f"{g1['组别']}组（中位数={g1['中位数']}）和{g2['组别']}组（中位数={g2['中位数']}）之间存在显著差异，U={r.statistic}, p={r.p_value}。")
+                lines.append(f"{g1['组别']}组（中位数={g1['中位数']}）和{g2['组别']}组（中位数={g2['中位数']}）之间存在显著差异，U={r.statistic}, {group_p_text(r.p_value)}。")
             else:
-                lines.append(f"❌ **结论：未发现显著差异**，U={r.statistic}, p={r.p_value}。")
+                lines.append(f"❌ **结论：未发现显著差异**，U={r.statistic}, {group_p_text(r.p_value)}。")
             lines.append(f"\n📏 **效应量：{r.effect_size_name} = {r.effect_size}**")
 
     elif r.test_type == "wilcoxon":
         lines.append("Wilcoxon符号秩检验用于比较**配对样本**的差异，不要求正态分布。\n")
         if r.p_value < alpha:
-            lines.append(f"✅ **结论：存在显著差异**，W={r.statistic}, p={r.p_value}。")
+            lines.append(f"✅ **结论：存在显著差异**，W={r.statistic}, {group_p_text(r.p_value)}。")
         else:
-            lines.append(f"❌ **结论：未发现显著差异**，W={r.statistic}, p={r.p_value}。")
+            lines.append(f"❌ **结论：未发现显著差异**，W={r.statistic}, {group_p_text(r.p_value)}。")
         lines.append(f"\n📏 **效应量：{r.effect_size_name} = {r.effect_size}**")
 
     elif r.test_type == "kruskal_wallis":
-        lines.append("Kruskal-Wallis H检验用于比较**三组及以上独立样本**的分布差异。\n")
+        lines.append("Kruskal-Wallis H检验用于比较**两组及以上独立样本**的分布差异。\n")
         if r.p_value < alpha:
-            lines.append(f"✅ **结论：至少有一组与其他组存在显著差异**，H={r.statistic}, p={r.p_value}。")
+            lines.append(f"✅ **结论：至少有一组与其他组存在显著差异**，H={r.statistic}, {group_p_text(r.p_value)}。")
             if r.post_hoc is not None and not r.post_hoc.empty:
-                lines.append("\n🔍 **Dunn事后多重比较：**")
-                sig = r.post_hoc[r.post_hoc["p (Bonferroni)"] < 0.05]
+                p_column = r.dunn_p_column
+                lines.append(f"\n🔍 **Dunn事后多重比较（{p_column[3:-1]}）**")
+                sig = r.post_hoc[r.post_hoc[p_column] < alpha]
+                if sig.empty:
+                    lines.append("未发现达到显著性标准的组间比较。")
                 for _, row in sig.iterrows():
-                    lines.append(f"  • {row['比较']}：p={row['p (Bonferroni)']:.4f} ⭐")
+                    lines.append(f"  • {row['比较']}：{group_p_text(row[p_column], decimals=4)} ⭐")
         else:
-            lines.append(f"❌ **结论：未发现显著差异**，H={r.statistic}, p={r.p_value}。")
+            lines.append(f"❌ **结论：未发现显著差异**，H={r.statistic}, {group_p_text(r.p_value)}。")
         lines.append(f"\n📏 **效应量：{r.effect_size_name} = {r.effect_size}**")
 
     elif r.test_type == "friedman":
         lines.append("Friedman检验用于比较**重复测量**多个时间点的差异。\n")
         if r.p_value < alpha:
-            lines.append(f"✅ **结论：不同测量条件间存在显著差异**，χ²={r.statistic}, p={r.p_value}。")
+            lines.append(f"✅ **结论：不同测量条件间存在显著差异**，χ²={r.statistic}, {group_p_text(r.p_value)}。")
         else:
-            lines.append(f"❌ **结论：未发现显著差异**，χ²={r.statistic}, p={r.p_value}。")
+            lines.append(f"❌ **结论：未发现显著差异**，χ²={r.statistic}, {group_p_text(r.p_value)}。")
         lines.append(f"\n📏 **效应量：{r.effect_size_name} = {r.effect_size}**")
 
     return "\n".join(lines)
@@ -309,19 +309,25 @@ def _interpret_regression(r: RegressionResult) -> str:
     if r.r_squared > 0:
         lines.append(f"模型解释了因变量 **{r.r_squared*100:.1f}%** 的变异（R²={r.r_squared:.3f}）。")
 
-    if r.f_p < alpha:
-        lines.append(f"✅ 整体回归模型显著，F={r.f_stat}, p={r.f_p}。")
-    else:
-        lines.append(f"❌ 整体回归模型不显著，F={r.f_stat}, p={r.f_p}。")
+    if r.n_used is not None:
+        lines.append(f"回归有效样本量 N={r.n_used}。")
 
-    # 系数
-    sig_coefs = r.coef_table[r.coef_table["p"].apply(lambda x: isinstance(x, (int, float)) and x < 0.05)]
-    if len(sig_coefs) > 0:
+    def p_text(value):
+        return "p < .001" if value < .001 else f"p={value:.4g}"
+
+    if r.f_p is None or r.f_stat is None:
+        lines.append("整体回归模型缺少有效的 F 检验，无法判断显著性。")
+    else:
+        label = "✅ 整体回归模型显著" if r.f_p < alpha else "❌ 整体回归模型不显著"
+        lines.append(f"{label}，F={r.f_stat:.3f}, {p_text(r.f_p)}。")
+
+    predictors = r.coef_table[~r.coef_table["变量"].isin(["常量", "截距"])]
+    sig_coefs = predictors[pd.to_numeric(predictors["p"], errors="coerce") < alpha]
+    if not sig_coefs.empty:
         lines.append("\n**显著预测变量：**")
         for _, row in sig_coefs.iterrows():
-            if row["变量"] != "常量" and row["变量"] != "截距":
-                beta_info = f", β={row.get('β', '')}" if 'β' in row and row.get('β') != 0 else ""
-                lines.append(f"  • {row['变量']}：B={row['B']}{beta_info}, p={row['p']}")
+            beta_info = f", β={row['β']:.4g}" if 'β' in row and row['β'] != 0 else ""
+            lines.append(f"  • {row['变量']}：B={row['B']:.5g}{beta_info}, {p_text(float(row['p']))}")
 
     # VIF
     if r.vif_table is not None:
@@ -340,9 +346,9 @@ def _interpret_reliability(r: ReliabilityResult) -> str:
     # 主指标名称映射
     metric_name = {
         "cronbach_alpha": ("Cronbach's α", "α"),
-        "split_half": ("分半信度（Spearman-Brown 校正）", "r"),
+        "split_half": ("分半信度（Spearman-Brown 校正）", "SB-r"),
         "mcdonald_omega": ("McDonald's ω", "ω"),
-        "composite_reliability": ("组合信度（CR）", "CR"),
+        "composite_reliability": ("组合信度（CR）", "各因子 CR 均值"),
         "icc": (f"组内相关系数 {r.icc_type}".strip(), "ICC"),
         "test_retest": ("重测信度", "r"),
         "cohens_kappa": ("Cohen's κ 评分者一致性", "κ"),
@@ -350,6 +356,8 @@ def _interpret_reliability(r: ReliabilityResult) -> str:
     }
     title, sym = metric_name.get(r.test_type, ("信度分析", "值"))
     lines = [f"📊 **结果解读：{title}**\n"]
+    if not r.is_estimable:
+        return lines[0] + f"{sym} 无法估计，请核对有效作答和测量变异。"
 
     # 通用阈值解读（κ 用 Landis & Koch；其他用 0.70/0.80/0.90）
     if r.test_type in ("cohens_kappa", "fleiss_kappa"):
@@ -377,7 +385,11 @@ def _interpret_reliability(r: ReliabilityResult) -> str:
         else:
             level = "不可接受"
 
-    lines.append(f"{sym} = **{r.alpha}**（95% CI: [{r.ci_lower}, {r.ci_upper}]），属于**{level}**水平。")
+    if r.has_interval:
+        interval = f"{r.ci_method}95% CI [{r.ci_lower}, {r.ci_upper}]"
+    else:
+        interval = "未估计置信区间"
+    lines.append(f"{sym} = **{r.alpha}**（{interval}），属于**{level}**水平。")
     lines.append(f"基于 {r.n_items} 个观测和 {r.n_cases} 个有效样本。")
 
     # 类型专属补充
@@ -570,16 +582,13 @@ def _interpret_advanced(r: AdvancedResult) -> str:
         lines.append(f"效应量 η²p = {r.effect_size}，表示排除协变量后组间差异的解释比例。")
 
     elif r.test_type == "mediation":
-        lines.append("中介分析检验自变量是否通过中介变量间接影响因变量。\n")
-        lines.append(f"中介效应占比：**{r.effect_size*100:.1f}%**。")
-        if r.bootstrap_ci is not None and len(r.bootstrap_ci) > 0:
-            ci = r.bootstrap_ci.iloc[0]
-            if ci["CI下限"] * ci["CI上限"] > 0:
-                lines.append(f"✅ Bootstrap 95% CI = [{ci['CI下限']}, {ci['CI上限']}]，不包含0，中介效应显著。")
-            else:
-                lines.append(f"⚠ Bootstrap 95% CI = [{ci['CI下限']}, {ci['CI上限']}]，包含0，中介效应不显著。")
-        if r.warning:
-            lines.append(f"\n{r.warning}")
+        from src.output.mediation_summary import mediation_summary, valid_intervals
+
+        lines.append(mediation_summary(r))
+        if r.missing_warning:
+            lines.append(r.missing_warning)
+        if valid_intervals(r):
+            lines.append("请按路径分别核对区间。多个中介变量的总间接效应另列一行。")
 
     elif r.test_type == "moderation":
         lines.append("调节分析检验某个变量是否改变自变量对因变量的影响强度。\n")
@@ -603,14 +612,20 @@ def _interpret_descriptive(desc_df: pd.DataFrame) -> str:
     """解释描述统计结果"""
     lines = ["📊 **描述性统计结果**\n"]
     n_vars = len(desc_df)
-    total_n = desc_df["N"].max() if "N" in desc_df.columns else "?"
+    counts = pd.to_numeric(desc_df["N"], errors="coerce").dropna() if "N" in desc_df else pd.Series(dtype=float)
+    if counts.empty:
+        lines.append(f"共分析了 {n_vars} 个变量，未记录有效样本量。")
+    elif counts.min() == counts.max():
+        lines.append(f"共分析了 {n_vars} 个变量，每列有效样本量 N = {counts.max():g}。")
+    else:
+        lines.append(f"共分析了 {n_vars} 个变量，各列有效样本量 N = {counts.min():g}–{counts.max():g}。")
 
-    lines.append(f"共分析了 {n_vars} 个变量，样本量 N = {total_n}。")
-
-    if "M" in desc_df.columns and "SD" in desc_df.columns:
+    if {"变量", "M", "SD"}.issubset(desc_df.columns):
         lines.append("\n**变量概况：**")
         for _, row in desc_df.iterrows():
-            lines.append(f"  • {row['变量']}：M = {row['M']}, SD = {row['SD']}")
+            mean = row["M"] if pd.notna(row["M"]) else "未计算"
+            sd = row["SD"] if pd.notna(row["SD"]) else "未计算"
+            lines.append(f"  • {row['变量']}：M = {mean}, SD = {sd}")
 
     return "\n".join(lines)
 

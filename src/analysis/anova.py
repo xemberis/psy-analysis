@@ -6,6 +6,9 @@ import numpy as np
 from scipy import stats
 from dataclasses import dataclass
 from typing import Optional, List
+from numbers import Real
+
+from .group_sample import grouped_sample, levene_result
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +24,8 @@ class ANOVAResult:
     assumption_homogeneity: Optional[dict] = None
     assumption_sphericity: Optional[dict] = None
     corrected_table: Optional[pd.DataFrame] = None  # GG校正
+    is_welch: bool = False
+    confidence_level: float = 0.95
 
 
 def _eta_sq_ci(f_val, df1, df2, eta_sq, confidence=0.95):
@@ -31,25 +36,39 @@ def _eta_sq_ci(f_val, df1, df2, eta_sq, confidence=0.95):
     """
     from scipy.optimize import brentq
 
-    def ncp_lower(lambda_val):
-        nc = stats.ncf.ppf((1 - confidence) / 2, df1, df2, lambda_val)
-        return nc - f_val
+    if not np.isfinite(f_val) or f_val <= 0:
+        return ""
 
-    def ncp_upper(lambda_val):
-        nc = stats.ncf.ppf((1 + confidence) / 2, df1, df2, lambda_val)
-        return nc - f_val
+    def endpoint(target):
+        # 观测 F 固定时 CDF 随非中心参数递减，非中心参数的下界为 0。
+        if stats.f.cdf(f_val, df1, df2) <= target:
+            return 0.0
+        ncp = brentq(
+            lambda nc: stats.ncf.cdf(f_val, df1, df2, nc) - target,
+            0, max(100, (f_val + 1) * df1 * 20), maxiter=200,
+        )
+        return round(float(ncp / (ncp + df1 + df2 + 1)), 3)
 
     try:
-        # 下界
-        if f_val > 1e-6:
-            ncp_low = brentq(ncp_lower, 0, f_val * 100 + 100, maxiter=200)
-            ncp_high = brentq(ncp_upper, 0, f_val * 100 + 100, maxiter=200)
-            ci_low = ncp_low / (ncp_low + df1 + df2 + 1)
-            ci_high = ncp_high / (ncp_high + df1 + df2 + 1)
-            return f"[{round(max(0, ci_low), 3)}, {round(min(1, ci_high), 3)}]"
-    except Exception as exc:
+        tail = (1 - confidence) / 2
+        low, high = endpoint(1 - tail), endpoint(tail)
+        return f"[{low}, {high}]" if high > 0 else ""
+    except (RuntimeError, ValueError, OverflowError) as exc:
         logger.debug("_eta_sq_ci: 统计回退 %s", exc)
-    return ""
+        return ""
+
+
+def _one_way_sample(df, dv, iv, confidence):
+    if not isinstance(confidence, Real) or not 0 < confidence < 1:
+        raise ValueError("方差分析置信水平必须大于 0 且小于 1。")
+    clean, _, _ = grouped_sample(df, dv, iv)
+    grouped = clean.groupby(iv, observed=True)
+    if grouped.ngroups < 2:
+        raise ValueError("至少需要2个有效分组进行方差分析。")
+    names, groups = zip(*((str(name), group[dv].to_numpy()) for name, group in grouped))
+    if len(clean) <= len(groups):
+        raise ValueError("组内自由度不足，至少一组需要 2 个有效测量。")
+    return clean, groups, names
 
 
 def one_way_anova(
@@ -61,61 +80,37 @@ def one_way_anova(
     """
     单因素被试间方差分析 + Tukey HSD 事后检验。
     """
-    groups = []
-    group_names = []
-    clean_df = df[[dv, iv]].dropna()
-
-    for name, group in clean_df.groupby(iv):
-        groups.append(pd.to_numeric(group[dv], errors="coerce").dropna().values)
-        group_names.append(str(name))
-
-    if len(groups) < 2:
-        raise ValueError("至少需要2个分组进行方差分析。")
-
-    # 方差齐性检验
-    levene_stat, levene_p = stats.levene(*groups)
-    equal_var = levene_p > 0.05
-
-    # One-way ANOVA
-    f_stat, p_val = stats.f_oneway(*groups)
-
-    # 效应量 η²
+    _, groups, group_names = _one_way_sample(df, dv, iv, confidence)
+    # 直接累加组内偏差平方，避免两个大平方和相减时丢失残差。
     grand_mean = np.concatenate(groups).mean()
     ss_between = sum(len(g) * (g.mean() - grand_mean) ** 2 for g in groups)
-    ss_total = sum(((g - grand_mean) ** 2).sum() for g in groups)
-    ss_within = ss_total - ss_between
-    eta_sq = ss_between / ss_total if ss_total > 0 else 0.0
+    ss_within = sum(((g - g.mean()) ** 2).sum() for g in groups)
+    ss_total = ss_between + ss_within
+    if all(np.ptp(g) == 0 for g in groups) or not 0 < ss_within <= ss_total < np.inf:
+        raise ValueError("组内方差为零或平方和超出计算范围，无法进行方差分析。")
+    eta_sq = ss_between / ss_total
+    homogeneity = levene_result(groups)
 
     # η² CI（非中心F）
     n_groups = len(groups)
     n_total = sum(len(g) for g in groups)
     df1 = n_groups - 1
     df2 = n_total - n_groups
+    f_stat = (ss_between / df1) / (ss_within / df2)
+    if not np.isfinite(f_stat):
+        raise ValueError("F 统计量超出计算范围，请调整测量单位。")
+    p_val = stats.f.sf(f_stat, df1, df2)
     eta_sq_ci = _eta_sq_ci(f_stat, df1, df2, eta_sq, confidence)
 
-    # 组统计
-    group_means = [round(g.mean(), 2) for g in groups]
-    group_std = [round(g.std(), 2) for g in groups]
-    group_n = [len(g) for g in groups]
-
-    table_rows = []
-    for i, name in enumerate(group_names):
-        table_rows.append({
-            "组别": name,
-            "N": group_n[i],
-            "M": group_means[i],
-            "SD": group_std[i],
-        })
-
     anova_table = pd.DataFrame([
-        {"来源": "组间", "SS": round(ss_between, 3), "df": df1,
-         "MS": round(ss_between / df1, 3),
-         "F": round(float(f_stat), 3), "p": round(float(p_val), 4)},
-        {"来源": "组内", "SS": round(ss_within, 3),
+        {"来源": "组间", "SS": float(ss_between), "df": df1,
+         "MS": float(ss_between / df1),
+         "F": round(float(f_stat), 3), "p": float(p_val)},
+        {"来源": "组内", "SS": float(ss_within),
          "df": df2,
-         "MS": round(ss_within / df2, 3),
+         "MS": float(ss_within / df2),
          "F": "", "p": ""},
-        {"来源": "总计", "SS": round(ss_total, 3), "df": n_total - 1,
+        {"来源": "总计", "SS": float(ss_total), "df": n_total - 1,
          "MS": "", "F": "", "p": ""},
     ])
 
@@ -131,11 +126,8 @@ def one_way_anova(
         effect_size_name="η²",
         effect_size_ci=eta_sq_ci,
         post_hoc=post_hoc,
-        assumption_homogeneity={
-            "passed": equal_var,
-            "statistic": round(float(levene_stat), 3),
-            "p_value": round(float(levene_p), 4),
-        },
+        confidence_level=confidence,
+        assumption_homogeneity=homogeneity,
     )
 
 
@@ -494,9 +486,9 @@ def _tukey_hsd(groups: list, names: list) -> pd.DataFrame:
 
         rows.append({
             "比较": f"{names[i]} vs {names[j]}",
-            "均值差": round(float(diff), 3),
-            "SE": round(float(se), 3),
-            "p (Tukey HSD)": round(float(p_val), 4),
+            "均值差": float(diff),
+            "SE": float(se),
+            "p (Tukey HSD)": float(p_val),
         })
 
     return pd.DataFrame(rows)
@@ -514,18 +506,9 @@ def welch_anova(
     """
     import pingouin as pg
 
-    clean_df = df[[dv, iv]].dropna()
-    clean_df[dv] = pd.to_numeric(clean_df[dv], errors="coerce")
-    clean_df = clean_df.dropna()
-
-    groups = []
-    group_names = []
-    for name, group in clean_df.groupby(iv):
-        groups.append(group[dv].values)
-        group_names.append(str(name))
-
-    if len(groups) < 2:
-        raise ValueError("至少需要2个分组进行方差分析。")
+    clean_df, groups, _ = _one_way_sample(df, dv, iv, confidence)
+    if any(len(g) < 2 or np.ptp(g) == 0 or not 0 < g.var(ddof=1) < np.inf for g in groups):
+        raise ValueError("Welch 方差分析每组至少需要 2 个有效测量，且各组样本方差必须为正且有限。")
 
     # Welch ANOVA
     aov = pg.welch_anova(dv=dv, between=iv, data=clean_df)
@@ -539,28 +522,16 @@ def welch_anova(
     ss_between = sum(len(g) * (g.mean() - grand_mean) ** 2 for g in groups)
     ss_total = ((clean_df[dv] - grand_mean) ** 2).sum()
     eta_sq = ss_between / ss_total if ss_total > 0 else 0.0
-    eta_sq_ci = _eta_sq_ci(f_stat, int(df1), df2, eta_sq, confidence)
-
-    # 组统计
-    group_means = [round(g.mean(), 2) for g in groups]
-    group_std = [round(g.std(), 2) for g in groups]
-    group_n = [len(g) for g in groups]
-
-    table_rows = []
-    for i, name in enumerate(group_names):
-        table_rows.append({
-            "组别": name,
-            "N": group_n[i],
-            "M": group_means[i],
-            "SD": group_std[i],
-        })
+    if not np.isfinite([f_stat, p_val, df1, df2, ss_total, ss_between]).all() or ss_total <= 0:
+        raise ValueError("Welch 方差分析超出计算范围，请调整测量单位。")
+    # 加权 Welch F 的近似自由度不能用于未加权平方和比值的非中心 F 区间。
 
     anova_table = pd.DataFrame([
-        {"来源": "组间", "SS": round(ss_between, 3), "df": round(df1, 2),
-         "MS": "", "F": round(float(f_stat), 3), "p": round(float(p_val), 4)},
+        {"来源": "组间", "SS": float(ss_between), "df": round(df1, 2),
+         "MS": "", "F": round(float(f_stat), 3), "p": float(p_val)},
         {"来源": "组内", "SS": "", "df": round(df2, 2),
          "MS": "", "F": "", "p": ""},
-        {"来源": "总计", "SS": round(ss_total, 3), "df": len(clean_df) - 1,
+        {"来源": "总计", "SS": float(ss_total), "df": len(clean_df) - 1,
          "MS": "", "F": "", "p": ""},
     ])
 
@@ -573,12 +544,12 @@ def welch_anova(
             for _, row in gh.iterrows():
                 post_rows.append({
                     "比较": f"{row['A']} vs {row['B']}",
-                    "均值差": round(float(row["diff"]), 3),
-                    "SE": round(float(row["se"]), 3),
+                    "均值差": float(row["diff"]),
+                    "SE": float(row["se"]),
                     # s1008-01 复算订正：pingouin pval=studentized_range.sf(√2·|t|,ng,df)，
                     # 与 Tukey 同族公式，本为 GH 族校正后 p——44a0"未校正"前提被复算推翻，
                     # s1007-19 案A"uncorrected"误标还原真名；案B 补 Holm 列不落＝避免双重校正
-                    "p (Games-Howell)": round(float(row["pval"]), 4),
+                    "p (Games-Howell)": float(row["pval"]),
                 })
             post_hoc = pd.DataFrame(post_rows)
         except Exception as exc:
@@ -589,7 +560,9 @@ def welch_anova(
         table=anova_table,
         effect_size=round(float(eta_sq), 4),
         effect_size_name="η²",
-        effect_size_ci=eta_sq_ci,
+        effect_size_ci="",
+        is_welch=True,
+        confidence_level=confidence,
         post_hoc=post_hoc,
         assumption_homogeneity={
             "passed": False,

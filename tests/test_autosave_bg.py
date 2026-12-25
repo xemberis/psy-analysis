@@ -28,6 +28,40 @@ def test_fake_session_state_is_not_dict():
     assert not isinstance(autosave_mod.FakeSessionState({"a": 1}), dict)
 
 
+def test_capture_keeps_previous_paper_and_figure_metadata_without_cloning_large_objects():
+    import pandas as pd
+    import plotly.graph_objects as go
+    from src.paper_writer import PaperEngine
+    from src.utils.figure_collection import FigureCollection
+
+    collection = FigureCollection()
+    empty = autosave_mod._capture_refs({"figure_collection": collection})
+    chart = go.Figure(go.Bar(y=[1, 2]))
+    uid = collection.add(title="first", test_type="test", variables=["v"], fig_object=chart)
+    engine = PaperEngine()
+    engine.set_topic("Draft A")
+    engine.add_user_literature([{"title": "Initial"}])
+    frame = pd.DataFrame({"v": [1, 2]})
+    state = {
+        "paper_engine": engine, "figure_collection": collection, "df": frame,
+        "_ws_export_json": b"transient", "_paper_download": b"transient",
+        "workspace_loader_123": b"transient", "undergrad_wizard_data": {"df": frame},
+    }
+    refs = autosave_mod._capture_refs(state)
+    collection.update_title(uid, "second")
+    collection.clear_all()
+    engine.set_topic("Draft B")
+    engine.add_user_literature([{"title": "Additional"}])
+    state["undergrad_wizard_data"].clear()
+    assert len(empty["figure_collection"]) == 0
+    assert refs["figure_collection"].entries[0].title == "first"
+    assert refs["figure_collection"].entries[0].fig_object is chart
+    assert refs["paper_engine"].state.topic == "Draft A"
+    assert len(refs["paper_engine"].state.user_literature) == 1
+    assert refs["undergrad_wizard_data"]["df"] is refs["df"] is frame
+    assert not {"_ws_export_json", "_paper_download", "workspace_loader_123"} & refs.keys()
+
+
 def test_dict_session_state_stays_synchronous(temp_projects):
     """dict 会话态（测试/脚本环境）保持同步语义：返回 True 时已落盘。"""
     proj = pm.create_project("sync")

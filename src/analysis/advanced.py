@@ -117,6 +117,51 @@ def _adjusted_means(clean, dv, iv, covs):
 # 中介效应分析（Bootstrap法，仅用偏差校正Bootstrap CI判断）
 # ===========================================================================
 
+class MediationInputError(ValueError):
+    """中介计算无法完成，消息可直接显示给操作人。"""
+
+
+def _bootstrap_paths(values, n_bootstrap, seed, progress_callback):
+    """每轮仍按原顺序抽取 n 行，用相同的标准化和带截距 OLS 求各条路径。
+
+    列顺序为 X、一个或多个 M、Y。复用固定形状的设计矩阵，避免每轮重建
+    DataFrame 和列索引。任意路径不可用时整轮排除，保持各路径和总量配对。
+    """
+    import statsmodels.api as sm
+
+    n, width = values.shape
+    rng = np.random.default_rng(seed)
+    design = np.ones((n, width), order="F")
+    samples = []
+    for b in range(1, n_bootstrap + 1):
+        # 进度指尝试次数。回调异常应照常向上传递，不能算作某一轮拟合失败。
+        idx = rng.integers(0, n, size=n)
+        sample = np.asfortranarray(values[idx])
+        try:
+            with np.errstate(divide="raise", invalid="raise", over="raise"):
+                if np.any(np.ptp(sample, axis=0) == 0):
+                    continue
+                sample -= sample.mean(axis=0)
+                sample /= np.sqrt(np.sum(sample * sample, axis=0) / (n - 1))
+                design[:, 1:] = sample[:, :-1]
+                a = [
+                    sm.OLS(sample[:, j], design[:, :2], hasconst=True).fit().params[1]
+                    for j in range(1, width - 1)
+                ]
+                coefficients = sm.OLS(sample[:, -1], design, hasconst=True).fit().params[2:]
+                effects = np.multiply(a, coefficients)
+                if np.isfinite(effects).all() and np.isfinite(sum(effects)):
+                    samples.append(effects)
+        except (np.linalg.LinAlgError, FloatingPointError, ValueError) as exc:
+            logger.debug("Bootstrap 拟合失败，排除第 %s 次重采样（%s）", b, type(exc).__name__)
+        finally:
+            if progress_callback is not None and b % 500 == 0:
+                progress_callback(b, n_bootstrap)
+    if not samples:
+        raise MediationInputError("无法计算中介效应区间，所有重采样均无有效结果。请检查各变量的取值和缺失。")
+    return np.array(samples)
+
+
 def mediation_analysis(
     df: pd.DataFrame,
     x: str,
@@ -149,10 +194,13 @@ def mediation_analysis(
         mediators = list(m)
 
     all_vars = [x] + mediators + [y]
-    cols_in_df = [c for c in all_vars if c in df.columns]
-    clean = df[cols_in_df].copy()
-    for c in cols_in_df:
-        clean[c] = pd.to_numeric(clean[c], errors="coerce")
+    if not mediators or len(set(all_vars)) != len(all_vars):
+        raise MediationInputError("中介分析需要分别指定不同的自变量、中介变量和因变量。")
+    if any(c not in df.columns or not isinstance(df[c], pd.Series) for c in all_vars):
+        raise MediationInputError("中介分析所选列缺失或列名重复。请核对当前数据和变量。")
+    if isinstance(n_bootstrap, bool) or not isinstance(n_bootstrap, (int, np.integer)) or n_bootstrap < 1:
+        raise MediationInputError("Bootstrap 次数需为正整数。")
+    clean = df[all_vars].apply(pd.to_numeric, errors="coerce").astype(float)
 
     n_before = len(clean)
     clean = clean.dropna()
@@ -167,6 +215,9 @@ def mediation_analysis(
         )
 
     n = len(clean)
+    values = clean.to_numpy()
+    if n < 2 or not np.isfinite(values).all() or (clean.nunique() < 2).any():
+        raise MediationInputError("无法计算中介效应。请检查完整行数、无穷值以及取值恒定的列。")
     if n < 30:
         missing_warning += f" 样本量较小（N={n}），Bootstrap结果可能不稳定。"
 
@@ -175,6 +226,8 @@ def mediation_analysis(
     z_clean = clean.copy()
     for col in [x] + mediators + [y]:
         z_clean[col] = (clean[col] - clean[col].mean()) / clean[col].std()
+    if not np.isfinite(z_clean.to_numpy()).all():
+        raise MediationInputError("中介分析标准化失败。请检查变量的取值范围。")
 
     # 总效应 c: Y ~ X
     model_c = sm.OLS(z_clean[y], sm.add_constant(z_clean[x])).fit()
@@ -212,56 +265,19 @@ def mediation_analysis(
         total_indirect += ie
 
     # ========== Bootstrap（偏差校正） ==========
-    rng = np.random.default_rng(seed)
-    boot_indirect = []  # list of tuples: (total_indirect, indirect_m1, indirect_m2, ...)
-    boot_indirect_per_med = {med: [] for med in mediators}
-
-    for b in range(n_bootstrap):
-        idx = rng.integers(0, n, size=n)
-        sample = clean.iloc[idx]
-
-        # 标准化bootstrap样本
-        z_sample = sample.copy()
-        for col in [x] + mediators + [y]:
-            z_sample[col] = (sample[col] - sample[col].mean()) / sample[col].std()
-
-        # 路径a
-        boot_a = {}
-        for med in mediators:
-            try:
-                ma = sm.OLS(z_sample[med], sm.add_constant(z_sample[x])).fit()
-                boot_a[med] = ma.params[x]
-            except Exception as exc:
-                logger.debug("bootstrap 路径a 失败，该中介记 0: %s", exc)
-                boot_a[med] = 0.0
-
-        # 路径b
-        try:
-            mb = sm.OLS(z_sample[y], sm.add_constant(z_sample[[x] + mediators])).fit()
-        except Exception as exc:
-            logger.debug("bootstrap 路径b 失败，跳过本次重采样: %s", exc)
-            continue
-
-        boot_total = 0.0
-        for med in mediators:
-            b_val = mb.params[med] if med in mb.params.index else 0.0
-            ie_val = boot_a.get(med, 0.0) * b_val
-            boot_indirect_per_med[med].append(ie_val)
-            boot_total += ie_val
-        boot_indirect.append(boot_total)
-
-        if progress_callback is not None and (b + 1) % 500 == 0:
-            progress_callback(b + 1, n_bootstrap)
-
-    boot_indirect = np.array(boot_indirect)
-    for med in mediators:
-        boot_indirect_per_med[med] = np.array(boot_indirect_per_med[med])
+    paths = _bootstrap_paths(values, n_bootstrap, seed, progress_callback)
+    boot_indirect_per_med = dict(zip(mediators, paths.T))
+    boot_indirect = sum(paths.T)
+    n_valid = len(paths)
+    if n_valid < n_bootstrap:
+        missing_warning += (
+            f" Bootstrap 尝试 {n_bootstrap} 次，排除 {n_bootstrap - n_valid} 次无效重采样。"
+            f"区间基于 {n_valid} 次有效结果，请核对数据。"
+        )
 
     # 偏差校正 95% CI
     def bc_ci(boot_array, point_est):
         """Bias-corrected percentile CI"""
-        if len(boot_array) == 0:
-            return 0.0, 0.0, 0.0
         boot_sorted = np.sort(boot_array)
         # 偏差校正因子 z0
         p_less = np.mean(boot_array < point_est)
@@ -275,6 +291,12 @@ def mediation_analysis(
         return boot_sorted[idx_lower], boot_sorted[idx_upper], z0
 
     total_ci_low, total_ci_high, _ = bc_ci(boot_indirect, total_indirect)
+    intervals = {med: bc_ci(boot_indirect_per_med[med], indirect_effects[med])[:2] for med in mediators}
+
+    def bound(value):
+        # 非零端点接近零时保留有效位，避免表格显成 0 而判断基于非零值。
+        rounded = round(float(value), 3)
+        return float(f"{value:.3g}") if rounded == 0 and value else rounded
 
     # 构建系数表（标准化 β）
     coef_rows = []
@@ -314,14 +336,14 @@ def mediation_analysis(
     # 间接效应汇总
     for med in mediators:
         ie_val = indirect_effects[med]
-        ci_l, ci_h, _ = bc_ci(boot_indirect_per_med[med], ie_val)
+        ci_l, ci_h = intervals[med]
         coef_rows.append({
             "路径": f"间接效应 (X→{med}→Y)",
             "β": round(ie_val, 3),
             "SE": "-",
             "t": "-",
             "p": "-",
-            "CI95": f"[{round(ci_l, 3)}, {round(ci_h, 3)}]",
+            "CI95": f"[{bound(ci_l)}, {bound(ci_h)}]",
         })
 
     if len(mediators) > 1:
@@ -331,21 +353,22 @@ def mediation_analysis(
             "SE": "-",
             "t": "-",
             "p": "-",
-            "CI95": f"[{round(total_ci_low, 3)}, {round(total_ci_high, 3)}]",
+            "CI95": f"[{bound(total_ci_low)}, {bound(total_ci_high)}]",
         })
 
     # Bootstrap CI 表
     ci_rows = []
     for med in mediators:
         ie_val = indirect_effects[med]
-        ci_l, ci_h, _ = bc_ci(boot_indirect_per_med[med], ie_val)
+        ci_l, ci_h = intervals[med]
         sig = "✅ 显著" if ci_l * ci_h > 0 else "⚠ 不显著"
         ci_rows.append({
             "效应": f"X→{med}→Y",
             "β": round(ie_val, 3),
-            "CI下限": round(ci_l, 3),
-            "CI上限": round(ci_h, 3),
-            "Bootstrap n": n_bootstrap,
+            "CI下限": bound(ci_l),
+            "CI上限": bound(ci_h),
+            "Bootstrap n": n_valid,
+            "尝试次数": n_bootstrap,
             "判断": sig,
         })
 
@@ -353,9 +376,10 @@ def mediation_analysis(
         ci_rows.append({
             "效应": "总间接效应",
             "β": round(total_indirect, 3),
-            "CI下限": round(total_ci_low, 3),
-            "CI上限": round(total_ci_high, 3),
-            "Bootstrap n": n_bootstrap,
+            "CI下限": bound(total_ci_low),
+            "CI上限": bound(total_ci_high),
+            "Bootstrap n": n_valid,
+            "尝试次数": n_bootstrap,
             "判断": "✅ 显著" if total_ci_low * total_ci_high > 0 else "⚠ 不显著",
         })
     bootstrap_ci = pd.DataFrame(ci_rows)
@@ -363,12 +387,12 @@ def mediation_analysis(
     # 模型拟合摘要
     effect_proportion = total_indirect / c_total if c_total != 0 else 0.0
     model_summary = pd.DataFrame([
-        {"指标": "R²_M~X", "值": round(model_b.rsquared, 3)},
+        {"指标": "R²_Y~X+M", "值": round(model_b.rsquared, 3)},
         {"指标": "总效应 (c)", "值": round(c_total, 3)},
         {"指标": "直接效应 (c')", "值": round(direct_effect, 3)},
         {"指标": "总间接效应", "值": round(total_indirect, 3)},
         {"指标": "中介效应占比", "值": f"{round(effect_proportion * 100, 1)}%"},
-        {"指标": "Bootstrap", "值": f"{n_bootstrap}次（偏差校正）"},
+        {"指标": "Bootstrap", "值": f"有效 {n_valid} / 尝试 {n_bootstrap} 次（偏差校正）"},
     ])
 
     # 判断

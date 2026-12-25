@@ -45,6 +45,10 @@ test_artifacts/
 # ---- Public release: exclude research archives and raw feeds ----
 archive/
 data/
+# 仅保留数据加载包的 Python 源码，继续忽略其余数据文件。
+!src/data/
+src/data/*
+!src/data/*.py
 
 # Local academic cache (user query history, privacy) — never track
 src/questionnaire/.academic_cache/

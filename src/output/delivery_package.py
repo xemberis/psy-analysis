@@ -11,6 +11,8 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional
+from src.visualization.render_session import figure_batch
+from src.utils.archive_names import document_name, figure_name, figure_source_note, single_line
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,7 @@ class DeliverySpec:
     extra_notes: str = ""
 
 
+@figure_batch()
 def build_delivery_package(spec: DeliverySpec) -> bytes:
     """构建论文交付包 ZIP，返回字节流。
 
@@ -47,7 +50,7 @@ def build_delivery_package(spec: DeliverySpec) -> bytes:
     - README.txt
     """
     from src.visualization.paper_export import (
-        export_all_figures_zip, _kaleido_available, to_paper_png, KaleidoMissingError,
+        _kaleido_available, to_paper_png, KaleidoMissingError,
     )
 
     buf = io.BytesIO()
@@ -56,16 +59,18 @@ def build_delivery_package(spec: DeliverySpec) -> bytes:
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         # 论文初稿
         if spec.thesis_docx:
-            zf.writestr(spec.thesis_filename, spec.thesis_docx)
-            inventory.append(f"📄 {spec.thesis_filename}（论文初稿，APA7 格式）")
+            filename = document_name(spec.thesis_filename, "论文初稿.docx")
+            zf.writestr(filename, spec.thesis_docx)
+            inventory.append(f"📄 {filename}（论文初稿，APA7 格式）")
         else:
             inventory.append("📄 论文初稿.docx（未生成 — 请在向导第 7 步先生成 Word）")
 
         # 答辩手册
         if spec.handbook_pdf:
-            zf.writestr(spec.handbook_filename, spec.handbook_pdf)
+            filename = document_name(spec.handbook_filename, "答辩备战手册.pdf")
+            zf.writestr(filename, spec.handbook_pdf)
             ver_label = "重点版" if spec.handbook_is_focused else "完整版"
-            inventory.append(f"📘 {spec.handbook_filename}（{ver_label}，含笔记区与复习计划）")
+            inventory.append(f"📘 {filename}（{ver_label}，含笔记区与复习计划）")
         else:
             inventory.append("📘 答辩备战手册.pdf（未生成 — 请在向导第 7 步生成答辩问题后导出 PDF）")
 
@@ -79,16 +84,16 @@ def build_delivery_package(spec: DeliverySpec) -> bytes:
             else:
                 fig_count = 0
                 fig_failed: List[str] = []
+                origins = []
+                runtime_failed = False
                 for i, fig_spec in enumerate(spec.figures, start=1):
                     fig = fig_spec.get("fig")
-                    if fig is None:
-                        continue
                     test_name = fig_spec.get("test_name_zh", "分析")
                     chart_type = fig_spec.get("chart_type", "图表")
-                    safe_name = f"图{i}_{test_name}_{chart_type}"
-                    for ch in '<>:"/\\|?*':
-                        safe_name = safe_name.replace(ch, "_")
-                    filename = f"图表集/{safe_name}.png"
+                    filename = "图表集/" + figure_name(i, test_name, chart_type)
+                    if fig is None or runtime_failed:
+                        fig_failed.append(filename)
+                        continue
                     try:
                         png = to_paper_png(
                             fig, palette=spec.figure_palette,
@@ -96,12 +101,14 @@ def build_delivery_package(spec: DeliverySpec) -> bytes:
                         )
                         zf.writestr(filename, png)
                         fig_count += 1
+                        origins.append(f"  {filename} · {figure_source_note(fig_spec) or '未记录来源'}")
                     except KaleidoMissingError:
-                        break
+                        runtime_failed = True
+                        fig_failed.append(filename)
                     except Exception as exc:
                         # s1004-31（0e66 遗留）：逐图失败不得 debug 级静默——
                         # warning＋点名＋清单，其余图继续；inventory 行同步可见。
-                        logger.warning("图表导出失败已跳过: %s（%s）", filename, exc)
+                        logger.warning("图表导出失败已跳过: %s（%s）", filename, type(exc).__name__)
                         fig_failed.append(filename)
                         continue
                 failed_note = (
@@ -111,8 +118,11 @@ def build_delivery_package(spec: DeliverySpec) -> bytes:
                 inventory.append(
                     f"📁 图表集/（共 {fig_count} 张论文版 PNG{failed_note}，{spec.figure_palette} 配色）"
                 )
+                inventory.extend(origins)
+                if runtime_failed:
+                    inventory.append("  图形组件未启动，请检查本机 Kaleido 和 Chrome/Chromium。")
         else:
-            inventory.append("📁 图表集/（未收藏图表 — 请在分析后点击「📌 加入论文图表集」）")
+            inventory.append("📁 图表集/（本次未包含收藏图表）")
 
         # README
         readme = _build_readme(spec, inventory)
@@ -126,10 +136,10 @@ def _build_readme(spec: DeliverySpec, inventory: List[str]) -> str:
         "心理学论文交付包",
         "=" * 40,
         "",
-        f"研究主题：{spec.research_title}",
+        f"研究主题：{single_line(spec.research_title)}",
     ]
     if spec.author:
-        parts.append(f"作者：{spec.author}")
+        parts.append(f"作者：{single_line(spec.author)}")
     parts.append(f"打包时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     parts.append("生成系统：Psy Analysis v2.9")
     parts.append("")
@@ -140,8 +150,8 @@ def _build_readme(spec: DeliverySpec, inventory: List[str]) -> str:
     parts.append("")
     parts.append("使用说明：")
     parts.append("-" * 40)
-    parts.append("1. 论文初稿.docx：用 Microsoft Word 2016+ 或 WPS 打开，正文已是 APA7 格式。")
-    parts.append("2. 答辩备战手册.pdf：建议打印随身携带，按「考前 3 天复习计划」练习。")
+    parts.append("1. 论文初稿如已包含，可用 Microsoft Word 2016+ 或 WPS 打开。")
+    parts.append("2. 答辩备战手册如已包含，可按手册中的复习计划练习。")
     parts.append("3. 图表集/：300dpi 高清 PNG，可直接拖入 Word 文档作论文配图。")
     parts.append("4. 提交论文前，请仔细复核所有数值（系统模板可能含占位符）。")
     parts.append("")

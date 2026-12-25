@@ -72,10 +72,10 @@ def test_empty_state_still_yields_a_minimal_valid_snapshot():
     assert ws["_schema"] == CURRENT_SCHEMA
 
 
-def test_df_b64_roundtrip_loses_dtype_for_datetime_and_categorical():
-    """【现状缺陷钉桩】df_b64 走 CSV 文本往返 ⇒ 非数值列的类型信息**静默丢失**：
-    datetime64 回来是 str、category 回来是 str，且 decode 端不报错。
-    导出链若按原类型使用这些列，必须自行 `parse_dates=`/`astype` 复原。"""
+def test_csv_remains_compatible_and_project_restores_the_column_types():
+    """旧读者仍能提取 CSV，项目恢复则使用配套的列信息。"""
+    from src.utils.workspace import prepare_workspace
+
     df = pd.DataFrame({"日期": pd.to_datetime(["2026-01-02", "2026-01-03"]),
                        "等级": pd.Categorical(["低", "中"])})
 
@@ -88,3 +88,41 @@ def test_df_b64_roundtrip_loses_dtype_for_datetime_and_categorical():
     typed = pd.read_csv(io.StringIO(base64.b64decode(ws["df_b64"]).decode("utf-8")),
                         parse_dates=["日期"], dtype={"等级": "category"})
     assert str(typed["日期"].dtype).startswith("datetime")
+    pd.testing.assert_frame_equal(prepare_workspace(ws)["df"], df)
+
+
+def test_template_switch_saves_recoverable_prior_and_initial_projects(tmp_path, monkeypatch):
+    from src.templates import registry
+    from src.ui import template_center_panel as panel
+    from src.utils import project_manager as pm
+    from src.utils.workspace import prepare_workspace
+
+    monkeypatch.setattr(pm, "PROJECTS_DIR", tmp_path / "work")
+    monkeypatch.setattr(pm, "INDEX_FILE", tmp_path / "work/index.json")
+    monkeypatch.setattr(registry, "TEMPLATES_DIR", tmp_path)
+    tpl = registry.get_template("questionnaire_correlation")
+    tpl.get_path().mkdir()
+    path = tpl.get_path() / "data.csv"
+    previous = pm.create_project("既有")
+    original = pd.DataFrame({"标签": ["001", "NA", "", None], "编号": pd.array([1, None, 2, 3], dtype="Int64")})
+    state = {"df": original, "_active_project_id": previous.id}
+    errors = []
+    monkeypatch.setattr(panel.st, "error", errors.append)
+    path.write_text("得分,得分\n1,2\n", encoding="utf-8")
+    panel._create_project(tpl, state)
+    assert state["df"] is original and state["_active_project_id"] == previous.id
+    assert len(errors) == 1 and "列名重复" in errors[0]
+    path.write_text("甲;乙\n5;3\n4;6\n", encoding="utf-16")
+    preview = panel.load_data(path)
+    monkeypatch.setattr(panel, "load_data", lambda *_: pytest.fail("预览后不应重复解析"))
+    panel._create_project(tpl, state, preview=preview)
+    assert len(errors) == 1 and state["_active_project_id"] != previous.id
+    old = prepare_workspace(pm.load_workspace(previous.id))
+    pd.testing.assert_frame_equal(old["df"], original)
+    assert old["inspector"]["标签"]["n_missing"] == 1
+    initial = pm.load_workspace(state["_active_project_id"])
+    assert initial["df_schema"]["sha256"]
+    new = prepare_workspace(initial)
+    assert new["meta"]["delimiter"] == ";" and new["meta"]["source_type"] == "template"
+    pd.testing.assert_frame_equal(new["df"], state["df"])
+    pd.testing.assert_frame_equal(new["df"], pd.DataFrame({"甲": [5, 4], "乙": [3, 6]}))

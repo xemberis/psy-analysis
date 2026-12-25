@@ -5,13 +5,26 @@ Fisher-z（Pearson/Spearman）+ 非中心 χ²（Cramer's V / Cohen's w）。
 
 import numpy as np
 import pandas as pd
+import pytest
+from scipy.stats import pearsonr
 
 from src.analysis import effect_size_ci
 from src.analysis.chi_square import chi_square_independence, chi_square_gof
-from src.analysis.correlation import correlation_matrix
+from src.analysis.correlation import correlation_matrix, partial_correlation
 
 
 class TestFisherZ:
+    @pytest.mark.parametrize("sign", [-1, 1])
+    def test_perfect_and_near_perfect_are_distinct(self, sign):
+        assert effect_size_ci.fisher_z_ci(sign, 4) == (sign, sign)
+        x = [1, 2, 3, 4]
+        y = sign * np.array([1, 2, 3, 4.001])
+        reference = pearsonr(x, y)
+        assert 0.999999 < abs(reference.statistic) < 1
+        assert effect_size_ci.fisher_z_ci(reference.statistic, 4) == pytest.approx(
+            reference.confidence_interval(), abs=1e-12, rel=0
+        )
+
     def test_zero_correlation_ci_straddles_zero(self):
         lo, hi = effect_size_ci.fisher_z_ci(r=0.0, n=100)
         assert lo < 0 < hi
@@ -25,8 +38,9 @@ class TestFisherZ:
         lo, hi = effect_size_ci.fisher_z_ci(r=0.5, n=3)
         assert lo is None and hi is None
 
-    def test_invalid_r_returns_none(self):
-        lo, hi = effect_size_ci.fisher_z_ci(r=float("nan"), n=100)
+    @pytest.mark.parametrize("r", [float("nan"), -1.01, 1.01])
+    def test_invalid_r_returns_none(self, r):
+        lo, hi = effect_size_ci.fisher_z_ci(r=r, n=100)
         assert lo is None and hi is None
 
     def test_ci_widens_at_smaller_n(self):
@@ -57,6 +71,17 @@ class TestChiSquareCI:
 
 
 class TestCorrelationMatrixCI:
+    @pytest.mark.parametrize("compute", [correlation_matrix, partial_correlation])
+    @pytest.mark.parametrize("sign", [-1, 1])
+    def test_interval_uses_unrounded_coefficient(self, compute, sign):
+        df = pd.DataFrame({"x": [1, 2, 3, 4], "y": sign * np.array([1, 2, 3, 4.13])})
+        ci = pearsonr(df.x, df.y).confidence_interval()
+        result = compute(df, ["x", "y"])
+
+        assert result.corr_matrix.loc["x", "y"] == sign
+        assert result.ci_low_matrix.loc["x", "y"] == round(ci.low, 3)
+        assert result.ci_high_matrix.loc["x", "y"] == round(ci.high, 3)
+
     def test_correlation_matrix_now_has_ci(self):
         rng = np.random.default_rng(7)
         df = pd.DataFrame({

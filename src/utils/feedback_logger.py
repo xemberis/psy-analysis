@@ -116,6 +116,9 @@ def generate_diagnostic_package(
     feedback_logger: Optional[FeedbackLogger] = None,
 ) -> dict:
     """生成匿名诊断包（脱敏后的项目状态快照）。"""
+    from src.ui.state_keys import current_frame
+
+    frame = current_frame(session_state)
     package = {
         "generated_at": datetime.now().isoformat(),
         "version": "5.1",
@@ -124,8 +127,8 @@ def generate_diagnostic_package(
     }
 
     package["system_state"] = {
-        "has_data": session_state.get("uploaded_df") is not None,
-        "data_shape": _safe_shape(session_state.get("uploaded_df")),
+        "has_data": frame is not None,
+        "data_shape": _safe_shape(frame),
         "has_recommendations": bool(session_state.get("method_recommendations")),
         "n_analysis_cards": len(session_state.get("analysis_cards", [])),
         "n_figures": len(session_state.get("apa_figures", [])),

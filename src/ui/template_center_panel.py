@@ -6,11 +6,10 @@
 from __future__ import annotations
 
 import json
-from typing import Optional
-
 import pandas as pd
 import streamlit as st
 
+from src.data.loader import load_data
 from src.templates.registry import (
     list_templates,
     get_template,
@@ -76,11 +75,21 @@ def _render_template_detail(tpl: ProjectTemplate, session_state: dict):
     st.markdown("**论文章节**: " + " → ".join(tpl.paper_sections))
 
     data_path = tpl.get_path() / "data.csv"
+    preview = None
+    invalid_data = False
     if data_path.exists():
-        with st.expander("预览样例数据", expanded=False):
-            df = pd.read_csv(data_path)
-            st.dataframe(df.head(10), width="stretch")
-            st.caption(f"共 {len(df)} 行, {len(df.columns)} 列")
+        try:
+            preview = load_data(data_path)
+        except (ValueError, OSError) as exc:
+            st.error(f"模板样例数据无法读取，请先检查 data.csv。{exc}")
+            invalid_data = True
+        else:
+            df, meta = preview
+            for message in meta.get("warnings", []):
+                st.warning(message)
+            with st.expander("预览样例数据", expanded=False):
+                st.dataframe(df.head(10), width="stretch")
+                st.caption(f"共 {len(df)} 行, {len(df.columns)} 列")
 
     readme_path = tpl.get_path() / "README.md"
     if readme_path.exists():
@@ -92,20 +101,23 @@ def _render_template_detail(tpl: ProjectTemplate, session_state: dict):
 
     col_a, col_b = st.columns(2)
     with col_a:
-        if st.button("🚀 使用此模板创建项目", type="primary", key=f"create_{tpl.template_id}"):
-            _create_project(tpl, session_state)
+        if st.button("🚀 使用此模板创建项目", type="primary", key=f"create_{tpl.template_id}",
+                     disabled=invalid_data):
+            _create_project(tpl, session_state, preview=preview)
     with col_b:
         if st.button("↩️ 返回列表", key="back_to_list"):
             session_state.pop(_SELECTED_TEMPLATE_KEY, None)
 
 
-def _create_project(tpl: ProjectTemplate, session_state: dict):
+def _create_project(tpl: ProjectTemplate, session_state: dict, *, preview=None):
     """从模板创建真实、独立且可自动保存的项目。"""
     try:
         # 先完整读取模板；任何解析失败都不会清空当前研究或切换项目。
         template_path = tpl.get_path()
         data_path = template_path / "data.csv"
-        df = pd.read_csv(data_path) if data_path.exists() else None
+        if preview is None and data_path.exists():
+            preview = load_data(data_path)
+        df, source_meta = preview if preview is not None else (None, {})
 
         config = None
         config_path = template_path / "template_config.json"
@@ -123,9 +135,10 @@ def _create_project(tpl: ProjectTemplate, session_state: dict):
         meta = None
         file_name = None
         if df is not None:
-            from src.data.inspector import inspect_dataframe
-            inspector = inspect_dataframe(df)
+            from src.ui.data_upload import inspect_import
+            inspector = inspect_import(df)
             meta = {
+                **source_meta,
                 "source_type": "template",
                 "row_count": len(df),
                 "col_count": len(df.columns),
@@ -133,45 +146,30 @@ def _create_project(tpl: ProjectTemplate, session_state: dict):
             file_name = f"{tpl.name}_样例数据.csv"
 
         from src.utils import project_manager as pm
-        from src.utils.workspace import CURRENT_SCHEMA
 
         # 创建模板项目前先保存旧研究；保存失败则保持当前 session 与 active 项目不动。
         previous_project_id = pm.get_active_project_id(session_state)
         if previous_project_id:
             if session_state is st.session_state:
-                from src.utils.workspace import build_workspace_snapshot
-                previous_workspace = build_workspace_snapshot()
+                from src.ui.project_panel import save_active_workspace
+                if not save_active_workspace():
+                    return
             else:
                 previous_workspace = _build_core_workspace(session_state)
-            if not pm.save_workspace(previous_project_id, previous_workspace):
-                raise OSError("当前项目保存失败，已取消模板创建")
+                if not pm.save_workspace(previous_project_id, previous_workspace):
+                    raise OSError("当前项目保存失败，已取消模板创建")
 
-        import base64
-        import io
-        from datetime import datetime
-
-        workspace = {
-            "_schema": CURRENT_SCHEMA,
-            "_version": CURRENT_SCHEMA.lstrip("v"),
-            "_saved_at": datetime.now().isoformat(timespec="seconds"),
+        workspace = _build_core_workspace({
+            "df": df,
             "meta": meta,
             "inspector": inspector,
             "file_name": file_name,
             "analysis_history": [],
-            "template_source": tpl.template_id,
-        }
-        if df is not None:
-            buffer = io.StringIO()
-            df.to_csv(buffer, index=False, encoding="utf-8")
-            workspace["df_b64"] = base64.b64encode(
-                buffer.getvalue().encode("utf-8")
-            ).decode("ascii")
+        })
+        workspace["template_source"] = tpl.template_id
 
         # 先把新项目完整写好，之后才清空 session 并切换 active 项目。
-        project = pm.create_project(tpl.name, note=f"由模板 {tpl.template_id} 创建")
-        if not pm.save_workspace(project.id, workspace):
-            pm.delete_project(project.id)
-            raise OSError("模板项目初始工作区写入失败")
+        project = pm.create_project(tpl.name, note=f"由模板 {tpl.template_id} 创建", initial_workspace=workspace)
 
         from src.ui.session_reset import clear_research_session
 
@@ -215,12 +213,11 @@ def _create_project(tpl: ProjectTemplate, session_state: dict):
 
 
 def _build_core_workspace(session_state: dict) -> dict:
-    """为非 Streamlit 调用构建可验证的核心快照（正常 UI 使用完整快照）。"""
-    import base64
-    import io
+    """模板首次建档和非 Streamlit 切换均使用项目的类型及校验信息。"""
     from datetime import datetime
 
     from src.utils.workspace import CURRENT_SCHEMA
+    from src.utils.workspace_frame import pack_frame
 
     workspace = {
         "_schema": CURRENT_SCHEMA,
@@ -233,11 +230,17 @@ def _build_core_workspace(session_state: dict) -> dict:
             workspace[key] = value
     dataframe = session_state.get("df")
     if dataframe is not None and hasattr(dataframe, "to_csv"):
-        buffer = io.StringIO()
-        dataframe.to_csv(buffer, index=False, encoding="utf-8")
-        workspace["df_b64"] = base64.b64encode(
-            buffer.getvalue().encode("utf-8")
-        ).decode("ascii")
+        workspace["df_b64"], schema = pack_frame(dataframe)
+        if schema is not None:
+            workspace["df_schema"] = schema
+        if isinstance(dataframe, pd.DataFrame):
+            # 导入方可传入还没初始化完整的 session。缺少任一关联字段会导致恢复拒收整张表。
+            if "inspector" not in workspace:
+                from src.data.inspector import inspect_dataframe
+                workspace["inspector"] = inspect_dataframe(dataframe)
+            workspace.setdefault("meta", {"row_count": len(dataframe), "col_count": len(dataframe.columns)})
+            workspace.setdefault("file_name", "未命名数据")
+            workspace.setdefault("analysis_history", [])
     return workspace
 
 

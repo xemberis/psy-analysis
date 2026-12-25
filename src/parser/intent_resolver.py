@@ -48,6 +48,8 @@ class AnalysisPlan:
     # 问卷面/上游传入后，统计链 runner 在 handle_missing(mean_imputation) 插补前
     # 拦截越界值（哨兵如 999 不再进均值）。默认 None ⇒ 全链路零行为变更。
     item_ranges: Optional[Dict[str, Tuple[float, float]]] = None
+    # 作为正式字段保存，避免替换变量、保存项目或重新载入时丢失选择。
+    missing_strategy: str = "listwise"
 
 
 def _score_test_types(tokens: list, col_types: dict) -> list:

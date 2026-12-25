@@ -348,17 +348,58 @@ def test_afg_already_welch_short_circuits_the_switch_button(monkeypatch):
     assert st.buttons == [] and st.reruns == 0  # 已经 Welch 过了，不再推销切换
 
 
-def test_afg_list_shaped_assumptions_are_all_counted_as_normality(monkeypatch):
-    """现状：list 形态**不分 key** —— 方差齐性以 list 报失败也会被记成"正态性未通过"，
-    于是走非参数路线而不是 Welch。只钉不改（与 dict 形态的两条对照着看）。"""
+def test_afg_list_shaped_assumptions_preserve_their_category(monkeypatch):
+    """列表和单项使用相同的条件标签，未注册的独立检验不给出切换按钮。"""
     st = _run_afg(
         monkeypatch,
         _plan("independent_ttest", ivs=["g"], dvs=["y"]),
         {"assumptions": {"homogeneity": [{"passed": True}, {"passed": False}]}},
     )
     joined = "".join(st.markdowns)
-    assert "正态性检验未通过" in joined and "方差齐性假设不满足" not in joined
-    assert "Mann-Whitney U 检验" in joined and "Welch" not in joined
+    assert "正态性检验未通过" not in joined and "方差齐性假设不满足" in joined
+    assert "Mann-Whitney U 检验" not in joined and "Welch" in joined and not st.buttons
+
+
+def test_afg_switch_preserves_paired_columns_and_clears_old_analysis_cache(monkeypatch):
+    from src.parser.intent_resolver import AnalysisPlan
+    from src.analysis.assumptions import AssumptionResult
+
+    frame = pd.DataFrame({"before": range(1, 25), "after": range(2, 50, 2)})
+    plan = AnalysisPlan("paired_ttest", dependent_vars=["before", "after"], missing_strategy="pairwise")
+    check = AssumptionResult("test", .4, .01, False, "")
+    output = {"test_type": "paired_ttest", "assumptions": {"normality": {"组": check}}}
+    state = FakeState(
+        plan=plan, analysis_output=output, _analysis_cache_key="stale", _ws_export_json="previous",
+        undergrad_mode=True, undergrad_wizard_data={"wizard_results_context": {}},
+    )
+    st = FakeSt(button_click=True, state=state)
+    monkeypatch.setattr(uw, "st", st)
+    uw.render_assumption_failure_guidance(output, plan, frame)
+    assert st.reruns == 1 and not st.errors
+    assert state.plan.test_type == state.analysis_output["test_type"] == "wilcoxon"
+    assert state.plan.dependent_vars == ["before", "after"] and state.plan.missing_strategy == "pairwise"
+    assert state.undergrad_wizard_data["analysis_output"] is state.analysis_output
+    assert state.undergrad_wizard_data["wizard_results_context"]["sample_size"] == 24
+    assert plan.test_type == "paired_ttest"
+    assert "_analysis_cache_key" not in state and "_ws_export_json" not in state
+
+
+def test_afg_failed_or_blocked_switch_keeps_original_result(monkeypatch):
+    from src.parser.intent_resolver import AnalysisPlan
+
+    frame = pd.DataFrame({"a": range(24)})
+    plan = AnalysisPlan("paired_ttest", dependent_vars=["a"])
+    output = {"assumptions": {"normality": [{"passed": False}]}}
+    state = FakeState(plan=plan, analysis_output=output, _analysis_cache_key="original")
+    st = FakeSt(button_click=True, state=state)
+    monkeypatch.setattr(uw, "st", st)
+    uw.render_assumption_failure_guidance(output, plan, frame)
+    assert not st.reruns and "保留原结果" in st.errors[0]
+    assert state.analysis_output is output and state.plan is plan and state._analysis_cache_key == "original"
+    output["routing"] = {"hard_route_allowed": False, "hard_route_reason": "样本量限制"}
+    st.buttons.clear()
+    uw.render_assumption_failure_guidance(output, plan, frame)
+    assert not st.buttons and st.infos == ["样本量限制"]
 
 
 def test_afg_test_type_without_mapped_alternative_stays_silent(monkeypatch):

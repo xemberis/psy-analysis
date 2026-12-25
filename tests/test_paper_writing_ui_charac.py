@@ -230,7 +230,7 @@ def test_methods_file_import_failure_is_a_visible_error_not_a_crash(engines, mon
         self.imported.append(path)
         raise ValueError("JSON 字段缺失")
 
-    st = RecordingSt(values={"file_uploader": lambda a, k: FakeUpload()
+    st = RecordingSt(clicked={"paper_apply_methods"}, values={"file_uploader": lambda a, k: FakeUpload()
                              if a and a[0] == "上传方法信息文件" else None})
     monkeypatch.setattr(RealPaperEngine, "import_methods_from_file", boom_import, raising=False)
     monkeypatch.setattr(pwu, "st", st)
@@ -242,15 +242,12 @@ def test_methods_file_import_failure_is_a_visible_error_not_a_crash(engines, mon
         assert "已导入方法信息" not in "".join(st.msgs("success"))
         assert "rerun" not in st.names          # 失败不许重跑（一跑就把错误提示刷没了）
     finally:
-        leaked = engines[0].imported
-        assert leaked                            # 确实把上传内容落成临时文件了
-        for path in leaked:                      # 现状：delete=False，文件留在盘上，本用例顺手清掉
-            if os.path.exists(path):
-                os.remove(path)
+        assert engines[0].imported
+        assert all(not os.path.exists(path) for path in engines[0].imported)
 
 
 def test_methods_file_import_success_reports_and_reruns(engines, monkeypatch):
-    st = RecordingSt(values={"file_uploader": lambda a, k: FakeUpload()
+    st = RecordingSt(clicked={"paper_apply_methods"}, values={"file_uploader": lambda a, k: FakeUpload()
                              if a and a[0] == "上传方法信息文件" else None})
     monkeypatch.setattr(RealPaperEngine, "import_methods_from_file",
                         lambda self, path: self.imported.append(path), raising=False)
@@ -264,9 +261,8 @@ def test_methods_file_import_success_reports_and_reruns(engines, monkeypatch):
         assert "rerun" in st.names
         assert st.msgs("error") == []
     finally:
-        for path in engines[0].imported:
-            if os.path.exists(path):
-                os.remove(path)
+        assert engines[0].imported
+        assert all(not os.path.exists(path) for path in engines[0].imported)
 
 
 # ──────────────────── 答辩模拟分支 ────────────────────
@@ -330,16 +326,17 @@ def test_rendering_existing_questions_writes_mastered_state_without_any_click(mo
     assert "🟡 常问" in "".join(st.msgs("markdown"))
 
 
-def test_write_surface_is_exactly_six_session_keys():
-    """写键清单（源码普查）：本页只碰这 6 个键，多一个就算越界。"""
+def test_paper_page_direct_session_keys():
+    """页面直接使用的业务键及文件上传控件后缀。保存和重置由 paper_actions 统一处理。"""
     text = pathlib.Path(pwu.__file__).read_text(encoding="utf-8")
     keys = set(re.findall(r'st\.session_state\.(?:get|pop|setdefault)\(\s*["\']([_a-zA-Z]+)["\']', text))
     keys |= set(re.findall(r"st\.session_state\.([a-zA-Z_]+)", text)) - {"get", "pop", "setdefault"}
     keys |= set(re.findall(r'st\.session_state\[\s*["\']([_a-zA-Z]+)["\']\s*\]', text))
 
     assert keys == {"paper_engine", "analysis_output", "plan", "_lit_search_pending",
-                    "_paper_defense_qa_items", "paper_defense_qa_mastered"}
-    assert text.count("st.session_state.pop(") == 2          # _lit_search_pending 用后即摘
+                    "_paper_defense_qa_items", "paper_defense_qa_mastered", "_paper_notice",
+                    "_methods_file_upload_suffix", "_lit_file_upload_suffix"}
+    assert text.count("st.session_state.pop(") == 3
     assert "on_click" not in text and "on_change" not in text  # 与 questionnaire_panel 同构：全靠 rerun 重入
 
 

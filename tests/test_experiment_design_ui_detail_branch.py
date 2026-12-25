@@ -60,6 +60,7 @@ WORD_BUTTON_LABEL = "📄 生成实验程序文档"
 DOWNLOAD_LABEL = "⬇ 下载实验程序文档（Word）"
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 ARTIFACT_KEY = "_exp_protocol_docx"
+ORIGIN_KEY = "_exp_protocol_origin"
 FILENAME_KEY = "_exp_protocol_filename"
 RESEARCHER_KEY = "exp_protocol_researcher"
 
@@ -392,7 +393,8 @@ def test_overview_metrics_take_values_from_the_design_object_itself(render, real
     assert set(metrics) == {"设计类型", "模板", "样本量", "预计时长"}, f"概览 metric 变了：{list(metrics)}"
     assert metrics["设计类型"].args[1] == d.design_type_zh
     assert metrics["模板"].args[1] == d.template_name
-    assert metrics["样本量"].args[1] == f"N = {d.n_subjects}"
+    expected_n = f"N = {d.n_subjects}" if d.power_solved else "未算出"
+    assert metrics["样本量"].args[1] == expected_n
     assert metrics["预计时长"].args[1] == f"{d.procedure.total_duration_min}分钟"
 
     assert fake_st.labels_of("subheader") == [f"📋 {d.title}"]
@@ -422,8 +424,8 @@ def test_research_framework_tab_renders_background_hypotheses_and_vars(render, r
         assert cv in body, f"控制变量未渲染：{cv}"
 
 
-def test_subjects_tab_renders_criteria_and_grouping_line(render, real_design):
-    """det2 体内有纳入/排除标准；:284 `n_groups > 1` 真分支的分组文案在场。"""
+def test_subjects_tab_renders_criteria_and_only_real_group_sizes(render, real_design):
+    """det2 保留纳入/排除标准；求解成功才展示统计计算的人数。"""
     d = real_design
     body = render(design=d).body(TAB_SUBJECTS)
 
@@ -433,9 +435,11 @@ def test_subjects_tab_renders_criteria_and_grouping_line(render, real_design):
         assert c in body, f"排除标准未渲染：{c}"
     assert d.target_population in body
     assert d.n_groups > 1, "夹具退化了：被试间模板应给出多组"
-    assert f"**分组：** {d.n_groups}组，每组{d.n_per_group}人" in body, (
-        ":285 的分组文案变了（n_groups>1 真分支）"
-    )
+    if d.power_solved:
+        assert f"**分组：** {d.n_groups}组，每组{d.n_per_group}人" in body
+    else:
+        assert "总样本量：未算出" in body
+        assert "每组0人" not in body
 
 
 # ═══════════════ 四、统计检验力详情（:287-289） ═══════════════
@@ -605,14 +609,16 @@ def test_word_export_section_anchors_and_completeness_hint(render, real_design):
 
 # ═══════════════ 七、生成 / 下载两个入口（:391-413） ═══════════════
 
-def test_download_button_hidden_until_artifact_exists(render, real_design):
-    """没工件 ⇒ :403 守卫为假 ⇒ 下载入口不出现；且 :400 的 except 让失败对用户可见。"""
+def test_download_button_hidden_when_generation_fails(render, real_design, monkeypatch):
+    from src.output import docx_exporter
+
+    def fail(*args, **kwargs):
+        raise TypeError("synthetic generation failure")
+
+    monkeypatch.setattr(docx_exporter, "build_experiment_protocol_docx", fail)
     fake_st = render(design=real_design, pressed=(WORD_BUTTON_LABEL,))
 
-    assert ARTIFACT_KEY not in fake_st.session_state, (
-        "工件已落会话——本用例的前提（真实设计导出必失败）已变化："
-        "docx_exporter 的两处类型漂移若已修，请把本用例改成正向断言（见 xfail 那条）"
-    )
+    assert ARTIFACT_KEY not in fake_st.session_state
     assert fake_st.of("download_button") == [], "工件不存在却出现了下载按钮"
     errors = [str(w.label()) for w in fake_st.of("error", TAB_REPORT)]
     assert any(t.startswith("生成失败：") for t in errors), (
@@ -624,7 +630,7 @@ def test_download_button_uses_the_exact_artifact_object(render, real_design):
     """工件在会话里 ⇒ :404 出现，data 必须是**同一个字节对象**（`is` 护栏，防「另拷一份」）。"""
     artifact = b"PK\x03\x04fake-docx-bytes"
     fake_st = render(design=real_design, extra_state={
-        ARTIFACT_KEY: artifact, FILENAME_KEY: "实验程序文档_测试.docx"})
+        ARTIFACT_KEY: artifact, FILENAME_KEY: "实验程序文档_测试.docx", ORIGIN_KEY: (real_design, "")})
 
     btns = fake_st.of("download_button", TAB_REPORT)
     assert len(btns) == 1, f"下载按钮应恰好一枚，实际 {len(btns)}"
@@ -639,7 +645,8 @@ def test_download_button_uses_the_exact_artifact_object(render, real_design):
 
 def test_download_button_falls_back_to_default_filename(render, real_design):
     """:407-409 缺省分支：只有工件、没有文件名键时用「实验程序文档.docx」，且不偷偷写键。"""
-    fake_st = render(design=real_design, extra_state={ARTIFACT_KEY: b"PK\x03\x04x"})
+    fake_st = render(design=real_design, extra_state={
+        ARTIFACT_KEY: b"PK\x03\x04x", ORIGIN_KEY: (real_design, "")})
 
     btns = fake_st.of("download_button", TAB_REPORT)
     assert len(btns) == 1
@@ -649,19 +656,8 @@ def test_download_button_falls_back_to_default_filename(render, real_design):
     assert FILENAME_KEY not in fake_st.session_state, "缺省分支不该写入文件名键"
 
 
-@pytest.mark.xfail(
-    raises=TypeError,
-    strict=True,
-    reason=(
-        "在册缺陷（s923-40 登记，交人工裁决，本单不改生产码）："
-        "docx_exporter.py:779 把 ethics、:807 把 notes（ExperimentDesign 里是 List[str]）"
-        "直接喂给 _add_paragraph_with_inline_format(str) ⇒ TypeError ⇒ UI 侧 Word 导出永远失败。"
-        "修好后本例变 XPASS 会当场报警，届时请同步翻 "
-        "test_download_button_hidden_until_artifact_exists 的前提。"
-    ),
-)
 def test_real_design_can_actually_be_exported_to_docx(real_design):
-    """生产意图：真实设计应当能导出 .docx。现状不能 ⇒ 以 xfail(strict) 登记，不钉成绿灯。"""
+    """A design created by the real engine must produce a downloadable Word file."""
     from src.output.docx_exporter import build_experiment_protocol_docx
 
     docx_bytes = build_experiment_protocol_docx(real_design, researcher="张三")
@@ -694,10 +690,11 @@ def test_pin_discriminates_regenerated_artifact_download_mutant(monkeypatch, rea
     """变异②：下载 data 换成「内容相同的另一份字节」⇒ `==` 仍绿，本套件的 `is` 护栏判红。"""
     artifact = b"PK\x03\x04fake-docx-bytes"
 
-    ok_st = _render_with_engine_slot(monkeypatch, real_design, {ARTIFACT_KEY: artifact})
+    state = {ARTIFACT_KEY: artifact, ORIGIN_KEY: (real_design, "")}
+    ok_st = _render_with_engine_slot(monkeypatch, real_design, state)
     assert ok_st.of("download_button")[0].kwargs["data"] is artifact      # 真实实现通过
 
-    copy_st = _slot_st(real_design, {ARTIFACT_KEY: artifact})               # 变异体专用新桩
+    copy_st = _slot_st(real_design, state)                                 # 变异体专用新桩
     _run_mutant(copy_st, MUTANT_DOWNLOAD_DATA_RECOPIED)
 
     btns = copy_st.of("download_button")

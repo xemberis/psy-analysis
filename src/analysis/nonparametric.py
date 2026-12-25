@@ -1,12 +1,16 @@
 """非参数检验：Mann-Whitney U / Wilcoxon符号秩 / Kruskal-Wallis H / Friedman"""
-import logging
+from decimal import Decimal, localcontext
+from itertools import combinations
+from math import comb
 import pandas as pd
 import numpy as np
 from scipy import stats
 from dataclasses import dataclass
 from typing import Optional, List
 
-logger = logging.getLogger(__name__)
+from .group_sample import finite_measurement, grouped_sample
+
+_MAX_MANN_WHITNEY_PERMUTATIONS = 10_000
 
 
 @dataclass
@@ -21,60 +25,94 @@ class NonParamResult:
     post_hoc: Optional[pd.DataFrame] = None
     warning: str = ""
 
+    @property
+    def dunn_p_column(self) -> Optional[str]:
+        """实际用于推断的 Dunn 列，优先选择校正结果。"""
+        if self.post_hoc is None or self.post_hoc.empty:
+            return None
+        return next((c for c in self.post_hoc if c.startswith("p (") and c != "p (未校正)"),
+                    "p (未校正)")
+
+
+class NonParamInputError(ValueError):
+    """可直接向用户展示的非参数检验输入错误。"""
+
+
+def _validate_test(statistic, p_value):
+    if not np.isfinite(statistic) or not np.isfinite(p_value) or not 0 <= p_value <= 1:
+        raise NonParamInputError("无法计算有效的检验统计量或 p 值，请核对样本量与数据变异。")
+
+
+def _reported_p(p):
+    # 保留既有四位小数接口，但不能把小概率写成零或把显著性翻转。
+    rounded = round(float(p), 4)
+    return float(p) if rounded in (0, 0.05, 1) else rounded
+
+
+def _measurement_summary(columns, values):
+    return pd.DataFrame([{
+        "测量": name, "N": len(series), "中位数": round(series.median(), 2),
+        "IQR": f"{round(series.quantile(.25), 2)}-{round(series.quantile(.75), 2)}",
+    } for name, series in zip(columns, values)])
+
+
+def _mann_whitney_permutation_p(ranks: np.ndarray, n1: int, n2: int, n_allocations: int) -> float:
+    # Sum of midranks differs from U by a constant. Enumerate the smaller group;
+    # identical ranks still represent distinct observations and allocations.
+    observed = float(ranks[:n1].sum() if n1 <= n2 else ranks[n1:].sum())
+    lower = upper = 0
+    for allocated in combinations(ranks.tolist(), min(n1, n2)):
+        rank_sum = sum(allocated)
+        lower += rank_sum <= observed
+        upper += rank_sum >= observed
+    return min(1.0, 2 * min(lower, upper) / n_allocations)
+
 
 def mann_whitney(df: pd.DataFrame, dv: str, iv: str,
                  exact: Optional[bool] = None) -> NonParamResult:
     """
     Mann-Whitney U 检验（两组独立样本的非参数比较）。
-    效应量 r = Z / sqrt(N)，附带渐近置信区间。
+    效应量 r = |Z| / sqrt(N)，仅报告点估计。
 
     参数：
-        exact: None=自动（n<10时尝试精确检验）,
-               True=强制精确检验,
-               False=强制渐近近似
+        exact: None=自动（至少一组 n<10 时尝试精确检验），
+               True=优先精确检验，False=渐近近似。
+               有同秩值时在计算上限内用精确置换，超出上限改用同秩校正的渐近近似。
     """
-    groups = df[iv].dropna().unique()
+    clean, groups, _ = grouped_sample(df, dv, iv)
     if len(groups) != 2:
-        raise ValueError(f"Mann-Whitney U 检验需要恰好2个分组，但'{iv}'有{len(groups)}个水平。")
+        raise NonParamInputError(f"Mann-Whitney U 检验需要恰好2个有效分组，但有{len(groups)}个。")
 
-    g1 = pd.to_numeric(df[df[iv] == groups[0]][dv], errors="coerce").dropna()
-    g2 = pd.to_numeric(df[df[iv] == groups[1]][dv], errors="coerce").dropna()
-
+    g1, g2 = (clean.loc[clean[iv] == name, dv] for name in groups)
     n1, n2 = len(g1), len(g2)
     N = n1 + n2
+    if clean[dv].nunique() < 2:
+        raise NonParamInputError("Mann-Whitney U 检验的观测值全部相同，无法比较秩。")
 
+    ranks = stats.rankdata(np.concatenate([g1, g2]))
+    has_ties = np.unique(ranks).size < N
+    try_exact = min(n1, n2) < 10 if exact is None else exact
     warning = ""
-    use_exact = False
-
-    # 自动决定是否使用精确检验
-    if exact is None:
-        use_exact = (n1 < 10 or n2 < 10)
-    else:
-        use_exact = exact
-
-    method = "exact" if use_exact else "auto"
-    try:
-        u_stat, p_val = stats.mannwhitneyu(g1, g2, alternative="two-sided", method=method)
-    except Exception as exc:
-        logger.debug("exact 法不可用，回退默认 mannwhitneyu: %s", exc)
-        u_stat, p_val = stats.mannwhitneyu(g1, g2, alternative="two-sided")
-
-    if use_exact:
+    if try_exact and not has_ties:
+        u_stat, p_val = stats.mannwhitneyu(g1, g2, alternative="two-sided", method="exact")
         warning = f"✅ 使用精确Mann-Whitney U检验（各组n={n1},{n2}）。"
-    elif min(n1, n2) < 10:
-        warning = f"⚠ 样本量较小（各组n={n1},{n2}），p值基于渐近正态近似可能不准确。建议使用exact=True。"
+    else:
+        u_stat, p_val = stats.mannwhitneyu(g1, g2, alternative="two-sided", method="asymptotic")
+        n_allocations = comb(N, min(n1, n2)) if try_exact and has_ties else None
+        if n_allocations is not None:
+            if n_allocations <= _MAX_MANN_WHITNEY_PERMUTATIONS:
+                p_val = _mann_whitney_permutation_p(ranks, n1, n2, n_allocations)
+                warning = f"✅ 有同秩值，p 值采用精确置换检验（{n_allocations} 种标签分配）。"
+            else:
+                warning = "⚠ 有同秩值且精确置换超过计算上限，p 值采用同秩校正的渐近近似。"
+        elif min(n1, n2) < 10:
+            warning = f"⚠ 样本量较小（各组n={n1},{n2}），p值基于渐近正态近似可能不准确。"
 
-    # 效应量 r = Z / sqrt(N)
-    z = abs(stats.norm.ppf(max(p_val / 2, 1e-300)))
+    _validate_test(u_stat, p_val)
+    # 按 U 的同秩校正方差标准化，避免从离散的精确 p 反推 Z。
+    variance_u = n1 * n2 / N * np.var(ranks, ddof=1)
+    z = abs(u_stat - n1 * n2 / 2) / np.sqrt(variance_u)
     r = z / np.sqrt(N)
-    # r 的近似 95% CI (通过 Fisher z 变换)
-    z_r = 0.5 * np.log((1 + r) / (1 - r)) if 0 < abs(r) < 1 else 0
-    se_z = 1 / np.sqrt(N - 3) if N > 3 else 1
-    z_low = z_r - 1.96 * se_z
-    z_high = z_r + 1.96 * se_z
-    r_low = (np.exp(2 * z_low) - 1) / (np.exp(2 * z_low) + 1)
-    r_high = (np.exp(2 * z_high) - 1) / (np.exp(2 * z_high) + 1)
-
     group_stats = pd.DataFrame({
         "组别": [str(groups[0]), str(groups[1])],
         "N": [n1, n2],
@@ -83,20 +121,28 @@ def mann_whitney(df: pd.DataFrame, dv: str, iv: str,
             f"{round(g1.quantile(0.25), 2)}-{round(g1.quantile(0.75), 2)}",
             f"{round(g2.quantile(0.25), 2)}-{round(g2.quantile(0.75), 2)}",
         ],
-        "平均秩": [round(stats.rankdata(np.concatenate([g1, g2]))[:n1].mean(), 2),
-                  round(stats.rankdata(np.concatenate([g1, g2]))[n1:].mean(), 2)],
+        "平均秩": [round(ranks[:n1].mean(), 2), round(ranks[n1:].mean(), 2)],
     })
 
     return NonParamResult(
         test_type="mann_whitney",
         statistic=round(float(u_stat), 3),
-        p_value=round(float(p_val), 4),
+        p_value=_reported_p(p_val),
         effect_size=round(float(r), 3),
-        effect_size_name="r (秩双列相关)",
-        effect_size_ci=f"[{round(r_low, 3)}, {round(r_high, 3)}]",
+        effect_size_name="r (|Z|/√N)",
         group_stats=group_stats,
         warning=warning,
     )
+
+
+def _signed_rank_exact_p(ranks, observed):
+    """按符号翻转计数。平均秩乘二后是整数，同秩的个体分别计入。"""
+    weights = (2 * ranks).astype(int)
+    counts = np.zeros(int(weights.sum()) + 1, dtype=np.int64)
+    counts[0] = 1
+    for weight in weights:
+        counts[weight:] += counts[:-weight]
+    return min(1.0, 2 * int(counts[:int(2 * observed) + 1].sum()) / (1 << len(ranks)))
 
 
 def wilcoxon_signed_rank(df: pd.DataFrame, col1: str, col2: str,
@@ -105,68 +151,68 @@ def wilcoxon_signed_rank(df: pd.DataFrame, col1: str, col2: str,
 
     参数：
         exact: None=自动（n<10时尝试精确检验）,
-               True=强制精确检验,
+               True=优先精确检验（非零差不超过50对）,
                False=强制渐近近似
     """
-    x = pd.to_numeric(df[col1], errors="coerce")
-    y = pd.to_numeric(df[col2], errors="coerce")
-    mask = x.notna() & y.notna()
-    x, y = x[mask], y[mask]
+    if col1 == col2:
+        raise NonParamInputError("Wilcoxon 检验需要两个不同的测量变量。")
+    numeric = df[[col1, col2]].apply(finite_measurement)
+    keep = numeric.notna().all(axis=1)
+    if not keep.any():
+        raise NonParamInputError("Wilcoxon 检验没有有效的完整配对。")
+    pairs = numeric.loc[keep]
+    x, y = pairs[col1], pairs[col2]
+    # 从原始记录的十进制表示求差。直接相减会拆散 .4-.3 和 .3-.2 的同秩，
+    # 固定小数位或容差合并又会吞掉真实的近邻差异。
+    def recorded(value):
+        if isinstance(value, (bool, np.bool_)):
+            return Decimal(int(value))
+        return Decimal(str(value))
 
-    n = len(x)
-    use_exact = exact if exact is not None else (n < 10)
-    warning = ""
+    with localcontext() as context:
+        # 双精度有限数最大整数位与最小小数位合计不超过 633 位。
+        context.prec = 650
+        differences = [recorded(a) - recorded(b)
+                       for a, b in zip(df.loc[keep, col1].array, df.loc[keep, col2].array)]
+    diff = pd.Series([float(d) for d in differences], index=x.index)
+    if not np.isfinite(diff).all():
+        raise NonParamInputError("配对差值超出可计算范围，请调整测量单位。")
+    nonzero = [d for d in differences if d]
+    n = len(nonzero)
+    if not n:
+        raise NonParamInputError("Wilcoxon 完整配对的差值全部为零，无法进行符号秩检验。")
 
-    if use_exact:
-        try:
-            w_stat, p_val = stats.wilcoxon(x, y, method="exact")
-            warning = f"✅ 使用精确Wilcoxon符号秩检验（n={n}）。"
-        except Exception as exc:
-            logger.debug("精确 Wilcoxon 不可用，回退渐近近似: %s", exc)
-            w_stat, p_val = stats.wilcoxon(x, y)
-            warning = f"⚠ 精确检验不可用（n={n}），使用渐近近似。"
+    ranks = np.asarray(stats.rankdata([d.copy_abs() for d in nonzero]), dtype=float)
+    positive = np.array([d > 0 for d in nonzero])
+    r_plus = ranks[positive].sum()
+    r_total = ranks.sum()
+    r = 2 * r_plus / r_total - 1
+    w_stat = min(r_plus, r_total - r_plus)
+    warning = f"完整配对 {len(pairs)} 对，排除零差 {len(pairs) - n} 对，检验有效 n={n}。"
+    use_exact = n < 10 if exact is None else exact
+    # 限制计数表大小，且所有翻号方案总数 2**n 必须在 int64 范围内。
+    if use_exact and n <= 50:
+        p_val = _signed_rank_exact_p(ranks, w_stat)
+        warning += "使用精确符号翻转检验。"
     else:
-        w_stat, p_val = stats.wilcoxon(x, y)
+        # 传入带符号的平均秩，避免转回浮点差值时合并相邻秩。
+        _, p_val = stats.wilcoxon(np.where(positive, ranks, -ranks), method="approx")
+        if use_exact:
+            warning += "超过精确计算上限。"
+        warning += "使用渐近正态近似。"
         if n < 10:
-            warning = f"⚠ 样本量较小（n={n}），p值基于渐近正态近似可能不准确。建议使用exact=True。"
+            warning += "样本量较小，p 值可能不准确。"
+    _validate_test(w_stat, p_val)
 
-    # 配对秩双列相关系数 r
-    # CI计算：Fisher z变换（与Mann-Whitney的r相同方法）
-    diff = x - y
-    nonzero = diff[diff != 0]
-    if len(nonzero) > 0:
-        r_plus = sum(stats.rankdata(abs(nonzero))[nonzero > 0])
-        r_total = sum(stats.rankdata(abs(nonzero)))
-        r = 2 * r_plus / r_total - 1 if r_total > 0 else 0
-    else:
-        r = 0.0
-
-    # 匹配对秩双列相关 r 的近似 95% CI (Fisher z变换)
-    z_r = 0.5 * np.log((1 + r) / (1 - r)) if 0 < abs(r) < 1 else 0
-    se_z = 1 / np.sqrt(n - 3) if n > 3 else 1
-    z_low = z_r - 1.96 * se_z
-    z_high = z_r + 1.96 * se_z
-    r_low = (np.exp(2 * z_low) - 1) / (np.exp(2 * z_low) + 1)
-    r_high = (np.exp(2 * z_high) - 1) / (np.exp(2 * z_high) + 1)
-
-    group_stats = pd.DataFrame({
-        "测量": [col1, col2, "差值"],
-        "N": [n, n, n],
-        "中位数": [round(x.median(), 2), round(y.median(), 2), round(diff.median(), 2)],
-        "IQR": [
-            f"{round(x.quantile(0.25), 2)}-{round(x.quantile(0.75), 2)}",
-            f"{round(y.quantile(0.25), 2)}-{round(y.quantile(0.75), 2)}",
-            f"{round(diff.quantile(0.25), 2)}-{round(diff.quantile(0.75), 2)}",
-        ],
-    })
+    group_stats = _measurement_summary([col1, col2, "差值"], [x, y, diff])
+    group_stats["检验有效N"] = n
 
     return NonParamResult(
         test_type="wilcoxon",
         statistic=round(float(w_stat), 3),
-        p_value=round(float(p_val), 4),
+        p_value=_reported_p(p_val),
         effect_size=round(float(r), 3),
         effect_size_name="匹配对秩双列相关",
-        effect_size_ci=f"[{round(r_low, 3)}, {round(r_high, 3)}]",
         group_stats=group_stats,
         warning=warning,
     )
@@ -190,18 +236,21 @@ def kruskal_wallis(
     """
     groups = []
     group_names = []
-    clean = df[[dv, iv]].dropna()
-
-    for name, group in clean.groupby(iv):
-        gv = pd.to_numeric(group[dv], errors="coerce").dropna().values
-        if len(gv) > 0:
-            groups.append(gv)
-            group_names.append(str(name))
+    clean, _, _ = grouped_sample(df, dv, iv)
+    for name, group in clean.groupby(iv, observed=True):
+        groups.append(group[dv].to_numpy())
+        group_names.append(str(name))
 
     if len(groups) < 2:
-        raise ValueError("Kruskal-Wallis 检验至少需要2个分组。")
-
+        raise NonParamInputError("Kruskal-Wallis 检验至少需要2个有效分组。")
+    if clean[dv].nunique() < 2:
+        raise NonParamInputError("Kruskal-Wallis 检验的观测值全部相同，无法比较秩。")
+    if len(clean) == len(groups):
+        raise NonParamInputError("Kruskal-Wallis 各组均仅有一个有效样本，无法估计组内变异和 η²H。")
+    if mc_method not in {"holm", "bonferroni", "fdr", "none"}:
+        raise NonParamInputError("未知的多重比较校正方法。")
     h_stat, p_val = stats.kruskal(*groups)
+    _validate_test(h_stat, p_val)
 
     # 小样本警告
     min_n = min(len(g) for g in groups)
@@ -214,7 +263,7 @@ def kruskal_wallis(
 
     # 效应量 η²H（暂无标准置信区间计算方法）
     N = sum(len(g) for g in groups)
-    eta_sq_h = max(0.0, (h_stat - len(groups) + 1) / (N - len(groups))) if N > len(groups) else 0.0
+    eta_sq_h = max(0.0, (h_stat - len(groups) + 1) / (N - len(groups)))
     # ε²（epsilon-squared）的置信区间暂无公认的标准计算方法；
     # 文献中常用的是 bootstrap 法，但该方法尚未在主流统计软件中标准化。
     # 使用者如需 CI，建议在分析后手动执行 bootstrap（b=5000，分位数法）。
@@ -243,7 +292,7 @@ def kruskal_wallis(
     return NonParamResult(
         test_type="kruskal_wallis",
         statistic=round(float(h_stat), 3),
-        p_value=round(float(p_val), 4),
+        p_value=_reported_p(p_val),
         effect_size=round(float(eta_sq_h), 3),
         effect_size_name="η²H",
         effect_size_ci=ci_note,
@@ -258,12 +307,16 @@ def friedman_test(df: pd.DataFrame, columns: list) -> NonParamResult:
 
     Kendall's W 效应量的置信区间暂无标准计算方法，结果中 ci_lower/ci_upper 为 None。
     """
-    data = df[columns].apply(pd.to_numeric, errors="coerce").dropna()
+    if len(columns) < 3 or len(set(columns)) != len(columns):
+        raise NonParamInputError("Friedman 检验至少需要3个不同的重复测量变量。")
+    data = df[columns].apply(finite_measurement).dropna()
     n, k = data.shape
     if n < 3:
-        raise ValueError("Friedman 检验至少需要3个有效样本。")
-
+        raise NonParamInputError("Friedman 检验至少需要3个有效样本。")
+    if data.eq(data.iloc[:, 0], axis=0).all().all():
+        raise NonParamInputError("Friedman 检验中每个样本的各次测量全部相同，无法比较秩。")
     chi2, p_val = stats.friedmanchisquare(*[data[c].values for c in columns])
+    _validate_test(chi2, p_val)
 
     # Kendall's W（一致性系数）
     W = chi2 / (n * (k - 1)) if n * (k - 1) > 0 else 0.0
@@ -280,9 +333,10 @@ def friedman_test(df: pd.DataFrame, columns: list) -> NonParamResult:
     return NonParamResult(
         test_type="friedman",
         statistic=round(float(chi2), 3),
-        p_value=round(float(p_val), 4),
+        p_value=_reported_p(p_val),
         effect_size=round(float(W), 3),
         effect_size_name="Kendall's W",
+        group_stats=_measurement_summary(columns, [data[c] for c in columns]),
         effect_size_ci=ci_note,
         warning=warning,
     )
@@ -306,6 +360,8 @@ def _apply_mc_correction(p_values: List[float], method: str) -> List[float]:
     if n == 0:
         return []
 
+    if any(not np.isfinite(p) or not 0 <= p <= 1 for p in p_values):
+        raise NonParamInputError("多重比较包含无效的 p 值。")
     if method == "none":
         return p_values
 
@@ -326,22 +382,21 @@ def _apply_mc_correction(p_values: List[float], method: str) -> List[float]:
                 adjusted = max(adjusted, corrected[rank - 1])
             corrected[rank] = min(adjusted, 1.0)
     elif method == "fdr":
-        # Benjamini-Hochberg
-        corrected = [0.0] * n
-        for rank, (orig_idx, p) in enumerate(sorted_p):
-            adjusted = p * n / (rank + 1)
-            if rank > 0:
-                adjusted = max(adjusted, corrected[rank - 1])
-            corrected[rank] = min(adjusted, 1.0)
+        # Benjamini-Hochberg 取当前及其后各项的最小校正值。
+        corrected = [1.0] * n
+        upper = 1.0
+        for rank in reversed(range(n)):
+            upper = min(upper, sorted_values[rank] * n / (rank + 1))
+            corrected[rank] = upper
     else:
-        corrected = sorted_values
+        raise NonParamInputError("未知的多重比较校正方法。")
 
     # 恢复原始顺序
     result = [0.0] * n
     for (orig_idx, _), corrected_p in zip(sorted_p, corrected):
         result[orig_idx] = corrected_p
 
-    return [round(p, 4) for p in result]
+    return [_reported_p(p) for p in result]
 
 
 def _dunn_test(
@@ -355,11 +410,8 @@ def _dunn_test(
     参数：
         mc_method: "holm" (默认), "bonferroni", "fdr", "none"
     """
-    from itertools import combinations
-
     all_data = np.concatenate(groups)
     ranks = stats.rankdata(all_data)
-    N = len(all_data)
     k = len(groups)
 
     start = 0
@@ -372,11 +424,14 @@ def _dunn_test(
         start += n
 
     # 计算所有比较的原始p值
+    rank_variance = np.var(ranks, ddof=1)  # 样本平均秩方差自动包含同秩校正
+    if not np.isfinite(rank_variance) or rank_variance <= 0:
+        raise NonParamInputError("Dunn 检验缺少有效的秩变异。")
     comparisons_data = []
     for (i, j) in combinations(range(k), 2):
         z_num = abs(rank_sums[i] / ns[i] - rank_sums[j] / ns[j])
-        z_denom = np.sqrt((N * (N + 1) / 12) * (1 / ns[i] + 1 / ns[j]))
-        z = z_num / z_denom if z_denom > 0 else 0.0
+        z_denom = np.sqrt(rank_variance * (1 / ns[i] + 1 / ns[j]))
+        z = z_num / z_denom
         p_uncorrected = 2 * stats.norm.sf(abs(z))
         comparisons_data.append((i, j, z, p_uncorrected))
 
@@ -397,8 +452,8 @@ def _dunn_test(
         rows.append({
             "比较": f"{names[i]} vs {names[j]}",
             "Z": round(float(z), 3),
-            "p (未校正)": round(float(p_unc), 4),
-            p_label: round(float(corrected_ps[idx]), 4),
+            "p (未校正)": _reported_p(p_unc),
+            p_label: _reported_p(corrected_ps[idx]),
         })
 
     return pd.DataFrame(rows)

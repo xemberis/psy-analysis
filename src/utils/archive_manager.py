@@ -10,14 +10,27 @@
 历史检索面板：按时间倒序列出，点击可加载复现。
 """
 
+import io
 import json
 import hashlib
+import re
+import secrets
+import tempfile
+import time
+from threading import RLock
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional
 import pandas as pd
 
 from src.utils.app_paths import ARCHIVE_ROOT
+from src.utils.atomic_files import atomic_write_bytes
+from src.utils.workspace_frame import pack_frame_bytes, unpack_frame_bytes
+
+
+_INDEX_LOCK = RLock()
+_ARCHIVE_NAME = re.compile(r"[0-9]{8}_[0-9]{6}_([0-9a-f]{16})")
+_BOM = b"\xef\xbb\xbf"
 
 
 def _ensure_dir(path: Path) -> Path:
@@ -25,11 +38,34 @@ def _ensure_dir(path: Path) -> Path:
     return path
 
 
+def _linked(path: Path) -> bool:
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
+def _json_bytes(record):
+    return json.dumps(record, ensure_ascii=False, indent=2, default=str).encode("utf-8")
+
+
 def _sanitize_tag(tag: str) -> str:
     """清理标签为安全目录名"""
     safe = "".join(c for c in tag if c.isalnum() or c in "._-（）()")
     safe = safe[:50].strip(".")
     return safe or "未分类"
+
+
+def _rename_archive(source: Path, destination: Path) -> None:
+    """Windows 刚关闭的文件仍可能被短暂占用。提交与撤回都不覆盖其他档案。"""
+    delays = (0.02, 0.05, 0.10, 0.20)
+    for attempt in range(len(delays) + 1):
+        if destination.exists() or _linked(destination):
+            raise FileExistsError("归档目录已存在。")
+        try:
+            source.rename(destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
 
 
 def archive_analysis(
@@ -45,103 +81,138 @@ def archive_analysis(
 
     返回: {"archive_id": ..., "path": ...}
     """
-    now = datetime.now()
-    archive_id = hashlib.sha256(
-        f"{now.isoformat()}_{tag}".encode("utf-8")
-    ).hexdigest()[:16]
-    timestamp = now.strftime("%Y%m%d_%H%M%S")
-
-    # 子目录：标签/时间戳_archive_id
-    if tag:
-        subdir = _ensure_dir(ARCHIVE_ROOT / _sanitize_tag(tag) / f"{timestamp}_{archive_id}")
-    else:
-        subdir = _ensure_dir(ARCHIVE_ROOT / f"{timestamp}_{archive_id}")
-
-    # 1. 数据最小化：高敏感列删除，身份标识稳定哈希。
     from src.utils.guardrails import redact_dataframe_for_storage
-    df_saved, redaction_report = redact_dataframe_for_storage(df)
-    df_saved.to_csv(subdir / "data.csv", index=False, encoding="utf-8-sig")
+    from src.utils.privacy_ethics import redact_sensitive_text
 
-    # 2. 参数配置
-    param_record = {
-        "archive_id": archive_id,
-        "timestamp": now.isoformat(),
-        "tag": tag,
-        "file_name": file_name,
+    now = datetime.now()
+    archive_id = secrets.token_hex(8)
+    timestamp = now.strftime("%Y%m%d_%H%M%S")
+    # 旧档案不包含索引。新格式继续丢弃原始行标签，防止误存被试标识。
+    source = df.reset_index(drop=True)
+    saved, redaction_report = redact_dataframe_for_storage(source)
+    if saved.empty or not saved.columns.is_unique:
+        raise ValueError("脱敏后没有可归档的有效表格，请核对列名及数据。")
+    payload, schema = pack_frame_bytes(saved)
+    data = _BOM + payload
+    del payload
+    clean_report, report_matches = redact_sensitive_text(report_md or "")
+    report = clean_report.encode("utf-8")
+    if report_matches:
+        redaction_report["redacted_report_matches"] = report_matches
+    tag = redact_sensitive_text(tag or "")[0]
+    file_name = redact_sensitive_text(file_name or "")[0]
+    record = {
+        "archive_id": archive_id, "timestamp": now.isoformat(), "tag": tag, "file_name": file_name,
         "test_type": analysis_output.get("test_type", ""),
         "test_name_zh": analysis_output.get("test_name_zh", ""),
-        "n_rows": len(df),
-        "n_cols": len(df.columns),
-        "columns": list(df.columns),
-        "privacy_redaction": redaction_report,
-        "params": params,
+        "n_rows": len(df), "n_cols": len(df.columns), "columns": list(df.columns),
+        "privacy_redaction": redaction_report, "params": params,
+        "df_schema": schema, "format_version": 2,
+        "snapshot_id": analysis_output.get("snapshot_id"),
+        "data_sha256": hashlib.sha256(data).hexdigest(),
+        "report_sha256": hashlib.sha256(report).hexdigest() if report else None,
     }
-    with open(subdir / "params.json", "w", encoding="utf-8") as f:
-        json.dump(param_record, f, ensure_ascii=False, indent=2, default=str)
+    metadata = _json_bytes(record)
+    parent = ARCHIVE_ROOT / _sanitize_tag(tag) if tag else ARCHIVE_ROOT
+    if _linked(parent):
+        raise ValueError("无法在链接目录中归档。")
+    folder = _ensure_dir(parent) / f"{timestamp}_{archive_id}"
+    with tempfile.TemporaryDirectory(dir=parent, prefix=".building-") as tmp:
+        staged = Path(tmp) / "record"
+        staged.mkdir()
+        (staged / "data.csv").write_bytes(data)
+        (staged / "params.json").write_bytes(metadata)
+        if report:
+            (staged / "report.md").write_bytes(report)
+        with _INDEX_LOCK:
+            _rename_archive(staged, folder)
+            try:
+                _update_index(archive_id, {**record, "params_sha256": hashlib.sha256(metadata).hexdigest()})
+            except Exception:
+                # 仅撤回本次新建的目录。原有归档及索引不作改动。
+                _rename_archive(folder, staged)
+                raise
+    return {"archive_id": archive_id, "path": str(folder), "timestamp": timestamp}
 
-    # 3. APA7 报告
-    if report_md:
-        with open(subdir / "report.md", "w", encoding="utf-8") as f:
-            f.write(report_md)
 
-    # 4. 索引条目
-    _update_index(archive_id, param_record)
+def _index_record(record: Dict) -> Dict:
+    entry = {key: record.get(key, "") for key in
+             ("archive_id", "timestamp", "tag", "test_type", "test_name_zh", "file_name")}
+    entry.update(n_rows=record.get("n_rows", 0), n_cols=record.get("n_cols", 0))
+    if record.get("params_sha256"):
+        entry["params_sha256"] = record["params_sha256"]
+    return entry
 
-    return {
-        "archive_id": archive_id,
-        "path": str(subdir),
-        "timestamp": timestamp,
-    }
+
+def _folders():
+    """仅在旧索引损坏或直接按旧编号查询时扫描固定两层，不递归扫描任意子目录。"""
+    if not ARCHIVE_ROOT.is_dir():
+        return
+    for item in ARCHIVE_ROOT.iterdir():
+        if _linked(item) or not item.is_dir():
+            continue
+        if _ARCHIVE_NAME.fullmatch(item.name):
+            yield item
+        elif item.name == _sanitize_tag(item.name):
+            for candidate in item.iterdir():
+                if _ARCHIVE_NAME.fullmatch(candidate.name) and not _linked(candidate) and candidate.is_dir():
+                    yield candidate
+
+
+def _valid_entry(item):
+    return (isinstance(item, dict) and isinstance(item.get("archive_id"), str)
+            and isinstance(item.get("timestamp"), str)
+            and all(isinstance(item.get(k, ""), str) for k in ("file_name", "tag", "test_type", "test_name_zh")))
+
+
+def _recover_entries():
+    recovered = {}
+    for folder in _folders():
+        path = folder / "params.json"
+        try:
+            if _linked(path):
+                continue
+            data = path.read_bytes()
+            record = json.loads(data)
+            if _valid_entry(record) and folder.name.endswith("_" + record["archive_id"]):
+                recovered[record["archive_id"]] = _index_record({
+                    **record, "params_sha256": hashlib.sha256(data).hexdigest(),
+                })
+        except (OSError, ValueError, RecursionError):
+            continue
+    return sorted(recovered.values(), key=lambda item: item["timestamp"], reverse=True)[:200]
+
+
+def _read_index() -> List[Dict]:
+    path = ARCHIVE_ROOT / "index.json"
+    if _linked(path):
+        raise OSError("档案索引不可为链接。")
+    try:
+        entries = json.loads(path.read_bytes())
+        if not isinstance(entries, list) or not all(_valid_entry(e) for e in entries):
+            raise ValueError
+        return entries
+    except (FileNotFoundError, ValueError, RecursionError):
+        return _recover_entries()
 
 
 def _update_index(archive_id: str, record: Dict):
-    """更新档案索引文件"""
-    index_path = ARCHIVE_ROOT / "index.json"
-    entries = []
-    if index_path.exists():
-        try:
-            entries = json.loads(index_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            entries = []
-
-    # 去重
-    entries = [e for e in entries if e.get("archive_id") != archive_id]
-
-    entries.append({
-        "archive_id": record["archive_id"],
-        "timestamp": record["timestamp"],
-        "tag": record.get("tag", ""),
-        "test_type": record.get("test_type", ""),
-        "test_name_zh": record.get("test_name_zh", ""),
-        "file_name": record.get("file_name", ""),
-        "n_rows": record.get("n_rows", 0),
-        "n_cols": record.get("n_cols", 0),
-    })
-
-    # 按时间倒序，保留最近200条
-    entries.sort(key=lambda x: x["timestamp"], reverse=True)
-    entries = entries[:200]
-
-    _ensure_dir(ARCHIVE_ROOT)
-    with open(index_path, "w", encoding="utf-8") as f:
-        json.dump(entries, f, ensure_ascii=False, indent=2)
+    """同进程内合并并发保存，整份替换索引，保留最近二百条。"""
+    with _INDEX_LOCK:
+        entries = [e for e in _read_index() if e["archive_id"] != archive_id]
+        entries.append(_index_record(record))
+        entries.sort(key=lambda x: x["timestamp"], reverse=True)
+        atomic_write_bytes(ARCHIVE_ROOT / "index.json", _json_bytes(entries[:200]))
 
 
 def list_archives(tag: str = "") -> List[Dict]:
     """列出所有档案，按时间倒序。可按标签过滤。"""
-    index_path = ARCHIVE_ROOT / "index.json"
-    if not index_path.exists():
-        return []
-
-    try:
-        entries = json.loads(index_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return []
-
-    if tag:
-        entries = [e for e in entries if e.get("tag") == tag]
-
-    return entries
+    with _INDEX_LOCK:
+        try:
+            entries = _read_index()
+        except OSError:
+            return []
+    return [entry for entry in entries if not tag or entry.get("tag") == tag]
 
 
 def list_tags() -> List[str]:
@@ -151,33 +222,64 @@ def list_tags() -> List[str]:
     return sorted(tags)
 
 
-def load_archive(archive_id: str) -> Optional[Dict]:
-    """加载指定档案的全部内容"""
-    # 查找档案路径
-    candidates = list(ARCHIVE_ROOT.rglob(f"*_{archive_id}"))
-    if not candidates:
+def _archive_folder(archive_id, entry):
+    if entry:
+        try:
+            timestamp = datetime.fromisoformat(entry["timestamp"]).strftime("%Y%m%d_%H%M%S")
+        except ValueError:
+            return None
+        tag = entry.get("tag")
+        base = ARCHIVE_ROOT / _sanitize_tag(tag) if tag else ARCHIVE_ROOT
+        target = base / f"{timestamp}_{archive_id}"
+        if _linked(base) or _linked(target):
+            raise ValueError("档案目录不可为链接。")
+        return target if target.is_dir() else None
+    # 兼容已超出最近二百条的旧编号。
+    matches = [folder for folder in _folders() if folder.name.endswith("_" + archive_id)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _read_checked(path, expected=None):
+    if _linked(path) or not path.is_file():
+        raise ValueError("档案文件缺失或类型不正确。")
+    data = path.read_bytes()
+    if expected is not None and hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("档案内容与保存时不一致，请核对文件。")
+    return data
+
+
+def load_archive(archive_id: str, *, include_data: bool = True, include_report: bool = True) -> Optional[Dict]:
+    """默认完整恢复。预览只读设置与报告，档案对照只读设置。"""
+    if not isinstance(archive_id, str) or not re.fullmatch("[0-9a-f]{16}", archive_id):
         return None
-
-    archive_dir = candidates[0]
-
-    result = {"archive_id": archive_id}
-
-    # 加载数据
-    data_path = archive_dir / "data.csv"
-    if data_path.exists():
-        result["df"] = pd.read_csv(data_path, encoding="utf-8-sig")
-
-    # 加载参数
-    params_path = archive_dir / "params.json"
-    if params_path.exists():
-        with open(params_path, "r", encoding="utf-8") as f:
-            result["params"] = json.load(f)
-
-    # 加载报告
-    report_path = archive_dir / "report.md"
-    if report_path.exists():
-        result["report"] = report_path.read_text(encoding="utf-8")
-
+    entry = next((e for e in list_archives() if e["archive_id"] == archive_id), None)
+    folder = _archive_folder(archive_id, entry)
+    if folder is None:
+        return None
+    digest = entry.get("params_sha256") if entry else None
+    record = json.loads(_read_checked(folder / "params.json", digest))
+    if not _valid_entry(record) or record["archive_id"] != archive_id:
+        raise ValueError("归档记录与编号不匹配。")
+    version = record.get("format_version", 1)
+    if version not in (1, 2):
+        raise ValueError("未知档案格式。")
+    result = {"archive_id": archive_id, "params": record}
+    report_path = folder / "report.md"
+    if include_report and version == 2 and record.get("report_sha256"):
+        result["report"] = _read_checked(report_path, record["report_sha256"]).decode("utf-8")
+    elif include_report and version == 1 and report_path.is_file():
+        result["report"] = _read_checked(report_path).decode("utf-8-sig")
+    if include_data:
+        data = _read_checked(folder / "data.csv", record.get("data_sha256"))
+        if version == 2:
+            if not data.startswith(_BOM) or not record.get("df_schema") or not record.get("data_sha256"):
+                raise ValueError("档案缺少列信息或校验值。")
+            frame = unpack_frame_bytes(data[len(_BOM):], record["df_schema"])
+        else:
+            frame = pd.read_csv(io.BytesIO(data), encoding="utf-8-sig")
+        if frame.empty or frame.shape[0] != record.get("n_rows") or not frame.columns.is_unique:
+            raise ValueError("档案数据行数或列名与原记录不符。")
+        result["df"] = frame
     return result
 
 

@@ -1,13 +1,13 @@
 """方案B 后台保存 worker（2026-09-11，B-079/psy-snapshot-perf-20260911.md §③）。
 
 分工：
-- 主线程（Streamlit UI 线程，autosave.trigger_autosave 内）只做「引用级捕获」：
-  把 session_state 全部键值按引用拷进普通 dict —— 零序列化、零深拷贝；
+- 主线程（Streamlit UI 线程，autosave.trigger_autosave 内）按引用捕获大表与图像，
+  浅拷贝可编辑的收藏和论文元数据容器，不捕获下载缓存；
 - 本模块的单 worker 线程把捕获 dict 当作 session_state，喂给
   ``src.utils.workspace.build_workspace_snapshot`` 的私有模块副本执行真实配方，
   再经 project_manager.save_workspace 原子落盘 —— 序列化 + 写盘全部离开 UI 线程；
-- 单 worker + 单槽 pending（新捕获覆盖旧捕获 = 尾延迟合并）；结果存 _result 槽，
-  由主线程下次 trigger_autosave 时 drain 进 session_state（主线程 atomic swap）。
+- 单 worker 只合并同一会话、同一项目的待保存版本。回执也由会话独立持有，
+  主线程取出后再更新保存标签。worker 等待下一次任务时不保留上个项目的引用。
 
 约束与前提：
 - 不跨线程读 st.session_state：捕获发生在主线程；worker 只碰普通 dict；
@@ -24,6 +24,8 @@ import logging
 import threading
 import time
 import types
+from collections import OrderedDict
+from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -42,9 +44,10 @@ SNAPSHOT_WORKER_B64_BYTES_THRESHOLD = int(SNAPSHOT_WORKER_CSV_MB_THRESHOLD * 104
 
 _lock = threading.Lock()
 _cond = threading.Condition(_lock)
-_pending: Optional[Dict[str, Any]] = None  # {'project_id':..., 'refs':...}
-_busy = False
-_result: Optional[Dict[str, Any]] = None  # {'ok':..., 'error':...}
+_pending = OrderedDict()
+MAX_PENDING_SAVES = 8
+_busy_project = None
+_default_receipt = {}  # 保留直接调用 submit / drain_result 的脚本接口
 _last_worker_ms = 0.0
 _thread: Optional[threading.Thread] = None
 _dropped_coalesced = 0  # 被 newer 捕获覆盖掉的 pending 数（观测用）
@@ -65,42 +68,53 @@ def _get_private_builder():
     return _private_mod
 
 
+def _save(project_id, refs):
+    """每次保存独立栈帧，释放大表、缓存快照和会话引用。"""
+    from src.utils import project_manager as pm
+
+    mod = _get_private_builder()
+    mod.st.session_state = refs
+    try:
+        ws = mod.build_workspace_snapshot()
+    finally:
+        mod.st.session_state = {}
+    b64 = ws.get('df_b64') or ''
+    df_mb = round(len(b64) * 3 / 4 / 1048576, 2)
+    if len(b64) > SNAPSHOT_WORKER_B64_BYTES_THRESHOLD:
+        logger.warning(
+            'autosave-bg: 快照 df 序列化体量 %.1fMB 超换案阈值 %.0fMB（CSV 口径），'
+            '建议评估方案 A 增量资产化',
+            df_mb, SNAPSHOT_WORKER_CSV_MB_THRESHOLD,
+        )
+    return pm.save_workspace(project_id, ws), df_mb
+
+
 def _worker_loop():
-    global _busy, _result, _last_worker_ms, _pending
+    global _busy_project, _last_worker_ms
     while True:
         with _cond:
-            while _pending is None:
+            while not _pending:
                 _cond.wait()
-            job = _pending
-            _pending = None
-            _busy = True
+            _, (project_id, refs, receipt, ticket) = _pending.popitem(last=False)
+            _busy_project = project_id
         t0 = time.perf_counter()
-        ok, err = False, None
         try:
-            mod = _get_private_builder()
-            mod.st.session_state = job['refs']
-            ws = mod.build_workspace_snapshot()
-            b64 = ws.get('df_b64') or ''
-            df_mb = round(len(b64) * 3 / 4 / 1048576, 2) if b64 else 0.0
-            if len(b64) > SNAPSHOT_WORKER_B64_BYTES_THRESHOLD:
-                logger.warning(
-                    'autosave-bg: 快照 df 序列化体量 %.1fMB 超换案阈值 %.0fMB（CSV 口径），'
-                    '建议评估方案 A 增量资产化',
-                    df_mb, SNAPSHOT_WORKER_CSV_MB_THRESHOLD,
-                )
-            from src.utils import project_manager as pm
-            ok = pm.save_workspace(job['project_id'], ws)
-            if not ok:
-                err = '自动保存写入失败，请检查磁盘空间或导出快照'
+            ok, df_mb = _save(project_id, refs)
         except Exception:
             logger.debug('autosave-bg: 后台保存失败', exc_info=True)
-            err = '自动保存写入失败，请检查磁盘空间或导出快照'
-            df_mb = 0.0
-        ms = (time.perf_counter() - t0) * 1000
+            ok, df_mb = False, 0.0
+        finally:
+            del refs
+        error = None if ok else '自动保存写入失败，请检查磁盘空间或导出快照'
         with _cond:
-            _result = {'ok': ok, 'error': err, 'project_id': job['project_id'], 'df_b64_mb': df_mb}
-            _last_worker_ms = ms
-            _busy = False
+            if ticket == receipt["ticket"]:
+                receipt["result"] = {
+                    'ok': ok, 'error': error, 'project_id': project_id, 'df_b64_mb': df_mb,
+                    'saved_at': datetime.now().strftime("%Y-%m-%d %H:%M") if ok else None,
+                }
+            del receipt
+            _last_worker_ms = (time.perf_counter() - t0) * 1000
+            _busy_project = None
             _cond.notify_all()
 
 
@@ -112,30 +126,40 @@ def _ensure_thread() -> None:
             _thread.start()
 
 
-def submit(project_id: str, refs: Dict[str, Any]) -> bool:
-    """提交一次后台保存；已有 pending 时新任务覆盖旧任务（尾延迟合并）。"""
-    global _pending, _dropped_coalesced
+def submit(project_id: str, refs: Dict[str, Any], *, receipt=None) -> bool:
+    """只替换同一会话中同一项目的旧任务。队列满时明确返回未受理。"""
+    global _dropped_coalesced
+    if receipt is None:
+        receipt = _default_receipt
+    key = project_id, id(receipt)
     _ensure_thread()
     with _cond:
-        if _pending is not None:
+        if key in _pending:
             _dropped_coalesced += 1
-        _pending = {'project_id': project_id, 'refs': refs}
-        _cond.notify()
+        elif len(_pending) >= MAX_PENDING_SAVES:
+            return False
+        receipt["ticket"] = receipt.get("ticket", 0) + 1
+        receipt.pop("result", None)
+        _pending[key] = (project_id, refs, receipt, receipt["ticket"])
+        _pending.move_to_end(key)
+        _cond.notify_all()
     return True
 
 
-def drain_result() -> Optional[Dict[str, Any]]:
-    """主线程取走最近一次后台结果（原子 swap）；无则返回 None。"""
-    global _result
+def drain_result(receipt=None) -> Optional[Dict[str, Any]]:
+    """仅取走当前回执对应的结果。"""
+    if receipt is None:
+        receipt = _default_receipt
     with _cond:
-        res, _result = _result, None
-    return res
+        return receipt.pop("result", None)
 
 
-def flush(timeout: float = 10.0) -> Tuple[bool, float]:
-    """等 pending 清空且在跑任务完成（退出钩子/测试用）。返回 (是否完成, 末次 worker 毫秒)。"""
-    deadline = time.monotonic() + timeout
+def flush(timeout: float = 10.0, *, project_id=None) -> Tuple[bool, float]:
+    """切换时仅等待指定项目（包括其他标签页）；退出钩子仍等待整个队列。"""
+    def idle():
+        if project_id is None:
+            return not _pending and _busy_project is None
+        return _busy_project != project_id and not any(key[0] == project_id for key in _pending)
+
     with _cond:
-        while (_pending is not None or _busy) and time.monotonic() < deadline:
-            _cond.wait(timeout=max(0.01, min(0.1, deadline - time.monotonic())))
-        return (_pending is None and not _busy), _last_worker_ms
+        return _cond.wait_for(idle, timeout=timeout), _last_worker_ms

@@ -59,12 +59,12 @@ TEST_TEMPLATES: Dict[str, Dict[str, Any]] = {
             "检验前提条件 — 对各组进行正态性检验（Shapiro-Wilk）和方差齐性检验（Levene）",
             "方差不齐 → 自动使用Welch校正的t检验 | 假设满足 → 执行标准独立样本t检验",
             "计算效应量 Cohen's d（小=0.2, 中=0.5, 大=0.8）",
-            "计算均值差的95%置信区间",
+            "按本次设置的置信水平计算均值差的置信区间",
         ],
         "guide": (
             "首先看p值：p < 0.05 表示两组差异具有统计显著性。"
             "然后看效应量Cohen's d：d的绝对值反映差异的实际大小。"
-            "最后看95%置信区间：区间不包含0进一步支持差异存在。"
+            "最后看均值差区间，并核对置信水平和分组顺序。"
             "注意：显著性受样本量影响，务必结合效应量判断实际意义。"
         ),
         "alts": [
@@ -75,7 +75,7 @@ TEST_TEMPLATES: Dict[str, Dict[str, Any]] = {
     "paired_ttest": {
         "why": "配对样本t检验适用于同一组被试在两种条件下（如前后测）的比较。因为数据存在自然配对，使用独立样本t检验会损失统计检验力。",
         "steps": [
-            "计算每个被试两次测量的差值（D = 后测 - 前测）",
+            "按选择顺序计算每对测量的差值（第一列减第二列）",
             "检验差值的正态性（Shapiro-Wilk）",
             "对差值进行单样本t检验（H₀: 均值差=0）",
             "计算效应量 Cohen's dz",
@@ -267,7 +267,7 @@ TEST_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "alts": [],
     },
     "cronbach_alpha": {
-        "why": "Cronbach's α 是衡量量表内部一致性的最常用指标，反映各题目测量同一构念的程度。α取值范围[0, 1]。",
+        "why": "Cronbach's α 用于衡量量表内部一致性。α 的上限为 1，也可能为负值。出现负值时，请核对反向计分和题项间的关系。",
         "steps": [
             "计算各题目之间的协方差矩阵",
             "计算Cronbach's α = [k/(k-1)] × [1 - ΣVar(i)/Var(total)]",
@@ -300,8 +300,8 @@ TEST_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "steps": [
             "合并两组数据并排序，赋予秩次",
             "分别计算两组的秩和",
-            "计算U统计量并近似正态分布得到p值",
-            "计算效应量 r = Z/√N 及其置信区间",
+            "计算 U 统计量，根据样本量和同秩情况选择精确检验或渐近近似",
+            "计算效应量 r = |Z|/√N",
         ],
         "guide": "p < 0.05 表示两组的分布位置存在显著差异。效应量 r：0.1小/0.3中/0.5大。小样本时注意正态近似可能不精确。",
         "alts": ["独立样本t检验 — 若数据满足正态和方差齐性假设"],
@@ -309,7 +309,7 @@ TEST_TEMPLATES: Dict[str, Dict[str, Any]] = {
     "wilcoxon": {
         "why": "Wilcoxon符号秩检验是配对样本t检验的非参数替代，利用配对差值的大小和方向信息，不要求差值正态分布。",
         "steps": [
-            "计算每对数据的差值",
+            "对完整配对求差，剔除零差后进行符号秩检验",
             "对差值的绝对值排序赋予秩次",
             "分别计算正差值和负差值的秩和",
             "基于较小的秩和计算p值",
@@ -323,12 +323,11 @@ TEST_TEMPLATES: Dict[str, Dict[str, Any]] = {
             "合并所有组数据并排序",
             "计算各组的平均秩",
             "计算H统计量（近似χ²分布）",
-            "若显著 → Dunn事后多重比较（默认Holm-Bonferroni校正）",
+            "三组及以上且总体检验显著时，进行 Dunn 事后多重比较",
         ],
         "guide": (
             "p < 0.05 表示至少有一组与其他组存在显著差异。"
             "η²H 效应量：0.01小/0.06中/0.14大。"
-            "事后检验使用Holm-Bonferroni校正控制多重比较的第I类错误，备选有Bonferroni和FDR(BH)校正。"
         ),
         "alts": ["单因素ANOVA — 若满足正态性和方差齐性"],
     },
@@ -377,7 +376,7 @@ TEST_TEMPLATES: Dict[str, Dict[str, Any]] = {
             "标准化所有变量以得到完全标准化系数（β）",
             "检验路径a（X→M）和路径b（M→Y）",
             "计算间接效应a*b",
-            "执行5000次Bootstrap，计算偏差校正95%置信区间",
+            "执行 Bootstrap 重采样，按实际有效次数计算偏差校正 95% 置信区间",
             "若Bootstrap CI不包含0 → 中介效应显著",
         ],
         "guide": (
@@ -524,7 +523,10 @@ def _build_requirements(tmpl: dict, plan, result, test_type: str) -> List[StepCh
 
     elif test_type == "mediation":
         reqs.append(StepCheck("三个变量", "X→M→Y 时序合理", True, "横断数据只能检验统计中介"))
-        reqs.append(StepCheck("Bootstrap", "5000次偏差校正", True, "CI不包含0即显著，不需要逐步法"))
+        from src.output.mediation_summary import bootstrap_count, valid_intervals
+
+        reqs.append(StepCheck("Bootstrap", bootstrap_count(result) or "未记录次数",
+                              bool(valid_intervals(result)), "核对有效次数和各间接效应的偏差校正区间"))
 
     elif test_type == "moderation":
         reqs.append(StepCheck("交互项", "检验X×M交互项显著性", True, "交互项显著是调节成立的前提"))
@@ -667,6 +669,9 @@ def _build_guide(tmpl: dict, result, test_type: str) -> str:
     # 插入诊断信息
     if result is None:
         return _strip_uninjected_alpha(guide)
+
+    if test_type == "kruskal_wallis" and getattr(result, "dunn_p_column", None):
+        guide += f"本次 Dunn 事后比较使用 {result.dunn_p_column}。"
 
     # 信度族插入各自的实际值（α / 分半 / ω / CR 共用一个主指标槽位，标签按类型给）
     if test_type in _RELIABILITY_MAIN_LABEL:

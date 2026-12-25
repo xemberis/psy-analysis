@@ -1,8 +1,11 @@
 """信度分析：Cronbach's α / 分半信度 / McDonald's ω / 组合信度 CR / ICC / 重测 / κ"""
 import logging
+from math import isfinite
+from numbers import Real
 import pandas as pd
 
 from src.analysis import thresholds
+from src.analysis.group_sample import finite_measurement
 import numpy as np
 from scipy import stats
 from dataclasses import dataclass
@@ -15,8 +18,8 @@ logger = logging.getLogger(__name__)
 class ReliabilityResult:
     test_type: str  # "cronbach_alpha"/"split_half"/"mcdonald_omega"/"composite_reliability"/"icc"/"test_retest"/"cohens_kappa"/"fleiss_kappa"
     alpha: float    # 通用主指标（α/ω/CR/r/κ 等都填这里方便统一渲染）
-    ci_lower: float
-    ci_upper: float
+    ci_lower: Optional[float]
+    ci_upper: Optional[float]
     n_items: int
     n_cases: int
     item_stats: Optional[pd.DataFrame] = None
@@ -29,6 +32,41 @@ class ReliabilityResult:
     kappa_value: Optional[float] = None
     kappa_method: str = ""                # "cohen"/"fleiss"
     warning: str = ""
+    ci_method: str = ""
+
+    @property
+    def is_estimable(self) -> bool:
+        return isinstance(self.alpha, Real) and isfinite(self.alpha)
+
+    @property
+    def has_interval(self) -> bool:
+        # 旧结果将 CR 点估计或 κ 的二项比例近似误存为区间。
+        if self.test_type in ("composite_reliability", "fleiss_kappa"):
+            return False
+        if self.test_type == "cohens_kappa" and not self.ci_method:
+            return False
+        if self.test_type == "mcdonald_omega" and self.ci_lower == self.ci_upper:
+            return False
+        return (self.ci_lower is not None and self.ci_upper is not None
+                and np.isfinite([self.ci_lower, self.ci_upper]).all()
+                and self.ci_lower <= self.ci_upper)
+
+
+class AlphaInputError(ValueError):
+    """可直接展示给用户、不含原始作答的信度分析错误。"""
+
+
+def prepare_alpha_input(df: pd.DataFrame, items: list) -> pd.DataFrame:
+    """在缺失处理前统一题项数值口径，不改变源表和其他列。"""
+    if not pd.Index(items).is_unique or df.columns[df.columns.isin(items)].has_duplicates:
+        raise AlphaInputError("Cronbach's α 题目不能重复，请核对所选题项及列名。")
+    frame = df.copy(deep=False)
+    for item in items:
+        if item not in df:
+            raise AlphaInputError("Cronbach's α 的所选题项不完整，请核对列名和缺失处理策略。")
+        if df[item].dtype != np.dtype("float64") or np.isinf(df[item]).any():
+            frame[item] = finite_measurement(df[item])
+    return frame
 
 
 def cronbach_alpha(df: pd.DataFrame, items: list) -> ReliabilityResult:
@@ -38,44 +76,51 @@ def cronbach_alpha(df: pd.DataFrame, items: list) -> ReliabilityResult:
     """
     import pingouin as pg
 
-    data = df[items].apply(pd.to_numeric, errors="coerce").dropna()
+    data = prepare_alpha_input(df, items)[items].dropna()
     n_cases, n_items = data.shape
 
     if n_items < 2:
-        raise ValueError("Cronbach's α 至少需要2道题目。")
+        raise AlphaInputError("Cronbach's α 至少需要2道题目。")
+    if n_cases < 2:
+        raise AlphaInputError(f"Cronbach's α 至少需要2份完整作答，当前只有 {n_cases} 份。")
+    if data.sum(axis=1).nunique() < 2:
+        raise AlphaInputError("题目总分没有变异，无法估计 Cronbach's α，请核对计分。")
 
     # 计算 α
-    alpha_result = pg.cronbach_alpha(data)
-    alpha = round(float(alpha_result[0]), 3)
-    ci = alpha_result[1] if len(alpha_result) > 1 else [alpha, alpha]
+    alpha, ci = pg.cronbach_alpha(data)
+    if not np.isfinite(alpha) or not np.isfinite(ci).all():
+        raise AlphaInputError("无法估计 Cronbach's α 或其置信区间，请核对题项取值。")
+    alpha = round(float(alpha), 3)
 
     # α-if-item-deleted 和 题总相关
     item_stats_rows = []
     for col in data.columns:
         # α 删除该项后
-        items_without = [c for c in data.columns if c != col]
-        alpha_without = pg.cronbach_alpha(data[items_without])[0] if len(items_without) >= 2 else np.nan
-
-        # 题总相关（校正）
-        total = data.sum(axis=1)
-        total_without = total - data[col]
-        item_total_r = data[col].corr(total_without) if data[col].std() > 0 else 0.0
+        remaining = data.drop(columns=col)
+        total_without = remaining.sum(axis=1)
+        has_variation = total_without.nunique() > 1
+        alpha_without = pg.cronbach_alpha(remaining)[0] if n_items > 2 and has_variation else np.nan
+        item_total_r = data[col].corr(total_without) if has_variation and data[col].nunique() > 1 else np.nan
 
         item_stats_rows.append({
             "题目": col,
             "M": round(data[col].mean(), 2),
             "SD": round(data[col].std(), 2),
             "题总相关(CITC)": round(item_total_r, 3),
-            "删除后α": round(alpha_without, 3) if not np.isnan(alpha_without) else "-",
+            "删除后α": round(alpha_without, 3) if np.isfinite(alpha_without) else np.nan,
         })
 
     item_stats_df = pd.DataFrame(item_stats_rows)
 
     # 质量警告
     warning = ""
+    if item_stats_df["题总相关(CITC)"].isna().any():
+        warning += "⚠ 题项或其余题目总分没有变异时，题总相关无法估计。"
+    if item_stats_df["删除后α"].isna().any():
+        warning += "删项后不足两题或剩余总分没有变异时，无法估计删除后α。"
     low_citc = item_stats_df[item_stats_df["题总相关(CITC)"] < 0.30]
     if len(low_citc) > 0:
-        warning += f"⚠ {', '.join(low_citc['题目'])} 的题总相关<0.30，建议考虑删除。"
+        warning += f"⚠ {', '.join(map(str, low_citc['题目']))} 的题总相关<0.30，建议考虑删除。"
     if alpha < 0.60:
         warning += f"⚠ α={alpha} 低于可接受水平（0.60）。"
     elif alpha < 0.70:
@@ -84,8 +129,8 @@ def cronbach_alpha(df: pd.DataFrame, items: list) -> ReliabilityResult:
     return ReliabilityResult(
         test_type="cronbach_alpha",
         alpha=alpha,
-        ci_lower=round(float(ci[0]), 3) if ci[0] else alpha,
-        ci_upper=round(float(ci[1]), 3) if len(ci) > 1 and ci[1] else alpha,
+        ci_lower=round(float(ci[0]), 3),
+        ci_upper=round(float(ci[1]), 3),
         n_items=n_items,
         n_cases=n_cases,
         item_stats=item_stats_df,
@@ -96,9 +141,12 @@ def cronbach_alpha(df: pd.DataFrame, items: list) -> ReliabilityResult:
 def split_half_reliability(df: pd.DataFrame, items: list) -> ReliabilityResult:
     """
     分半信度（奇偶分半 + Spearman-Brown 校正）。
+    近似 95% CI：分半总分相关的 Fisher-z 区间经 Spearman-Brown 变换。
     """
-    data = df[items].apply(pd.to_numeric, errors="coerce").dropna()
+    data = df[items].apply(finite_measurement).dropna()
     n_cases, n_items = data.shape
+    if n_cases < 4:
+        raise ValueError("分半信度的置信区间至少需要4份完整作答。")
 
     # 奇偶分半
     odd_items = [items[i] for i in range(0, len(items), 2)]
@@ -108,16 +156,29 @@ def split_half_reliability(df: pd.DataFrame, items: list) -> ReliabilityResult:
     even_sum = data[even_items].sum(axis=1)
 
     # 两半之间的 Pearson 相关
-    r_half, p_half = stats.pearsonr(odd_sum, even_sum)
+    if odd_sum.nunique() < 2 or even_sum.nunique() < 2:
+        raise ValueError("至少有一半的总分没有变异，无法估计分半信度。")
+    r_half, _ = stats.pearsonr(odd_sum, even_sum)
+    if not np.isfinite(r_half):
+        raise ValueError("两半总分的相关无法估计，请核对题项取值。")
 
     # Spearman-Brown 校正
-    sb_r = 2 * r_half / (1 + r_half) if (1 + r_half) > 0 else 0.0
+    if 1 + r_half <= np.finfo(float).eps:
+        raise ValueError("两半总分完全反向相关，Spearman-Brown 校正无定义；请核对反向计分。")
+    sb_r = 2 * r_half / (1 + r_half)
+    if r_half == 1:
+        ci_lower = ci_upper = 1.0
+    else:
+        z = np.arctanh(r_half)
+        margin = stats.norm.ppf(0.975) / np.sqrt(n_cases - 3)
+        # 对 Fisher z 端点做 2*tanh(z)/(1+tanh(z))；指数形式避免近 -1 时舍入为零分母。
+        ci_lower, ci_upper = -np.expm1(-2 * np.array([z - margin, z + margin]))
 
     return ReliabilityResult(
         test_type="split_half",
         alpha=round(sb_r, 3),
-        ci_lower=round(max(0, sb_r - 0.1), 3),
-        ci_upper=round(min(1, sb_r + 0.1), 3),
+        ci_lower=round(float(ci_lower), 3),
+        ci_upper=round(float(ci_upper), 3),
         n_items=n_items,
         n_cases=n_cases,
         split_half_r=round(r_half, 3),
@@ -141,7 +202,7 @@ def mcdonald_omega(df: pd.DataFrame, items: list,
     """
     from factor_analyzer import FactorAnalyzer
 
-    data = df[items].apply(pd.to_numeric, errors="coerce").dropna()
+    data = df[items].apply(finite_measurement).dropna()
     n_cases, n_items = data.shape
 
     if n_items < 3:
@@ -156,7 +217,9 @@ def mcdonald_omega(df: pd.DataFrame, items: list,
         sum_lambda = float(np.sum(loadings))
         sum_uniqueness = float(np.sum(1 - loadings ** 2))
         denom = sum_lambda ** 2 + sum_uniqueness
-        return (sum_lambda ** 2) / denom if denom > 0 else 0.0
+        if not np.isfinite(denom) or denom <= 0:
+            raise ValueError("无法估计 McDonald's ω，请核对因子载荷。")
+        return (sum_lambda ** 2) / denom
 
     omega = _compute_omega(data)
 
@@ -170,11 +233,13 @@ def mcdonald_omega(df: pd.DataFrame, items: list,
         except Exception as exc:
             logger.debug("bootstrap omega 计算失败，跳过该次: %s", exc)
             continue
-    if boot_omegas:
-        ci_lower = float(np.percentile(boot_omegas, 2.5))
-        ci_upper = float(np.percentile(boot_omegas, 97.5))
-    else:
-        ci_lower = ci_upper = omega
+    ci_lower = ci_upper = None
+    if len(boot_omegas) >= 2:
+        lo, hi = np.percentile(boot_omegas, [2.5, 97.5])
+        if lo < hi:
+            ci_lower, ci_upper = round(float(lo), 3), round(float(hi), 3)
+            if ci_lower == ci_upper:
+                ci_lower, ci_upper = float(lo), float(hi)
 
     omega = round(omega, 3)
 
@@ -187,8 +252,8 @@ def mcdonald_omega(df: pd.DataFrame, items: list,
     return ReliabilityResult(
         test_type="mcdonald_omega",
         alpha=omega,
-        ci_lower=round(ci_lower, 3),
-        ci_upper=round(ci_upper, 3),
+        ci_lower=ci_lower,
+        ci_upper=ci_upper,
         n_items=n_items,
         n_cases=n_cases,
         omega_value=omega,
@@ -213,7 +278,7 @@ def composite_reliability(df: pd.DataFrame, factors: Dict[str, List[str]]) -> Re
     from factor_analyzer import FactorAnalyzer
 
     all_items = [it for items in factors.values() for it in items]
-    data = df[all_items].apply(pd.to_numeric, errors="coerce").dropna()
+    data = df[all_items].apply(finite_measurement).dropna()
     n_cases = len(data)
 
     if n_cases < 50:
@@ -230,10 +295,11 @@ def composite_reliability(df: pd.DataFrame, factors: Dict[str, List[str]]) -> Re
         fa.fit(sub)
         loadings = fa.loadings_.flatten()
         sum_l = float(np.sum(loadings))
-        sum_l2 = float(np.sum(loadings ** 2))
         sum_uniq = float(np.sum(1 - loadings ** 2))
         denom = sum_l ** 2 + sum_uniq
-        cr = (sum_l ** 2) / denom if denom > 0 else 0.0
+        if not np.isfinite(denom) or denom <= 0:
+            raise ValueError("组合信度无法估计，请核对因子载荷。")
+        cr = (sum_l ** 2) / denom
         cr_per_factor[fname] = round(cr, 3)
         for it, lam in zip(items, loadings):
             item_rows.append({
@@ -243,7 +309,9 @@ def composite_reliability(df: pd.DataFrame, factors: Dict[str, List[str]]) -> Re
                 "误差方差": round(1 - float(lam) ** 2, 3),
             })
 
-    mean_cr = round(float(np.mean(list(cr_per_factor.values()))), 3) if cr_per_factor else 0.0
+    if not cr_per_factor:
+        raise ValueError("组合信度至少需要一个包含两道或更多题目的因子。")
+    mean_cr = round(float(np.mean(list(cr_per_factor.values()))), 3)
 
     warnings = []
     for f, cr in cr_per_factor.items():
@@ -253,8 +321,8 @@ def composite_reliability(df: pd.DataFrame, factors: Dict[str, List[str]]) -> Re
     return ReliabilityResult(
         test_type="composite_reliability",
         alpha=mean_cr,                # 显示均值作为主指标
-        ci_lower=mean_cr,             # CR 不提供单一 CI
-        ci_upper=mean_cr,
+        ci_lower=None,
+        ci_upper=None,
         n_items=len(all_items),
         n_cases=n_cases,
         cr_per_factor=cr_per_factor,
@@ -285,13 +353,15 @@ def intraclass_correlation(df: pd.DataFrame, raters: list,
     if len(raters) < 2:
         raise ValueError("ICC 至少需要 2 个评分者列。")
 
-    data = df[raters].apply(pd.to_numeric, errors="coerce").dropna()
+    data = df[raters].apply(finite_measurement).dropna()
     n_cases = len(data)
 
-    # wide → long
-    long_df = data.reset_index().rename(columns={"index": "target"}).melt(
-        id_vars=["target"], var_name="rater", value_name="rating",
-    )
+    # 每行都是独立受试，不让重复的索引值合并不同受试，或与评分者列名冲突。
+    long_df = pd.DataFrame({
+        "target": np.repeat(np.arange(n_cases), len(raters)),
+        "rater": np.tile(np.arange(len(raters)), n_cases),
+        "rating": data.to_numpy().ravel(),
+    })
     icc_df = pg.intraclass_corr(data=long_df, targets="target",
                                  raters="rater", ratings="rating", nan_policy="omit")
 
@@ -308,13 +378,15 @@ def intraclass_correlation(df: pd.DataFrame, raters: list,
 
     row = sel.iloc[0]
     icc = round(float(row["ICC"]), 3)
+    if not np.isfinite(icc):
+        raise ValueError("无法估计 ICC，请核对评分的变异。")
     # pingouin 不同版本可能用 'CI95' 或 'CI95%'
     ci = row.get("CI95", row.get("CI95%", None))
     if ci is not None and hasattr(ci, "__len__") and len(ci) >= 2:
         ci_lower = round(float(ci[0]), 3)
         ci_upper = round(float(ci[1]), 3)
     else:
-        ci_lower = ci_upper = icc
+        ci_lower = ci_upper = None
 
     if icc >= 0.90:
         warning = ""
@@ -347,13 +419,19 @@ def test_retest_reliability(df: pd.DataFrame, time1_col: str, time2_col: str) ->
 
     输入：单个量表总分（或单题）的两次测量列。
     """
-    data = df[[time1_col, time2_col]].apply(pd.to_numeric, errors="coerce").dropna()
+    if time1_col == time2_col:
+        raise ValueError("重测信度需要两个不同的测量列。")
+    data = df[[time1_col, time2_col]].apply(finite_measurement).dropna()
     n_cases = len(data)
 
     if n_cases < 10:
         raise ValueError(f"样本量过小（n={n_cases}），重测信度不可靠。")
 
-    r, p = stats.pearsonr(data[time1_col], data[time2_col])
+    if (data.nunique() < 2).any():
+        raise ValueError("至少一次测量没有变异，无法估计重测信度。")
+    r, _ = stats.pearsonr(data[time1_col], data[time2_col])
+    if not np.isfinite(r):
+        raise ValueError("两次测量的相关无法估计，请核对测量取值。")
     r = float(r)
 
     # Fisher Z 转换 95% CI
@@ -397,7 +475,13 @@ def cohens_kappa(df: pd.DataFrame, rater1: str, rater2: str,
 
     weights: None（无权 κ）/ "linear" / "quadratic"（有序分类用加权 κ）
     """
-    from sklearn.metrics import cohen_kappa_score
+    from sklearn.metrics import confusion_matrix
+    from statsmodels.stats.inter_rater import cohens_kappa as estimate_kappa
+
+    if weights not in (None, "linear", "quadratic"):
+        raise ValueError("Cohen's κ 仅支持无权、linear 或 quadratic 权重。")
+    if rater1 == rater2:
+        raise ValueError("Cohen's κ 需要两个不同的评分者列。")
 
     data = df[[rater1, rater2]].dropna()
     n_cases = len(data)
@@ -405,12 +489,19 @@ def cohens_kappa(df: pd.DataFrame, rater1: str, rater2: str,
     if n_cases < 10:
         raise ValueError(f"样本量过小（n={n_cases}），κ 估计不稳定。")
 
-    kappa = float(cohen_kappa_score(data[rater1], data[rater2], weights=weights))
-
-    # SE 近似（Fleiss & Cohen 1969）：SE_κ = sqrt(κ(1-κ)/N)
-    se = np.sqrt(max(kappa * (1 - kappa) / n_cases, 0.0)) if abs(kappa) < 1 else 0.0
-    ci_lower = max(-1.0, kappa - 1.96 * se)
-    ci_upper = min(1.0, kappa + 1.96 * se)
+    # 沿用 sklearn 的类别排序，按同一张列联表估计 κ 和渐近方差。
+    if pd.concat([data[rater1], data[rater2]]).nunique() < 2:
+        raise ValueError("所有评分只有一个类别，无法估计 Cohen's κ。")
+    table = confusion_matrix(data[rater1], data[rater2])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        estimate = estimate_kappa(table, wt=weights)
+    kappa = float(estimate.kappa)
+    if not np.isfinite(kappa):
+        raise ValueError("无法估计 Cohen's κ，请核对评分分布。")
+    ci_lower = ci_upper = None
+    if np.isfinite([estimate.kappa_low, estimate.kappa_upp]).all() and estimate.std_kappa > 0:
+        ci_lower = round(float(estimate.kappa_low), 3)
+        ci_upper = round(float(estimate.kappa_upp), 3)
 
     kappa = round(kappa, 3)
     # Landis & Koch (1977) 解读
@@ -429,13 +520,14 @@ def cohens_kappa(df: pd.DataFrame, rater1: str, rater2: str,
 
     warning = f"κ={kappa}：{level}（Landis & Koch 1977）。"
     if kappa < 0.40:
-        warning = "⚠ " + warning + " 评分员训练不足。"
+        warning = "⚠ " + warning + " 请核对评分标准与类别分布。"
 
     return ReliabilityResult(
         test_type="cohens_kappa",
         alpha=kappa,
-        ci_lower=round(float(ci_lower), 3),
-        ci_upper=round(float(ci_upper), 3),
+        ci_lower=ci_lower,
+        ci_upper=ci_upper,
+        ci_method="渐近正态近似" if ci_lower is not None else "",
         n_items=2,
         n_cases=n_cases,
         kappa_value=kappa,
@@ -458,6 +550,8 @@ def fleiss_kappa(df: pd.DataFrame, raters: list) -> ReliabilityResult:
 
     if len(raters) < 3:
         raise ValueError("Fleiss' κ 需要至少 3 个评分者。建议两人一致用 Cohen's κ。")
+    if len(set(raters)) != len(raters):
+        raise ValueError("Fleiss' κ 评分者列不能重复。")
 
     data = df[raters].dropna()
     n_cases = len(data)
@@ -467,12 +561,11 @@ def fleiss_kappa(df: pd.DataFrame, raters: list) -> ReliabilityResult:
 
     # aggregate_raters → (table, categories)
     table, _categories = aggregate_raters(data.values)
+    if table.shape[1] < 2:
+        raise ValueError("所有评分只有一个类别，无法估计 Fleiss' κ。")
     kappa = float(_fleiss_kappa(table, method="fleiss"))
-
-    # Fleiss' κ 没有简单 SE 公式，用近似 bootstrap
-    se = np.sqrt(max(kappa * (1 - kappa) / n_cases, 0.0)) if abs(kappa) < 1 else 0.0
-    ci_lower = max(-1.0, kappa - 1.96 * se)
-    ci_upper = min(1.0, kappa + 1.96 * se)
+    if not np.isfinite(kappa):
+        raise ValueError("无法估计 Fleiss' κ，请核对评分分布。")
 
     kappa = round(kappa, 3)
     if kappa >= 0.81:
@@ -483,8 +576,10 @@ def fleiss_kappa(df: pd.DataFrame, raters: list) -> ReliabilityResult:
         level = "中等一致"
     elif kappa >= 0.21:
         level = "尚可"
-    else:
+    elif kappa >= 0:
         level = "微弱"
+    else:
+        level = "比偶然还差"
 
     warning = f"Fleiss' κ={kappa}：{level}（Landis & Koch 1977）。"
     if kappa < 0.40:
@@ -493,8 +588,8 @@ def fleiss_kappa(df: pd.DataFrame, raters: list) -> ReliabilityResult:
     return ReliabilityResult(
         test_type="fleiss_kappa",
         alpha=kappa,
-        ci_lower=round(float(ci_lower), 3),
-        ci_upper=round(float(ci_upper), 3),
+        ci_lower=None,  # 当前 statsmodels 只提供点估计
+        ci_upper=None,
         n_items=len(raters),
         n_cases=n_cases,
         kappa_value=kappa,

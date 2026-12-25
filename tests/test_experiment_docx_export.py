@@ -185,3 +185,39 @@ def test_count_protocol_placeholders_matches_missing_fields():
     )
     assert count_protocol_placeholders(full_design) == 0
     assert count_protocol_placeholders(minimal) == 11  # 全部 11 个字段都缺
+
+
+
+def test_docx_unsolved_does_not_claim_participant_count(basic_design):
+    from src.experiment_design.power_analysis import PowerResult
+
+    basic_design.power_solved = True
+    basic_design.power_result = PowerResult(solved=False, failure_reason="人造测试：未求解")
+    basic_design.n_subjects = 0
+    basic_design.n_per_group = 0
+    result = _doc_text(build_experiment_protocol_docx(basic_design))
+    assert "未算出" in result and "人造测试：未求解" in result
+    assert "招募 0 名" not in result and "每组 0 人" not in result
+    assert "G*Power" not in result
+
+
+def test_docx_manual_samples_are_not_calculated_or_split(basic_design):
+    basic_design.power_result = None
+    basic_design.n_subjects = 47
+    result = _doc_text(build_experiment_protocol_docx(basic_design))
+    assert "47 名" in result and "手动填写" in result
+    assert "未运行自动检验力计算" in result
+    assert "每组" not in result and "G*Power" not in result
+
+
+def test_docx_reports_actual_nondefault_power_parameters(basic_design):
+    from src.experiment_design.power_analysis import PowerResult
+
+    basic_design.power_result = PowerResult(
+        test_name_zh="单因素方差分析", effect_size_name="f", effect_size=.37,
+        power=.9, alpha=.01, required_n=120, n_groups=4, required_per_group=30,
+    )
+    result = _doc_text(build_experiment_protocol_docx(basic_design))
+    assert "单因素方差分析" in result
+    assert "f = 0.37" in result and "90%" in result and "α = 0.01" in result
+    assert "每组 30 人" in result and "G*Power" not in result

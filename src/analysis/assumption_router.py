@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any
 
+import numpy as np
 import pandas as pd
 
 from .assumptions import AssumptionResult
@@ -75,7 +76,11 @@ class RouteDecision:
 
 def _extract_n(df: pd.DataFrame, plan, output: Dict[str, Any]) -> int:
     """从 plan / df / output 中估计样本量。"""
-    # 1) 优先用 descriptive 表中已计算的 N
+    # 结果记录的是实际分析单元。配对描述的两次测量和差值来自同一批受试者。
+    used = getattr(output.get("result"), "n_used", None)
+    if isinstance(used, (int, np.integer)) and used >= 0 and not isinstance(used, bool):
+        return int(used)
+    # 1) 没有实际样本记录时，用 descriptive 表中已计算的 N
     desc = output.get("descriptive")
     if isinstance(desc, pd.DataFrame) and "N" in desc.columns:
         try:
@@ -92,48 +97,42 @@ def _extract_n(df: pd.DataFrame, plan, output: Dict[str, Any]) -> int:
     return int(df.shape[0])
 
 
+def assumption_passed(check):
+    """兼容字典和检验对象。缺少可用检验统计时，不能将占位 False 视为拒绝。"""
+    if isinstance(check, AssumptionResult):
+        passed, p_value = check.passed, check.p_value
+    elif isinstance(check, dict):
+        passed = check.get("passed")
+        if "p_value" not in check:
+            return bool(passed) if isinstance(passed, (bool, np.bool_)) else None
+        p_value = check["p_value"]
+    else:
+        return None
+    if not isinstance(p_value, (int, float, np.number)) or not np.isfinite(p_value):
+        return None
+    return bool(passed) if isinstance(passed, (bool, np.bool_)) else None
+
+
 def _normality_violated(output: Dict[str, Any]) -> bool:
     """检查 output["assumptions"]["normality"] 中是否有任意一组拒绝正态。"""
     norm = output.get("assumptions", {}).get("normality")
-    if isinstance(norm, AssumptionResult):
-        return norm.passed is False
-    if isinstance(norm, dict):
-        # check_normality_groups 返回的是 {group_name: AssumptionResult}
-        for v in norm.values():
-            if isinstance(v, AssumptionResult) and v.passed is False:
-                return True
-            if isinstance(v, dict) and v.get("passed") is False:
-                return True
-    return False
+    if isinstance(norm, dict) and not isinstance(norm.get("passed"), (bool, np.bool_)):
+        return any(assumption_passed(check) is False for check in norm.values())
+    return assumption_passed(norm) is False
 
 
 def _homogeneity_violated(output: Dict[str, Any]) -> bool:
     homo = output.get("assumptions", {}).get("homogeneity")
-    if isinstance(homo, AssumptionResult):
-        return homo.passed is False
-    if isinstance(homo, dict):
-        return homo.get("passed") is False
-    # 也可能藏在 result 里
-    result = output.get("result")
-    if result is not None:
-        ah = getattr(result, "assumption_homogeneity", None)
-        if isinstance(ah, dict):
-            return ah.get("passed") is False
-    return False
+    if homo is None:
+        homo = getattr(output.get("result"), "assumption_homogeneity", None)
+    return assumption_passed(homo) is False
 
 
 def _sphericity_violated(output: Dict[str, Any]) -> bool:
     sph = output.get("assumptions", {}).get("sphericity")
-    if isinstance(sph, AssumptionResult):
-        return sph.passed is False
-    if isinstance(sph, dict):
-        return sph.get("passed") is False
-    result = output.get("result")
-    if result is not None:
-        asph = getattr(result, "assumption_sphericity", None)
-        if isinstance(asph, dict):
-            return asph.get("passed") is False
-    return False
+    if sph is None:
+        sph = getattr(output.get("result"), "assumption_sphericity", None)
+    return assumption_passed(sph) is False
 
 
 def check_route(df: pd.DataFrame, plan, output: Dict[str, Any]) -> RouteDecision:

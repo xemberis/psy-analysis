@@ -56,42 +56,45 @@ def bar_with_error(
     )
     x = table[group_col].astype(str).tolist()
 
-    if "M" in table.columns:
-        y_src = table["M"]
-    elif "mean" in table.columns:
-        y_src = table["mean"]
-    else:
-        # 没有均值列时降级为分组列本身（如纯频数表）
-        y_src = table[group_col]
-    y = pd.to_numeric(y_src, errors="coerce").fillna(0).tolist()
+    # 组号、缺失值和真正的零均值必须分开显示。
+    y_src = table.get("M", table.get("mean"))
+    y = [None] * len(x)
+    if y_src is not None:
+        values = pd.to_numeric(y_src, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+        y = [float(v) if np.isfinite(v) else None for v in values]
 
-    # SEM：显式列 > SD/√N 推导 > 0
+    # SEM 可显式给出或由 SD/√N 推导。无有效估计时不显示误差线。
     if "SEM" in table.columns:
         sem_src = pd.to_numeric(table["SEM"], errors="coerce")
     elif "SD" in table.columns and "N" in table.columns:
         sd = pd.to_numeric(table["SD"], errors="coerce")
-        n = pd.to_numeric(table["N"], errors="coerce").replace(0, np.nan)
+        n = pd.to_numeric(table["N"], errors="coerce")
+        n = n.where((n > 0) & np.isfinite(n))
         sem_src = sd / np.sqrt(n)
     else:
         sem_src = None
-    sem = (
-        np.nan_to_num(sem_src.to_numpy(dtype=float), nan=0.0).tolist()
-        if sem_src is not None
-        else [0.0] * len(y)
-    )
+    sem = [None] * len(y)
+    if sem_src is not None:
+        estimates = sem_src.to_numpy(dtype=float, na_value=np.nan)
+        sem = [float(e) if m is not None and np.isfinite(e) and e >= 0 else None
+               for m, e in zip(y, estimates)]
 
     fig = go.Figure()
     fig.add_trace(go.Bar(
         x=x,
         y=y,
-        error_y=dict(type="data", array=sem, visible=True),
+        error_y=dict(type="data", array=sem, visible=any(e is not None for e in sem)),
         marker_color=COLOR_PALETTE[:len(x)],
-        text=[f"{v:.2f}" for v in y],
+        text=[f"{v:.2f}" if v is not None else "" for v in y],
         textposition="outside",
-        hovertemplate="%{x}<br>均值: %{y:.2f} ± %{error_y.array:.3f}<extra></extra>",
+        customdata=[f"{e:.3f}" if e is not None else "无可用估计" for e in sem],
+        hovertemplate="%{x}<br>均值: %{y:.2f}<br>标准误: %{customdata}<extra></extra>",
     ))
 
     fig.update_layout(**_base_layout(title, xlabel=iv, ylabel=dv))
+    if all(v is None for v in y):
+        fig.add_annotation(x=0.5, y=0.5, xref="paper", yref="paper", showarrow=False,
+                           text="没有可用于绘图的均值")
     return fig
 
 
@@ -181,15 +184,16 @@ def scatter_with_regression(
     y_col: str,
     title: str = "散点图与回归线",
     color_by: str = None,
+    *,
+    show_fit: bool = True,
+    show_fit_statistics: bool = True,
 ) -> go.Figure:
     """散点图 + 回归线 + 置信区间"""
     clean = df[[x_col, y_col]].copy()
     clean[x_col] = pd.to_numeric(clean[x_col], errors="coerce")
     clean[y_col] = pd.to_numeric(clean[y_col], errors="coerce")
-    clean = clean.dropna()
-
-    x = clean[x_col].values
-    y = clean[y_col].values
+    paired = clean.to_numpy(dtype=float, na_value=np.nan)
+    x, y = paired[np.isfinite(paired).all(axis=1)].T
 
     fig = go.Figure()
 
@@ -207,7 +211,7 @@ def scatter_with_regression(
     ))
 
     # 回归线
-    if len(x) > 2:
+    if show_fit and len(x) > 2 and np.ptp(x) > 0 and np.ptp(y) > 0:
         slope, intercept, r, p, std_err = stats.linregress(x, y)
         x_line = np.linspace(x.min(), x.max(), 100)
         y_line = slope * x_line + intercept
@@ -221,12 +225,16 @@ def scatter_with_regression(
             1 / n + (x_line - x_mean) ** 2 / np.sum((x - x_mean) ** 2)
         )
         t_val = stats.t.ppf(0.975, n - 2)
+        fit_label = "一元线性拟合"
+        if show_fit_statistics:
+            p_label = "p<0.001" if p < 0.001 else f"p={p:.4f}"
+            fit_label += f" (Pearson r={r:.3f}, {p_label})"
 
         fig.add_trace(go.Scatter(
             x=x_line,
             y=y_line,
             mode="lines",
-            name=f"回归线 (r={r:.3f}, p={p:.4f})",
+            name=fit_label,
             line=dict(color=COLOR_PALETTE[1], width=2),
         ))
         fig.add_trace(go.Scatter(
@@ -235,7 +243,7 @@ def scatter_with_regression(
             fill="toself",
             fillcolor="rgba(237,125,49,0.2)",
             line=dict(color="rgba(255,255,255,0)"),
-            name="95% CI",
+            name="均值的 95% 置信区间",
         ))
 
     fig.update_layout(**_base_layout(title, xlabel=x_col, ylabel=y_col))
@@ -246,35 +254,67 @@ def correlation_heatmap(
     corr_matrix: pd.DataFrame,
     sig_mask: pd.DataFrame = None,
     title: str = "相关矩阵热力图",
+    *,
+    sample_sizes: pd.DataFrame = None,
+    symbol: str = "r",
+    holm: bool = False,
 ) -> go.Figure:
-    """相关矩阵热力图"""
-    # 标注文本：r值 + 显著性标记
-    annot = corr_matrix.copy().astype(object)
-    if sig_mask is not None:
-        for i in annot.index:
-            for j in annot.columns:
-                val = corr_matrix.loc[i, j]
-                sig = sig_mask.loc[i, j] if sig_mask is not None else ""
-                if pd.notna(val):
-                    annot.loc[i, j] = f"{val:.2f}{sig}"
-                else:
-                    annot.loc[i, j] = ""
+    """相关热力图。逐对 N 和标记来自计算结果，不对已舍入的 p 值再做校正。"""
+    from src.output.correlation_audit import correlation_display_matrix
+
+    annot = correlation_display_matrix(corr_matrix, sig_mask)
+    custom = None
+    hover = "%{y} × %{x}<br>" + symbol + " = %{text}"
+    notes = []
+    if sample_sizes is not None:
+        custom = sample_sizes.reindex_like(corr_matrix).to_numpy(dtype=float, na_value=np.nan)
+        pairs = custom[np.triu_indices_from(custom, 1)]
+        pairs = pairs[np.isfinite(pairs)]
+        if pairs.size:
+            bounds = str(int(pairs.min()))
+            if pairs.min() != pairs.max():
+                bounds += f"–{int(pairs.max())}"
+            notes.append(f"逐对 N = {bounds}")
+        hover += "<br>N = %{customdata:.0f}"
+    if sig_mask is not None and holm:
+        notes.append("Holm 校正　* p&lt;.05　** p&lt;.01　*** p&lt;.001")
+    if notes:
+        title += "<br><sup>" + "<br>".join(notes) + "</sup>"
 
     fig = go.Figure(data=go.Heatmap(
-        z=corr_matrix.values,
+        z=corr_matrix.to_numpy(dtype=float, na_value=np.nan),
         x=corr_matrix.columns.tolist(),
         y=corr_matrix.index.tolist(),
         colorscale="RdBu_r",
-        zmid=0,
+        zmin=-1, zmax=1,
         text=annot.values,
-        texttemplate="%{text}",
+        texttemplate="%{text}" if len(annot) <= 12 else None,
         textfont=dict(size=11),
+        customdata=custom,
+        hovertemplate=hover + "<extra></extra>",
         hoverongaps=False,
-        colorbar=dict(title="r"),
+        colorbar=dict(title=symbol),
     ))
 
     fig.update_layout(**_base_layout(title))
-    fig.update_xaxes(tickangle=45)
+    fig.update_xaxes(tickangle=45, automargin=True, type="category")
+    fig.update_yaxes(autorange="reversed", automargin=True, type="category")
+    if notes:
+        fig.update_layout(margin=dict(t=105))
+    return fig
+
+
+def _finite_values(series):
+    values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+    return values[np.isfinite(values)]
+
+
+def _unavailable_plot(title, reason):
+    fig = go.Figure()
+    fig.update_layout(**_base_layout(title))
+    fig.add_annotation(x=0.5, y=0.5, xref="paper", yref="paper", showarrow=False, text=reason)
+    fig.update_xaxes(visible=False)
+    fig.update_yaxes(visible=False)
     return fig
 
 
@@ -287,11 +327,19 @@ def distribution_plot(
     """直方图 + KDE 密度曲线"""
     fig = go.Figure()
 
-    s = pd.to_numeric(df[col], errors="coerce").dropna()
-
-    if group_col and group_col in df.columns:
-        for i, (name, group) in enumerate(df.groupby(group_col)):
-            gs = pd.to_numeric(group[col], errors="coerce").dropna()
+    grouped = group_col is not None and group_col in df.columns
+    source = df.loc[df[group_col].notna()] if grouped else df
+    s = _finite_values(source[col])
+    if not len(s):
+        return _unavailable_plot(title, "没有可绘制的有效数值。")
+    sd = s.std(ddof=1) if len(s) > 1 else None
+    sd_text = f"{sd:.2f}" if sd is not None and np.isfinite(sd) else "—"
+    summary = f"n={len(s)}, M={s.mean():.2f}, SD={sd_text}"
+    if grouped:
+        for i, (name, group) in enumerate(source.groupby(group_col)):
+            gs = _finite_values(group[col])
+            if not len(gs):
+                continue
             fig.add_trace(go.Histogram(
                 x=gs,
                 name=str(name),
@@ -300,10 +348,17 @@ def distribution_plot(
                 histnorm="probability density",
                 nbinsx=20,
             ))
+    elif sd is None or np.all(s == s[0]):
+        fig.add_trace(go.Bar(x=[str(s[0])], y=[len(s)], name="频数", marker_color=COLOR_PALETTE[0]))
+        fig.update_layout(**_base_layout(f"{title}<br><sup>{summary}</sup>", xlabel=col, ylabel="频数"))
+        fig.update_xaxes(type="category")
+        return fig
+    elif not np.isfinite(sd) or sd == 0:
+        return _unavailable_plot(title, "数值范围超出可用精度，请核对单位。")
     else:
         fig.add_trace(go.Histogram(
             x=s,
-            name="频数分布",
+            name="概率密度",
             marker_color=COLOR_PALETTE[0],
             opacity=0.7,
             histnorm="probability density",
@@ -312,17 +367,20 @@ def distribution_plot(
 
         # KDE
         kde_x = np.linspace(s.min(), s.max(), 200)
-        kde = stats.gaussian_kde(s)
-        fig.add_trace(go.Scatter(
-            x=kde_x,
-            y=kde(kde_x),
-            mode="lines",
-            name="密度曲线",
-            line=dict(color=COLOR_PALETTE[1], width=2),
-        ))
+        try:
+            kde = stats.gaussian_kde(s)
+            fig.add_trace(go.Scatter(
+                x=kde_x,
+                y=kde(kde_x),
+                mode="lines",
+                name="密度曲线",
+                line=dict(color=COLOR_PALETTE[1], width=2),
+            ))
+        except (ValueError, np.linalg.LinAlgError):
+            summary += " · 密度曲线不可用"
 
         # 正态参考线
-        norm_y = stats.norm.pdf(kde_x, s.mean(), s.std())
+        norm_y = stats.norm.pdf(kde_x, s.mean(), sd)
         fig.add_trace(go.Scatter(
             x=kde_x,
             y=norm_y,
@@ -331,8 +389,7 @@ def distribution_plot(
             line=dict(color="gray", width=1, dash="dash"),
         ))
 
-    stat_text = f"n={len(s)}, M={s.mean():.2f}, SD={s.std():.2f}"
-    fig.update_layout(**_base_layout(f"{title}<br><sup>{stat_text}</sup>", xlabel=col, ylabel="密度"))
+    fig.update_layout(**_base_layout(f"{title}<br><sup>{summary}</sup>", xlabel=col, ylabel="密度"))
     return fig
 
 
@@ -340,15 +397,18 @@ def qq_plot(
     df: pd.DataFrame,
     col: str,
     title: str = "Q-Q 图",
+    *,
+    show_test: bool = True,
 ) -> go.Figure:
     """Q-Q 图（评估正态性）"""
-    s = pd.to_numeric(df[col], errors="coerce").dropna()
+    s = _finite_values(df[col])
     n = len(s)
-
-    # 理论分位数
-    theoretical = np.sort(stats.norm.rvs(size=n, loc=0, scale=1))
-    # 样本分位数
-    observed = np.sort((s - s.mean()) / s.std())
+    sd = s.std(ddof=1) if n > 1 else None
+    if sd is None or not np.isfinite(sd) or sd == 0:
+        return _unavailable_plot(title, "Q-Q 图需要至少两个不同的有效数值。")
+    # 中点概率 (i - 0.5) / n。重复打开及导出时使用完全相同的理论分位数。
+    theoretical = stats.norm.ppf((np.arange(n) + 0.5) / n)
+    observed = np.sort((s - s.mean()) / sd)
 
     fig = go.Figure()
 
@@ -372,16 +432,17 @@ def qq_plot(
     ))
 
     # Shapiro-Wilk
-    if 3 <= n <= 5000:
+    if show_test and 3 <= n <= 5000:
         sw_stat, sw_p = stats.shapiro(s)
-        note = f"Shapiro-Wilk: W={sw_stat:.3f}, p={sw_p:.3f}"
+        p_label = "p&lt;.001" if sw_p < 0.001 else f"p={sw_p:.3f}"
+        note = f"Shapiro-Wilk: W={sw_stat:.3f}, {p_label}"
     else:
-        note = ""
+        note = f"n={n}"
 
     fig.update_layout(**_base_layout(
         f"{title}<br><sup>{note}</sup>",
         xlabel="理论正态分位数",
-        ylabel="样本分位数",
+        ylabel="标准化样本分位数",
     ))
     return fig
 
@@ -467,107 +528,121 @@ def scree_plot(
     return fig
 
 
+def mediation_interval_plot(table: pd.DataFrame) -> go.Figure:
+    """单个及并列中介的点估计和实际区间端点。二者独立绘制，允许区间不包含估计值。"""
+    from html import escape
+    from src.output.mediation_summary import bootstrap_count, valid_intervals
+
+    rows = valid_intervals(table)
+    if not rows:
+        raise ValueError("缺少有效的中介效应区间。")
+    labels = []
+    points = []
+    segments, positions = [], []
+    for i, row in enumerate(rows):
+        label = row["效应"]
+        labels.append(escape(label if len(label) <= 20 else label[:10] + "…" + label[-8:]))
+        lo, hi = row["CI下限"], row["CI上限"]
+        segments.extend([lo, hi, None])
+        positions.extend([i, i, None])
+        points.append([escape(label), str(lo), str(hi)])
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        mode="lines", x=segments, y=positions, line=dict(color=COLOR_PALETTE[0], width=3),
+        connectgaps=False, hoverinfo="skip", name="95% 区间",
+    ))
+    fig.add_trace(go.Scatter(
+        mode="markers", x=[row["β"] for row in rows], y=list(range(len(rows))),
+        marker=dict(color=COLOR_PALETTE[1], size=11, line=dict(width=1, color="white")),
+        name="标准化间接效应", customdata=points,
+        hovertemplate=("%{customdata[0]}<br>β = %{x:.3f}"
+                       "<br>95% CI [%{customdata[1]}, %{customdata[2]}]<extra></extra>"),
+    ))
+    fig.add_shape(type="line", xref="x", x0=0, x1=0, yref="paper", y0=0, y1=1,
+                  line=dict(color="#667085", dash="dot", width=1.2))
+    notes = [bootstrap_count(table)]
+    if len(rows) != len(table):
+        notes.append(f"{len(table) - len(rows)} 个区间无法核对，未绘制")
+    title = "间接效应与 95% 偏差校正区间"
+    if summary := " · ".join(filter(None, notes)):
+        title += f"<br><sup>{summary}</sup>"
+    fig.update_layout(**_base_layout(title, xlabel="标准化间接效应 β"))
+    fig.update_layout(showlegend=False, height=max(350, 180 + 46 * len(rows)),
+                      margin=dict(l=28, r=24, t=86, b=62))
+    fig.update_xaxes(rangemode="tozero", zeroline=False)
+    fig.update_yaxes(tickmode="array", tickvals=list(range(len(rows))), ticktext=labels,
+                     range=[len(rows) - 0.5, -0.5], automargin=True)
+    return fig
+
+
 def mediation_diagram(
     coef_table: pd.DataFrame,
     bootstrap_ci: pd.DataFrame,
     title: str = "中介效应路径图",
+    *,
+    variables=None,
 ) -> go.Figure:
-    """中介效应路径系数图（简化版，使用Sankey或annotated scatter）"""
-    fig = go.Figure()
+    """单中介模型只画实际估计出的四条路径。兼容旧 B 表和当前标准化 β 表。"""
+    from html import escape
+    from src.output.mediation_summary import valid_intervals
 
-    # 提取路径系数
+    symbol = "β" if "β" in coef_table else "B"
     paths = {}
     for _, row in coef_table.iterrows():
-        path_name = str(row.iloc[0])
-        b_val = float(row["B"])
-        p_val = float(row["p"]) if row["p"] != "-" else 1.0
-        paths[path_name] = {"B": b_val, "p": p_val}
+        path = str(row.iloc[0]).split(" ", 1)[0]
+        if path not in ("a", "b", "c", "c'"):
+            continue
+        value = float(row[symbol])
+        if path in paths or not np.isfinite(value):
+            raise ValueError("单中介路径不唯一或系数缺失。")
+        paths[path] = value
+    if len(paths) != 4:
+        raise ValueError("缺少完整的单中介路径。")
 
-    # 绘制路径图：使用annotations + 箭头风格线条
-    # 三个节点：X, M, Y 呈三角形布局
-    nodes = {
-        "X": (0, 1),
-        "M": (1, 1),
-        "Y": (2, 1),
-    }
+    fig = go.Figure()
+    nodes = [(0.14, 0.53), (0.50, 0.86), (0.86, 0.53)]
+    labels = variables if variables is not None and len(variables) == 3 else ["自变量", "中介变量", "因变量"]
+    for (x, y), role, name in zip(nodes, "XMY", labels):
+        label = str(name)
+        short = label if len(label) <= 10 else label[:5] + "…" + label[-4:]
+        width = 5 if len(short) <= 5 else (len(short) + 1) // 2
+        shown = "<br>".join(escape(short[i:i + width]) for i in range(0, len(short), width))
+        fig.add_annotation(
+            x=x, y=y, text=f"<b>{role}</b><br>{shown}", hovertext=escape(label),
+            showarrow=False, bgcolor="white", bordercolor=COLOR_PALETTE[0], borderpad=4,
+            width=66, height=46, valign="middle",
+            font=dict(size=12, color="black"),
+        )
 
-    # 节点
-    for name, (x, y) in nodes.items():
-        label_map = {
-            "X": "自变量\\n(X)",
-            "M": "中介变量\\n(M)",
-            "Y": "因变量\\n(Y)",
-        }
-        fig.add_trace(go.Scatter(
-            x=[x], y=[y],
-            mode="markers+text",
-            name=name,
-            marker=dict(size=40, color=COLOR_PALETTE[0]),
-            text=[label_map.get(name, name)],
-            textposition="middle center",
-            textfont=dict(color="white", size=10),
-            showlegend=False,
-        ))
+    def arrow(path, start, end, label):
+        fig.add_annotation(
+            x=end[0], y=end[1], ax=start[0], ay=start[1], axref="x", ayref="y",
+            text="", showarrow=True, arrowhead=2, arrowsize=1.2, arrowwidth=1.5,
+            startstandoff=43, standoff=43,
+            arrowcolor=COLOR_PALETTE[0],
+        )
+        fig.add_annotation(x=label[0], y=label[1], text=f"{path} = {paths[path]:.3f}",
+                           showarrow=False, font=dict(size=12))
 
-    # 路径a: X→M
-    a_val = paths.get("a (X→M)", {}).get("B", 0)
-    a_p = paths.get("a (X→M)", {}).get("p", 1.0)
-    _add_path_arrow(fig, 0.15, 0.97, "a", a_val, a_p, COLOR_PALETTE[1])
-
-    # 路径b: M→Y
-    b_val = paths.get("b (M→Y)", {}).get("B", 0)
-    b_p = paths.get("b (M→Y)", {}).get("p", 1.0)
-    _add_path_arrow(fig, 1.15, 0.97, "b", b_val, b_p, COLOR_PALETTE[2])
-
-    # 路径c': X→Y (直接效应)
-    cp_val = paths.get("c' (直接效应)", {}).get("B", 0)
-    cp_p = paths.get("c' (直接效应)", {}).get("p", 1.0)
-    _add_path_arrow(fig, 0.15, 0.75, "c'", cp_val, cp_p, "gray", dash="dash")
-
-    # 总效应
-    c_val = paths.get("c (总效应)", {}).get("B", 0)
-    c_p = paths.get("c (总效应)", {}).get("p", 1.0)
-
-    # 标注间接效应
-    ci_text = ""
-    if bootstrap_ci is not None and len(bootstrap_ci) > 0:
-        ci = bootstrap_ci.iloc[0]
-        ci_text = f"<br>间接效应(a*b)={ci['B']:.3f}<br>Bootstrap 95%CI: [{ci['CI下限']:.3f}, {ci['CI上限']:.3f}]"
-
-    fig.add_annotation(
-        x=1, y=0.5,
-        text=f"总效应(c)={c_val:.3f}<br>直接效应(c')={cp_val:.3f}{ci_text}",
-        showarrow=False,
-        font=dict(size=11),
-    )
-
-    fig.update_layout(
-        **_base_layout(title),
-        xaxis=dict(range=[-0.5, 2.5], showgrid=False, zeroline=False, showticklabels=False),
-        yaxis=dict(range=[0.3, 1.3], showgrid=False, zeroline=False, showticklabels=False),
-        showlegend=False,
-    )
-    fig.update_layout(height=400)
+    arrow("a", nodes[0], nodes[1], (0.20, 0.81))
+    arrow("b", nodes[1], nodes[2], (0.80, 0.81))
+    arrow("c'", nodes[0], nodes[2], (0.50, 0.45))
+    notes = [f"总效应 c = {paths['c']:.3f}"]
+    if isinstance(bootstrap_ci, pd.DataFrame) and len(bootstrap_ci) == 1 and symbol in bootstrap_ci:
+        frame = bootstrap_ci if symbol == "β" else bootstrap_ci.rename(columns={"B": "β"})
+        if "效应" not in frame:
+            frame = frame.assign(效应="间接效应")
+        rows = valid_intervals(frame)
+        if rows:
+            row = rows[0]
+            notes += [f"间接效应 ab = {row['β']:.3f}", f"95% CI [{row['CI下限']}, {row['CI上限']}]"]
+    fig.add_annotation(x=0.5, y=0.19, text="<br>".join(notes), showarrow=False, font=dict(size=12))
+    fig.update_layout(**_base_layout(f"{title}（{symbol}）"))
+    axis = dict(range=[0, 1], visible=False, fixedrange=True)
+    fig.update_layout(xaxis=axis, yaxis=axis, showlegend=False, height=390,
+                      margin=dict(l=22, r=22, t=65, b=20))
     return fig
-
-
-def _add_path_arrow(fig, x, y, label, value, p_val, color, dash=None):
-    """在中介路径图上添加标注"""
-    sig = "*" if p_val < 0.05 else ""
-    style = "dash" if dash else "solid"
-    fig.add_annotation(
-        x=x if x < 1.5 else x - 0.05,
-        y=y,
-        text=f"{label}={value:.3f}{sig}",
-        showarrow=True,
-        arrowhead=2,
-        arrowsize=1,
-        arrowwidth=2,
-        arrowcolor=color,
-        ax=20 if x < 1.5 else -20,
-        ay=0,
-        font=dict(size=10, color=color),
-    )
 
 
 def interaction_plot(
@@ -594,3 +669,98 @@ def interaction_plot(
 
     fig.update_layout(**_base_layout(title, xlabel=iv1, ylabel=f"{dv} (均值)"))
     return fig
+
+
+def build_result_charts(charts_data: dict, df: pd.DataFrame, *, limit=None):
+    """页面与导出共用图表清单、顺序和样本。单张绘制失败不影响其他结果。"""
+    charts: list = []  # list of (fig, chart_type_zh, variables)
+    skipped: list = []  # (chart_type_zh, reason) — 单图失败不阻断整页
+
+    def _safe(chart_type_zh: str, variables: list, factory):
+        """v5.9：单张图构建失败只跳过该图，绝不让整页结果白屏。"""
+        if limit is not None and len(charts) >= limit:
+            return
+        try:
+            fig = factory()
+            charts.append((fig, chart_type_zh, variables))
+        except Exception as exc:  # noqa: BLE001
+            skipped.append((chart_type_zh, f"{type(exc).__name__}，请检查绘图变量和有效记录。"))
+
+    if "box_data" in charts_data and "anova_result" not in charts_data:
+        bd = charts_data["box_data"]
+        _safe("箱线图", [bd["dv"], bd["iv"]],
+              lambda: box_plot(df, bd["dv"], bd["iv"], title=f"{bd['dv']} 分组箱线图"))
+    if "corr_matrix" in charts_data:
+        cm = charts_data["corr_matrix"]
+        _safe("相关热力图", list(cm.columns) if hasattr(cm, "columns") else [],
+              lambda: correlation_heatmap(
+                  cm, sig_mask=charts_data.get("corr_stars"),
+                  title=f"{charts_data.get('corr_label', '相关矩阵')}热力图",
+                  symbol=charts_data.get("corr_symbol", "r"),
+                  sample_sizes=charts_data.get("corr_n"), holm=charts_data.get("corr_holm", False)))
+    if "contingency" in charts_data:
+        ct = charts_data["contingency"]
+        if isinstance(ct, pd.DataFrame):
+            _safe("列联表热力图", [], lambda: contingency_heatmap(ct))
+    if "scatter_cols" in charts_data:
+        cols = charts_data["scatter_cols"]
+        if len(cols) >= 2:
+            _safe("散点图", cols[:2], lambda: scatter_with_regression(
+                df, cols[0], cols[1], title=f"{cols[0]} vs {cols[1]}",
+                show_fit=charts_data.get("scatter_fit", True),
+                show_fit_statistics="corr_matrix" not in charts_data))
+    if "bar_data" in charts_data:
+        bd = charts_data["bar_data"]
+        if isinstance(bd, pd.DataFrame) and len(bd.columns) >= 2:
+            grouped = charts_data.get("box_data")
+            if grouped:
+                dv_name, iv_name = grouped["dv"], grouped["iv"]
+                _safe("柱状图", [dv_name, iv_name], lambda: bar_with_error(bd, dv_name, iv_name))
+            else:
+                names = [str(v) for v in bd.iloc[:, 0]]
+                _safe("柱状图", names, lambda: bar_with_error(bd, "均值", "变量", title="各变量均值"))
+    if "anova_result" in charts_data and "box_data" in charts_data:
+        bd = charts_data["box_data"]
+        _safe("ANOVA箱线图", [bd["dv"], bd["iv"]],
+              lambda: box_plot(df, bd["dv"], bd["iv"], title=f"{bd['dv']} 各组箱线图（ANOVA）"))
+    if "interaction_data" in charts_data:
+        id_ = charts_data["interaction_data"]
+        _safe("交互图", [id_["dv"], id_["iv1"], id_["iv2"]],
+              lambda: interaction_plot(df, id_["dv"], id_["iv1"], id_["iv2"]))
+    if "histogram_cols" in charts_data:
+        for col in charts_data["histogram_cols"][:3]:
+            if col in df.columns:
+                _safe("分布图", [col],
+                      lambda c=col: distribution_plot(df, c, title=f"{c} 分布图"))
+    if "scree_data" in charts_data:
+        eigen = charts_data["scree_data"]
+        if isinstance(eigen, pd.DataFrame):
+            _safe("碎石图", [], lambda: scree_plot(eigen, title="因素分析碎石图"))
+    if "qq_col" in charts_data:
+        col = charts_data["qq_col"]
+        if col in df.columns:
+            _safe("QQ图", [col], lambda c=col: qq_plot(
+                df, c, title=f"{c} Q-Q 图", show_test=charts_data.get("qq_show_test", True)))
+    if "forest_data" in charts_data:
+        fd = charts_data["forest_data"]
+        if isinstance(fd, pd.DataFrame):
+            _safe("森林图", [], lambda: forest_plot(fd, title="回归系数森林图"))
+    if "mediation_data" in charts_data:
+        md = charts_data["mediation_data"]
+        if isinstance(md, dict):
+            coef = md.get("coef_table")
+            ci = md.get("bootstrap_ci")
+            if isinstance(coef, pd.DataFrame):
+                _safe("中介路径图", md.get("variables", []),
+                      lambda: mediation_diagram(coef, ci, variables=md.get("variables")))
+    if "mediation_intervals" in charts_data:
+        data = charts_data["mediation_intervals"]
+        if isinstance(data, dict):
+            _safe("间接效应区间图", data.get("variables", []), lambda: mediation_interval_plot(data["table"]))
+    if "paired_cols" in charts_data:
+        cols = charts_data["paired_cols"]
+        if isinstance(cols, (list, tuple)) and len(cols) >= 2:
+            _safe("配对箱线图", list(cols[:2]),
+                  lambda: box_plot(df, list(cols[:2]), None,
+                                   title=f"{cols[0]} 与 {cols[1]} 箱线图对比"))
+    return charts, skipped

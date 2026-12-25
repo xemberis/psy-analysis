@@ -155,6 +155,38 @@ class TestBuildAndRestoreWorkspace:
         assert migrated["_schema"] == "v3.5"
         assert "pipeline_config" in migrated
 
+    @pytest.mark.parametrize("schema", ["workspace_v1", "v2.5", "v2.5.1", "v2.6", "v2.7", "v2.8"])
+    def test_populated_legacy_fields_do_not_replace_the_entire_project(self, schema):
+        from copy import deepcopy
+
+        source = {
+            "_schema": schema, "file_name": "synthetic.csv",
+            "experiment_design": {"sample": 5}, "paper_engine_state": {"stage": 2},
+            "pipeline_config": {"exclude_missing": True},
+            "figure_collection": [{"title": "图表"}], "defense_qa_mastered": {"Q1": True},
+            "download_history": [{"file": "summary.csv"}],
+        }
+        original = deepcopy(source)
+        result = _migrate_workspace(source)
+        assert source == original
+        assert result["_schema"] == "v3.5" and result["_migrated_from"] == schema
+        for key in original.keys() - {"_schema"}:
+            assert result[key] == original[key]
+
+    @pytest.mark.parametrize("schema", ["v2.9", "v3.0", "v3.1"])
+    def test_recover_research_question_and_wizard_stage_for_pre32_versions(self, schema):
+        source = {"_schema": schema, "undergrad_wizard_data": {"research_q": "合成问题"}}
+        result = _migrate_workspace(source)
+        assert result["upstream_state"]["phase"] == "wizard"
+        assert result["upstream_state"]["research_question"] == "合成问题"
+        assert result["literature_review_state"]["literature_items"] == []
+
+    def test_failed_migration_does_not_mark_source_as_upgraded(self):
+        source = {"_schema": "v2.5", "wizard_data": ["wrong shape"]}
+        with pytest.raises(ValueError, match="迁移失败"):
+            _migrate_workspace(source)
+        assert source == {"_schema": "v2.5", "wizard_data": ["wrong shape"]}
+
 
 class TestV29WorkspaceIntegration:
     """v2.9: 图表收藏夹/答辩掌握状态/下载历史的工作区集成。"""

@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import zipfile
 from typing import Any
 
 import streamlit as st
@@ -36,6 +38,7 @@ def render_deliverable_center_panel(session_state: dict | None = None):
 
     bundle = _get_or_build_bundle(session_state)
     if bundle is None:
+        session_state.pop(_BUNDLE_KEY, None)
         st.warning("交付包信息不足，请先完成统计分析和论文写作")
         return
 
@@ -251,8 +254,15 @@ def _render_export(bundle: ResearchDeliverableBundle, session_state: dict):
             try:
                 from src.output.zip_exporter import build_deliverable_zip
                 zip_bytes = build_deliverable_zip(bundle, mode=mode)
+                with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+                    manifest = json.loads(archive.read("manifest.json"))
+                warnings = manifest["warnings"]
+                if warnings:
+                    st.warning("ZIP 有缺项，已保留其余文件。\n\n" + "\n\n".join(warnings))
+                if manifest["pdf_status"] in ("error", "unavailable"):
+                    st.caption("未生成可选 PDF，可下载包内的 Word 文件后另存为 PDF。")
                 st.download_button(
-                    f"下载 {mode_label} (ZIP)",
+                    f"下载 {mode_label} (ZIP{'，有缺项' if warnings else ''})",
                     zip_bytes,
                     f"research_deliverable_{mode}.zip",
                     "application/zip",

@@ -39,7 +39,7 @@ class LiteratureEntry:
         """
         if self.is_chinese:
             # 中文 APA7 格式
-            authors_str = ", ".join(self.authors)
+            authors_str = ", ".join(self.authors) or "【作者待核对】"
             parts = [f"{authors_str}. ({self.year}). {self.title}."]
             if self.journal:
                 parts.append(f" {self.journal}")
@@ -57,7 +57,9 @@ class LiteratureEntry:
                 parts.append(f" {self.publisher}.")
         else:
             # 英文 APA7 格式
-            if len(self.authors) == 1:
+            if not self.authors:
+                authors_str = "【作者待核对】"
+            elif len(self.authors) == 1:
                 authors_str = self.authors[0]
             elif len(self.authors) == 2:
                 authors_str = f"{self.authors[0]}, & {self.authors[1]}"

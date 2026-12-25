@@ -16,6 +16,7 @@ from src.utils.friendly_errors import friendly_explain
 from . import assumptions
 from . import descriptive
 from . import ttest
+from .group_sample import grouped_sample, finite_measurement
 from . import anova
 from . import correlation
 from . import chi_square
@@ -31,8 +32,12 @@ from . import advanced
 from . import validity
 from . import assumption_router
 from . import post_hoc_power as _post_hoc_power
-from .data_quality import data_quality_check, DataQualityReport, handle_missing
+from .data_quality import (
+    data_quality_check, DataQualityReport, handle_missing, numeric_preprocessing_columns, MissingDataError,
+    plan_columns,
+)
 from .contracts import AnalysisResult
+from .fingerprint import frame_digest
 from .method_catalog import get_method_definition, resolve_method_id
 
 
@@ -59,8 +64,14 @@ def _run_descriptive(df, plan, output):
         dv_cols = df.select_dtypes(include=["number"]).columns.tolist()
     desc_df = descriptive.descriptive_stats(df, dv_cols)
     output["descriptive"] = desc_df
+    if desc_df.empty or "N" not in desc_df.columns:
+        output["errors"].append({"severity": "error", "message": "预处理后没有可用于描述统计的有效数值。"})
+        return
     output["charts_data"]["bar_data"] = desc_df
-    output["charts_data"]["histogram_cols"] = dv_cols[:5]
+    plotted = desc_df["变量"].tolist()
+    output["charts_data"]["histogram_cols"] = plotted[:3]
+    if len(plotted) == 1 and desc_df.iloc[0]["N"] >= 3:
+        output["charts_data"].update(qq_col=plotted[0], qq_show_test=False)
 
 
 # ==================== t检验 ====================
@@ -72,12 +83,11 @@ def _run_independent_ttest(df, plan, output):
     if not dv or not iv:
         output["errors"].append({"severity": "error", "message": "独立样本t检验需要指定一个因变量和一个分组变量。"})
         return
-    output["descriptive"] = descriptive.grouped_descriptive(df, dv, iv)
-    groups = {}
-    for name, g in df.groupby(iv):
-        groups[str(name)] = pd.to_numeric(g[dv], errors="coerce").dropna()
+    result = ttest.independent_ttest(df, dv, iv, confidence=plan.confidence_level)
+    clean, _, _ = grouped_sample(df, dv, iv)
+    output["descriptive"] = descriptive.grouped_descriptive(clean, dv, iv)
+    groups = {str(name): g[dv] for name, g in clean.groupby(iv, observed=True)}
     output["assumptions"]["normality"] = assumptions.check_normality_groups(groups)
-    result = ttest.independent_ttest(df, dv, iv)
     output["result"] = result
     output["charts_data"]["box_data"] = {"dv": dv, "iv": iv}
     output["charts_data"]["bar_data"] = result.group_stats
@@ -89,7 +99,7 @@ def _run_paired_ttest(df, plan, output):
         output["errors"].append({"severity": "error", "message": "配对样本t检验需要指定两个测量变量。"})
         return
     col1, col2 = plan.dependent_vars[0], plan.dependent_vars[1]
-    result = ttest.paired_ttest(df, col1, col2)
+    result = ttest.paired_ttest(df, col1, col2, confidence=plan.confidence_level)
     output["result"] = result
     output["descriptive"] = result.group_stats
     output["charts_data"]["paired_cols"] = (col1, col2)
@@ -102,7 +112,7 @@ def _run_one_sample_ttest(df, plan, output):
     if not dv:
         output["errors"].append({"severity": "error", "message": "单样本t检验需要指定一个因变量和检验值。"})
         return
-    result = ttest.one_sample_ttest(df, dv, test_value)
+    result = ttest.one_sample_ttest(df, dv, test_value, confidence=plan.confidence_level)
     output["result"] = result
     output["descriptive"] = result.group_stats
 
@@ -116,8 +126,9 @@ def _run_one_way_anova(df, plan, output):
     if not dv or not iv:
         output["errors"].append({"severity": "error", "message": "单因素方差分析需要指定一个因变量和一个分组变量。"})
         return
-    output["descriptive"] = descriptive.grouped_descriptive(df, dv, iv)
-    result = anova.one_way_anova(df, dv, iv)
+    clean, _, _ = grouped_sample(df, dv, iv)
+    result = anova.one_way_anova(clean, dv, iv, confidence=plan.confidence_level)
+    output["descriptive"] = descriptive.grouped_descriptive(clean, dv, iv)
     output["result"] = result
     output["assumptions"]["homogeneity"] = result.assumption_homogeneity
     output["charts_data"]["box_data"] = {"dv": dv, "iv": iv}
@@ -131,8 +142,9 @@ def _run_welch_anova(df, plan, output):
     if not dv or not iv:
         output["errors"].append({"severity": "error", "message": "Welch ANOVA 需要指定一个因变量和一个分组变量。"})
         return
-    output["descriptive"] = descriptive.grouped_descriptive(df, dv, iv)
-    result = anova.welch_anova(df, dv, iv)
+    clean, _, _ = grouped_sample(df, dv, iv)
+    result = anova.welch_anova(clean, dv, iv, confidence=plan.confidence_level)
+    output["descriptive"] = descriptive.grouped_descriptive(clean, dv, iv)
     output["result"] = result
     output["assumptions"]["homogeneity"] = result.assumption_homogeneity
     output["charts_data"]["box_data"] = {"dv": dv, "iv": iv}
@@ -182,14 +194,48 @@ def _run_mixed_anova(df, plan, output):
 
 # ==================== 相关分析 ====================
 
+def _correlation_input(df, plan):
+    """将相关分析中的无穷测量值交给原有缺失策略，绘图复用同一处理。"""
+    if plan.test_type not in ("pearson_corr", "spearman_corr", "partial_corr", "point_biserial"):
+        return df
+    frame = df
+    for col in plan.dependent_vars or []:
+        if col not in df or not df.columns.is_unique:
+            continue
+        try:
+            values = pd.to_numeric(df[col], errors="raise")
+        except (ValueError, TypeError):
+            continue  # 普通相关会忽略非数值列，不能在这里把类别强转成空列。
+        if np.isinf(values).any() or values.dtype != df[col].dtype:
+            if frame is df:
+                frame = df.copy(deep=False)
+            frame[col] = finite_measurement(values)
+    return frame
+
+
+def _correlation_charts(result):
+    charts = {
+        "corr_matrix": result.corr_matrix,
+        "corr_n": result.n_matrix,
+        "corr_stars": result.sig_mask,
+        "corr_label": result.method_label(),
+        "corr_symbol": "ρ" if result.test_type.endswith("spearman") else "r",
+        "corr_holm": result.uses_holm,
+    }
+    if result.test_type in ("pearson", "spearman"):
+        # 非数值列可能已从矩阵移除。按实际参与计算的列选取散点。
+        charts["scatter_cols"] = list(result.corr_matrix.columns[:2])
+        charts["scatter_fit"] = result.test_type == "pearson"
+    return charts
+
+
 @_register("pearson_corr")
 def _run_correlation(df, plan, output):
     cols = plan.dependent_vars
     result = correlation.correlation_matrix(df, cols, "pearson")
     output["result"] = result
-    output["descriptive"] = descriptive.descriptive_stats(df, cols)
-    output["charts_data"]["corr_matrix"] = result.corr_matrix
-    output["charts_data"]["scatter_cols"] = cols[:5]
+    output["descriptive"] = descriptive.descriptive_stats(df[list(result.corr_matrix)].apply(finite_measurement))
+    output["charts_data"].update(_correlation_charts(result))
 
 
 @_register("spearman_corr")
@@ -197,9 +243,8 @@ def _run_spearman_corr(df, plan, output):
     cols = plan.dependent_vars
     result = correlation.correlation_matrix(df, cols, "spearman")
     output["result"] = result
-    output["descriptive"] = descriptive.descriptive_stats(df, cols)
-    output["charts_data"]["corr_matrix"] = result.corr_matrix
-    output["charts_data"]["scatter_cols"] = cols[:5]
+    output["descriptive"] = descriptive.descriptive_stats(df[list(result.corr_matrix)].apply(finite_measurement))
+    output["charts_data"].update(_correlation_charts(result))
 
 
 @_register("partial_corr")
@@ -210,8 +255,8 @@ def _run_partial_corr(df, plan, output):
         return
     result = correlation.partial_correlation(df, cols)
     output["result"] = result
-    output["descriptive"] = descriptive.descriptive_stats(df, cols)
-    output["charts_data"]["corr_matrix"] = result.corr_matrix
+    output["descriptive"] = descriptive.descriptive_stats(df[cols].apply(finite_measurement).dropna())
+    output["charts_data"].update(_correlation_charts(result))
 
 
 @_register("point_biserial")
@@ -223,7 +268,8 @@ def _run_point_biserial(df, plan, output):
         return
     result = correlation.point_biserial_corr(df, dv, iv)
     output["result"] = result
-    output["descriptive"] = descriptive.grouped_descriptive(df, dv, iv)
+    sample, _, _ = grouped_sample(df, dv, iv)
+    output["descriptive"] = descriptive.grouped_descriptive(sample, dv, iv)
 
 
 # ==================== 卡方检验 ====================
@@ -255,16 +301,26 @@ def _run_chi_square_gof(df, plan, output):
 
 # ==================== 回归分析 ====================
 
+def _regression_descriptive(df, dv, ivs, output):
+    sample = regression.regression_sample(df, dv, ivs)
+    output["descriptive"] = descriptive.descriptive_stats(sample, [dv, *ivs])
+    if len(sample) < len(df):
+        output["errors"].append({
+            "severity": "warning",
+            "message": f"回归变量含缺失、非数值或无穷值，预处理后另排除 {len(df) - len(sample)} 行，有效 N={len(sample)}。",
+        })
+
+
 @_register("linear_regression")
 def _run_linear_regression(df, plan, output):
     dv = plan.dependent_vars[0] if plan.dependent_vars else None
     iv = plan.independent_vars[0] if plan.independent_vars else None
-    if not dv or not iv:
-        output["errors"].append({"severity": "error", "message": "线性回归需要指定一个因变量和一个自变量。"})
+    if not dv or not iv or len(plan.dependent_vars) != 1 or len(plan.independent_vars) != 1:
+        output["errors"].append({"severity": "error", "message": "简单线性回归只允许一个因变量和一个自变量。多个自变量请使用多元回归。"})
         return
     result = regression.linear_regression(df, dv, iv)
     output["result"] = result
-    output["descriptive"] = descriptive.descriptive_stats(df, [dv, iv])
+    _regression_descriptive(df, dv, [iv], output)
     output["charts_data"]["scatter_cols"] = [iv, dv]
 
 
@@ -277,8 +333,10 @@ def _run_multiple_regression(df, plan, output):
         return
     result = regression.multiple_regression(df, dv, ivs)
     output["result"] = result
-    output["descriptive"] = descriptive.descriptive_stats(df, [dv] + ivs)
+    _regression_descriptive(df, dv, ivs, output)
     output["charts_data"]["scatter_cols"] = ([ivs[0], dv] if ivs else [])
+    # 首个预测变量的原始散点不能代表控制其他变量后的效应。
+    output["charts_data"]["scatter_fit"] = False
 
 
 @_register("hierarchical_regression")
@@ -291,7 +349,7 @@ def _run_hierarchical_regression(df, plan, output):
     result = regression.hierarchical_regression(df, dv, blocks)
     output["result"] = result
     all_ivs = [v for block in blocks for v in block]
-    output["descriptive"] = descriptive.descriptive_stats(df, [dv] + all_ivs)
+    _regression_descriptive(df, dv, all_ivs, output)
 
 
 # ==================== Logistic 回归 ====================
@@ -385,7 +443,15 @@ def _run_cronbach_alpha(df, plan, output):
     if len(items) < 2:
         output["errors"].append({"severity": "error", "message": "Cronbach's α 至少需要2道题目。"})
         return
-    result = reliability.cronbach_alpha(df, items)
+    try:
+        result = reliability.cronbach_alpha(df, items)
+    except reliability.AlphaInputError as exc:
+        output["errors"].append({"severity": "error", "message": str(exc)})
+        return
+    if output.get("missing_strategy") == "pairwise":
+        output["missing_meta"]["description_zh"] = (
+            f"Cronbach's α、题总相关及删除后α统一使用所选题项的完整作答（N = {result.n_cases}）。"
+        )
     output["result"] = result
     output["descriptive"] = result.item_stats
 
@@ -610,6 +676,7 @@ def _run_criterion_validity(df, plan, output):
         result = validity.criterion_validity(df, items, crit, kind=kind)
         output["result"] = result
         output["charts_data"]["scatter_cols"] = [items[0], crit] if items else []
+        output["charts_data"]["scatter_fit"] = False
     except Exception as e:
         output["errors"].append({"severity": "error", "message": f"效标效度计算失败：{e}"})
 
@@ -742,11 +809,12 @@ def _run_kruskal_wallis(df, plan, output):
 @_register("friedman")
 def _run_friedman(df, plan, output):
     items = plan.dependent_vars
-    if len(items) < 2:
-        output["errors"].append({"severity": "error", "message": "Friedman检验需要至少2个重复测量变量。"})
+    if len(items) < 3:
+        output["errors"].append({"severity": "error", "message": "Friedman检验需要至少3个重复测量变量。"})
         return
     result = nonparametric.friedman_test(df, items)
     output["result"] = result
+    output["descriptive"] = result.group_stats
 
 
 # ==================== 因素分析 ====================
@@ -841,8 +909,20 @@ def _run_mediation(df, plan, output):
         m_arg = mediators[0]
     else:
         m_arg = mediators
-    result = advanced.mediation_analysis(df, x, m_arg, y)
-    output["result"] = result
+    try:
+        output["result"] = advanced.mediation_analysis(df, x, m_arg, y)
+        intervals = getattr(output["result"], "bootstrap_ci", None)
+        if isinstance(intervals, pd.DataFrame) and not intervals.empty:
+            output.setdefault("charts_data", {})["mediation_intervals"] = {
+                "table": intervals, "variables": list(all_vars),
+            }
+            if len(mediators) == 1 and isinstance(getattr(output["result"], "coef_table", None), pd.DataFrame):
+                output["charts_data"]["mediation_data"] = {
+                    "coef_table": output["result"].coef_table, "bootstrap_ci": intervals,
+                    "variables": list(all_vars),
+                }
+    except advanced.MediationInputError as exc:
+        output["errors"].append({"severity": "error", "message": str(exc)})
 
 
 @_register("moderation")
@@ -863,6 +943,52 @@ def _run_moderation(df, plan, output):
 # ===========================================================================
 # 主调度函数
 # ===========================================================================
+
+def _prepare_analysis_input(df, plan):
+    if plan.test_type == "cronbach_alpha":
+        return reliability.prepare_alpha_input(df, plan.dependent_vars)
+    return _correlation_input(df, plan)
+
+
+def _imputation_roles(plan):
+    """返回分组设计中的测量列和必须完整的标签列。其他分析沿用原有规则。"""
+    kind = plan.test_type
+    dvs = list(plan.dependent_vars or [])
+    ivs = list(plan.independent_vars or [])
+    if kind in ("independent_ttest", "one_way_anova", "welch_anova",
+                "mann_whitney", "kruskal_wallis", "point_biserial"):
+        return dvs[:1], ivs[:1]
+    if kind == "two_way_anova":
+        return dvs[:1], ivs[:2]
+    if kind == "mixed_anova":
+        return dvs[:1], ivs[:2] + [plan.grouping_var or "subject"]
+    if kind in ("ancova", "manova"):
+        return (dvs if kind == "manova" else dvs[:1]) + list(plan.covariates or []), ivs[:1]
+    if kind == "known_groups_validity":
+        return dvs, [plan.grouping_var] if plan.grouping_var else ivs[:1]
+    if kind == "hlm":
+        return dvs[:1] + ivs, [plan.grouping_var] if plan.grouping_var else []
+    if kind == "chi_square_independence":
+        return [], (ivs + dvs)[:2]
+    if kind == "chi_square_gof":
+        return [], dvs[:1]
+    return None
+
+
+def _handle_plan_missing(prepared, plan, strategy, numeric_vars):
+    groups = None
+    if strategy == "mean_imputation":
+        roles = _imputation_roles(plan)
+        if roles is not None:
+            measures, groups = roles
+            numeric_vars = [name for name in numeric_vars if name in measures]
+    return handle_missing(
+        prepared, numeric_cols=numeric_vars, strategy=strategy,
+        item_ranges=getattr(plan, "item_ranges", None),
+        selected_columns=plan_columns(plan) if strategy == "listwise" else None,
+        group_columns=groups,
+    )
+
 
 def run_analysis(df: pd.DataFrame, plan: AnalysisPlan) -> AnalysisResult:
     """
@@ -906,6 +1032,7 @@ def run_analysis(df: pd.DataFrame, plan: AnalysisPlan) -> AnalysisResult:
     })
 
     # ====== 统一数据前置检查 ======
+    numeric_vars = None
     try:
         numeric_vars = _collect_numeric_vars(df, plan)
         dq_report = data_quality_check(
@@ -918,21 +1045,24 @@ def run_analysis(df: pd.DataFrame, plan: AnalysisPlan) -> AnalysisResult:
         for w in dq_report.warnings:
             output["errors"].append({"severity": "warning", "message": w})
     except Exception:
-        pass
+        output["errors"].append({"severity": "warning", "message": "数据质量检查未完成，请核对列类型及取值。"})
 
     # ====== 缺失值处理 ======
     try:
-        numeric_vars = _collect_numeric_vars(df, plan)
-        # r6（决议#21 预授权，s1012-02 第 4 口子）：plan 若带量表域声明（item_ranges），
-        # 透传给 handle_missing 在 mean_imputation 插补前拦截越界列；缺省 None ⇒ 行为与改前逐位一致。
-        analysis_df, missing_meta = handle_missing(
-            df, numeric_cols=numeric_vars, strategy=missing_strategy,
-            item_ranges=getattr(plan, "item_ranges", None),
-        )
+        prepared = _prepare_analysis_input(df, plan)
+        if numeric_vars is None or prepared is not df:
+            numeric_vars = _collect_numeric_vars(prepared, plan)
+        analysis_df, missing_meta = _handle_plan_missing(prepared, plan, missing_strategy, numeric_vars)
         output["missing_meta"] = missing_meta
-    except Exception:
-        analysis_df = df
-        output["missing_meta"] = {"strategy": "none", "description_zh": "缺失值处理未执行（出错）。"}
+        for warning in missing_meta.get("warnings", []):
+            output["errors"].append({"severity": "warning", "message": warning})
+    except Exception as exc:
+        # 预处理失败后直接使用原表，会把哨兵值或未处理的缺失送入检验。
+        reason = str(exc) if isinstance(exc, (MissingDataError, reliability.AlphaInputError)) else "请核对变量类型、缺失处理方式和题项范围。"
+        message = "缺失值处理失败，已停止本次分析。" + reason
+        output["missing_meta"] = {"strategy": missing_strategy, "failed": True, "description_zh": message}
+        output["errors"].append({"severity": "error", "message": message})
+        return output
 
     # ====== 查找并执行注册的处理器 ======
     handler = AnalysisRegistry.get(plan.test_type)
@@ -945,6 +1075,8 @@ def run_analysis(df: pd.DataFrame, plan: AnalysisPlan) -> AnalysisResult:
     else:
         try:
             handler(analysis_df, plan, output)
+        except (regression.RegressionInputError, nonparametric.NonParamInputError) as e:
+            output["errors"].append({"severity": "error", "message": str(e)})
         except Exception as e:
             fe = friendly_explain(e)
             output["errors"].append({
@@ -997,9 +1129,8 @@ def _test_name(test_type: str) -> str:
 
 
 def _collect_numeric_vars(df: pd.DataFrame, plan: AnalysisPlan) -> list:
-    """收集分析涉及的所有数值变量"""
-    numeric = df.select_dtypes(include=["number"]).columns.tolist()
-    return [c for c in numeric if c in df.columns]
+    """收集预处理检查的数值列（当前为整张数据表，而非仅计划变量）。"""
+    return numeric_preprocessing_columns(df)
 
 
 def _needs_normality_check(test_type: str) -> bool:
@@ -1017,15 +1148,146 @@ def register_custom_handler(test_type: str, handler: Callable):
     AnalysisRegistry[test_type] = handler
 
 
+def _analysis_settings(plan: AnalysisPlan) -> dict:
+    """复现本地检验所需设置，不带原始需求、专家作答或题目文本。"""
+    names = ("test_type", "dependent_vars", "independent_vars", "grouping_var", "covariates",
+             "scale_items", "blocks", "test_value", "confidence_level", "missing_strategy",
+             "item_ranges", "factor_structure", "time1_col", "time2_col", "rater_cols",
+             "rater1_col", "rater2_col", "icc_type", "kappa_weights", "criterion_col",
+             "criterion_kind", "structural_paths")
+    return {name: getattr(plan, name, None) for name in names}
+
+
+def _snapshot_prefix(df: pd.DataFrame, plan: AnalysisPlan) -> str:
+    data_hash = frame_digest(df)[:12]
+    param_str = json.dumps(_analysis_settings(plan), sort_keys=True, default=str, ensure_ascii=False)
+    param_hash = hashlib.sha256(param_str.encode("utf-8")).hexdigest()[:8]
+    return f"snap_{data_hash}_{param_hash}_"
+
+
 def _generate_snapshot_id(df: pd.DataFrame, plan: AnalysisPlan) -> str:
     """生成分析快照ID：基于输入数据哈希 + 参数哈希 + 时间戳。"""
-    data_hash = hashlib.sha256(
-        pd.util.hash_pandas_object(df).values.tobytes()
-    ).hexdigest()[:12]
-    param_str = f"{plan.test_type}_{plan.dependent_vars}_{plan.independent_vars}_{plan.confidence_level}"
-    param_hash = hashlib.sha256(param_str.encode("utf-8")).hexdigest()[:8]
-    ts = int(time.time())
-    return f"snap_{data_hash}_{param_hash}_{ts}"
+    return f"{_snapshot_prefix(df, plan)}{int(time.time())}"
+
+
+def snapshot_matches_input(df: pd.DataFrame, output: dict) -> bool:
+    """打包数据行前重算输入与设置摘要，不能把旧结果与当前数据混装。"""
+    plan = output.get("plan")
+    if plan is None or getattr(plan, "test_type", None) != output.get("test_type"):
+        return False
+    if not isinstance(df, pd.DataFrame) or any(e.get("severity") == "error" for e in output.get("errors", [])):
+        return False
+    try:
+        prefix = _snapshot_prefix(df, plan)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    identifier = output.get("snapshot_id")
+    return isinstance(identifier, str) and identifier.startswith(prefix) and identifier[len(prefix):].isdigit()
+
+
+def chart_frame(df: pd.DataFrame, output: dict) -> pd.DataFrame | None:
+    """按本次记录还原图表用的行。结果中不额外保存一份逐人数据，不重新执行检验。"""
+    if not isinstance(df, pd.DataFrame) or output.get("_workspace_summary"):
+        return None
+    if "snapshot_id" not in output and "missing_meta" not in output:
+        # 兼容由调用方直接传入已处理表格和图表配置的独立绘图接口。
+        return df
+    if not snapshot_matches_input(df, output):
+        return None
+    meta = output.get("missing_meta")
+    plan = output["plan"]
+    strategy = output.get("missing_strategy")
+    if (not isinstance(meta, dict) or strategy != meta.get("strategy")
+            or strategy != (plan.missing_strategy or "listwise") or meta.get("original_n") != len(df)):
+        return None
+    frame = df
+    try:
+        if strategy in ("mean_imputation", "drop_column") or meta.get("rows_removed"):
+            prepared = _prepare_analysis_input(df, plan)
+            frame, actual = _handle_plan_missing(prepared, plan, strategy, _collect_numeric_vars(prepared, plan))
+            for field in ("rows_removed", "n_missing_group", "removed_col_names", "oob_intercepted",
+                          "imputed_cells", "listwise_audit"):
+                if actual.get(field) != meta.get(field):
+                    return None
+        if len(frame) != meta.get("n_after"):
+            return None
+        if plan.test_type == "cronbach_alpha":
+            frame = reliability.prepare_alpha_input(frame, plan.dependent_vars).dropna(subset=plan.dependent_vars)
+            if len(frame) != getattr(output.get("result"), "n_cases", None):
+                return None
+        # 分别丢弃各列空值会令配对箱线图两侧使用不同的观测。
+        # 多元回归散点虽只画两个变量，行范围仍须考虑其他预测变量。
+        if plan.test_type in ("linear_regression", "multiple_regression"):
+            ivs = list(plan.independent_vars)
+            if plan.test_type == "linear_regression":
+                ivs = ivs[:1]
+            if not plan.dependent_vars or not ivs:
+                return None
+            frame = regression.regression_sample(frame, plan.dependent_vars[0], ivs)
+            if len(frame) != getattr(output.get("result"), "n_used", None):
+                return None
+        if plan.test_type in ("independent_ttest", "one_way_anova", "welch_anova", "mann_whitney", "kruskal_wallis"):
+            dv, iv = plan.dependent_vars[0], plan.independent_vars[0]
+            frame, _, _ = grouped_sample(frame, dv, iv)
+            if plan.test_type == "independent_ttest" and len(frame) != getattr(output.get("result"), "n_used", None):
+                return None
+        if plan.test_type == "one_sample_ttest":
+            dv = plan.dependent_vars[0]
+            frame = frame[[dv]].copy()
+            frame[dv] = finite_measurement(frame[dv])
+            frame = frame.dropna()
+            if len(frame) != getattr(output.get("result"), "n_used", None):
+                return None
+        if plan.test_type in ("wilcoxon", "friedman"):
+            columns = list(plan.dependent_vars)
+            if plan.test_type == "wilcoxon":
+                columns = columns[:2]
+            frame = frame[columns].apply(finite_measurement).dropna()
+        if plan.test_type in ("paired_ttest", "repeated_anova"):
+            columns = list(plan.dependent_vars)
+            if plan.test_type == "paired_ttest":
+                columns = columns[:2]
+            keep = np.ones(len(frame), dtype=bool)
+            for name in columns:
+                values = (finite_measurement(frame[name]) if plan.test_type == "paired_ttest"
+                          else pd.to_numeric(frame[name], errors="coerce"))
+                keep &= values.notna().to_numpy()
+            frame = frame.loc[keep] if not keep.all() else frame
+            if plan.test_type == "paired_ttest" and len(frame) != getattr(output.get("result"), "n_used", None):
+                return None
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return None
+    return frame
+
+
+def _snapshot_value(value):
+    """快照保存结构化的矩阵、行列标签和数字。缺失或非有限数以 JSON null 表示。"""
+    if isinstance(value, pd.DataFrame):
+        return {"__type__": "dataframe", **_snapshot_value(value.to_dict(orient="split"))}
+    if isinstance(value, dict):
+        return {str(k): _snapshot_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_snapshot_value(v) for v in value]
+    if isinstance(value, np.generic):
+        value = value.item()
+    if value is pd.NA or value is pd.NaT or (isinstance(value, float) and not np.isfinite(value)):
+        return None
+    return value
+
+
+def analysis_record_settings(output: dict) -> dict:
+    """档案与作业包共用已运行的设置。排除自由输入、专家原始作答和题目正文。"""
+    plan = output.get("plan")
+    if plan is None or getattr(plan, "test_type", None) != output.get("test_type"):
+        raise ValueError("分析记录与计划不一致。")
+    result = output.get("result")
+    return _snapshot_value({
+        **_analysis_settings(plan),
+        "test_name_zh": output.get("test_name_zh", ""),
+        "missing_strategy": output.get("missing_strategy") or plan.missing_strategy,
+        "missing_meta": output.get("missing_meta"),
+        "sample_record": result.sample_record() if isinstance(result, ttest.TTestResult) else None,
+    })
 
 
 def export_snapshot(output: Dict[str, Any], file_path: str = None) -> str:
@@ -1044,23 +1306,25 @@ def export_snapshot(output: Dict[str, Any], file_path: str = None) -> str:
         "test_name_zh": output.get("test_name_zh", ""),
         "missing_strategy": output.get("missing_strategy", "listwise"),
         "missing_meta": output.get("missing_meta", {}),
-        "errors": output.get("errors", []),
+        "errors": [
+            {k: v for k, v in error.items() if k != "technical"} if isinstance(error, dict) else error
+            for error in output.get("errors", [])
+        ],
         "timestamp": int(time.time()),
     }
     plan = output.get("plan")
     if plan is not None:
-        snapshot["plan"] = {
-            "test_type": getattr(plan, "test_type", ""),
-            "dependent_vars": getattr(plan, "dependent_vars", []),
-            "independent_vars": getattr(plan, "independent_vars", []),
-            "confidence_level": getattr(plan, "confidence_level", 0.95),
-        }
+        snapshot["plan"] = _analysis_settings(plan)
     result = output.get("result")
     if result is not None:
-        try:
-            from dataclasses import asdict
-            snapshot["result"] = asdict(result)
-        except Exception:
+        from dataclasses import fields, is_dataclass
+        if is_dataclass(result):
+            # 汇总快照不写入逐人回归诊断或高影响个案的行号。
+            snapshot["result"] = {
+                field.name: getattr(result, field.name) for field in fields(result)
+                if field.name not in {"diagnostics", "high_influence_cases"}
+            }
+        else:
             snapshot["result"] = str(result)
     dq = output.get("data_quality")
     if dq is not None and hasattr(dq, "warnings"):
@@ -1078,9 +1342,13 @@ def export_snapshot(output: Dict[str, Any], file_path: str = None) -> str:
         except Exception:
             pass
     if file_path is None:
+        import re
+        # 恢复的工作区可能来自其他人，编号仅可作为文件名，不可改变保存目录。
+        identifier = str(output.get("snapshot_id") or "snapshot")
+        if not re.fullmatch(r"snap(?:shot)?(?:_[a-zA-Z0-9-]+)*", identifier) or len(identifier) > 120:
+            raise ValueError("分析快照编号无效，请重新运行分析后保存。")
         snap_dir = Path("reports/snapshots")
-        snap_dir.mkdir(parents=True, exist_ok=True)
-        file_path = str(snap_dir / f"{output.get('snapshot_id', 'snapshot')}.json")
-    with open(file_path, "w", encoding="utf-8") as f:
-        json.dump(snapshot, f, ensure_ascii=False, indent=2, default=str)
+        file_path = str(snap_dir / f"{identifier}.json")
+    from src.utils.project_manager import _atomic_write_json
+    _atomic_write_json(Path(file_path), _snapshot_value(snapshot), indent=2)
     return file_path

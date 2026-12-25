@@ -15,11 +15,16 @@
 from __future__ import annotations
 
 import uuid
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import plotly.graph_objects as go
+
+
+def _identifier(value) -> str:
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) else ""
 
 
 @dataclass
@@ -33,6 +38,7 @@ class FigureEntry:
     created_at: str
     note: str = ""
     chart_type: str = ""  # 如 "箱线图" / "热力图" / "散点图"
+    snapshot_id: str = ""  # 旧版收藏没有来源编号，不根据列名推断其所属分析。
 
     def to_dict(self) -> Dict[str, Any]:
         """序列化为可 JSON 的 dict。"""
@@ -48,6 +54,7 @@ class FigureEntry:
             "created_at": self.created_at,
             "note": self.note,
             "chart_type": self.chart_type,
+            "snapshot_id": self.snapshot_id,
         }
 
     @classmethod
@@ -57,14 +64,15 @@ class FigureEntry:
         fig_json = d.get("fig_json")
         fig = pio.from_json(fig_json) if fig_json else None
         return cls(
-            figure_id=d.get("figure_id", str(uuid.uuid4())),
+            figure_id=_identifier(d.get("figure_id")) or str(uuid.uuid4()),
             title=d.get("title", "未命名图表"),
             test_type=d.get("test_type", "unknown"),
-            variables=list(d.get("variables", [])),
+            variables=[str(value) for value in d.get("variables", [])],
             fig_object=fig,
             created_at=d.get("created_at", ""),
             note=d.get("note", ""),
             chart_type=d.get("chart_type", ""),
+            snapshot_id=_identifier(d.get("snapshot_id")),
         )
 
 
@@ -86,17 +94,19 @@ class FigureCollection:
         fig_object: go.Figure,
         note: str = "",
         chart_type: str = "",
+        snapshot_id: str = "",
     ) -> str:
         """加入新图表，返回 figure_id。"""
         entry = FigureEntry(
             figure_id=str(uuid.uuid4()),
             title=title,
             test_type=test_type,
-            variables=list(variables),
+            variables=list(map(str, variables)),
             fig_object=fig_object,
             created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             note=note,
             chart_type=chart_type,
+            snapshot_id=_identifier(snapshot_id),
         )
         self.entries.append(entry)
         return entry.figure_id
@@ -146,15 +156,18 @@ class FigureCollection:
     # ----------------------------------------------------------------- #
 
     def find_duplicate(
-        self, *, test_type: str, variables: List[str], chart_type: str
+        self, *, test_type: str, variables: List[str], chart_type: str, snapshot_id: Optional[str] = None,
     ) -> Optional[FigureEntry]:
-        """根据 test_type + variables + chart_type 查找已存在的图表。"""
-        var_set = tuple(sorted(variables))
+        """新分析按来源和变量顺序精确匹配。旧接口仍可忽略顺序查找相似图。"""
+        names = list(map(str, variables))
+        unordered = sorted(names)
         for e in self.entries:
             if (
                 e.test_type == test_type
-                and tuple(sorted(e.variables)) == var_set
                 and e.chart_type == chart_type
+                and (sorted(e.variables) == unordered if snapshot_id is None
+                     else snapshot_id == e.snapshot_id and e.variables == names)
+                and e.fig_object is not None
             ):
                 return e
         return None
@@ -173,9 +186,14 @@ class FigureCollection:
         coll = cls()
         if not data:
             return coll
+        seen = set()
         for d in data:
             try:
-                coll.entries.append(FigureEntry.from_dict(d))
+                entry = FigureEntry.from_dict(d)
+                if entry.figure_id in seen:
+                    entry.figure_id = str(uuid.uuid4())
+                seen.add(entry.figure_id)
+                coll.entries.append(entry)
             except Exception:
                 # 单条恢复失败不影响其他
                 continue

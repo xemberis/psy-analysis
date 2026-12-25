@@ -21,6 +21,8 @@ from typing import List, Tuple
 
 import pypdf
 from docx import Document as DocxDocument
+from docx.table import Table
+from docx.text.paragraph import Paragraph
 
 from src.literature_review.models import LiteratureItem
 
@@ -33,29 +35,63 @@ class IngestedDoc:
     extraction_ok: bool
     warnings: List[str]
     source_filename: str
+    is_partial: bool = False
+    pages_total: int | None = None
+    pages_extracted: int | None = None
 
 
 # 正文判定为"几乎没有文本"的阈值（低于此判为扫描版）
 _MIN_TEXT_LEN = 50
 
 
-def _extract_text_pdf(data: bytes) -> Tuple[str, List[str], bool]:
-    """从 PDF 字节流提取文本，返回 (full_text, warnings, extraction_ok)。"""
+def _extract_text_pdf(data: bytes) -> Tuple[str, List[str], bool, int, int, bool]:
+    """Keep usable pages while reporting pages with no extracted text and page errors separately."""
     warnings: List[str] = []
     reader = pypdf.PdfReader(io.BytesIO(data))
     pages_text: List[str] = []
-    for page in reader.pages:
+    blank_pages: List[str] = []
+    failed_pages: List[str] = []
+    total = len(reader.pages)
+    for page_num in range(1, total + 1):
         try:
-            page_text = page.extract_text() or ""
+            page_text = (reader.pages[page_num - 1].extract_text() or "").strip()
         except Exception:
-            page_text = ""
+            failed_pages.append(str(page_num))
+            continue
+        if not page_text:
+            blank_pages.append(str(page_num))
+            continue
         pages_text.append(page_text)
+    if blank_pages:
+        warnings.append(f"第 {', '.join(blank_pages)} 页未提取到文字，可能为空白页或图片页")
+    if failed_pages:
+        warnings.append(f"第 {', '.join(failed_pages)} 页读取失败")
     full_text = "\n".join(pages_text)
     extraction_ok = True
     if len(full_text.strip()) < _MIN_TEXT_LEN:
         warnings.append("可能是扫描版PDF，没有文本层，建议手动粘贴摘要")
         extraction_ok = False
-    return full_text, warnings, extraction_ok
+    return full_text, warnings, extraction_ok, total, len(pages_text), bool(blank_pages or failed_pages)
+
+
+def _docx_body_lines(container) -> List[str]:
+    """Read editable main-body paragraphs and table cells in document order."""
+    lines: List[str] = []
+    for block in container.iter_inner_content():
+        if isinstance(block, Paragraph):
+            lines.append(block.text)
+        elif isinstance(block, Table):
+            seen = set()
+            for row in block.rows:
+                cells = []
+                for cell in row.cells:
+                    if cell._tc in seen:
+                        continue
+                    seen.add(cell._tc)
+                    cells.append(" ".join(x for x in _docx_body_lines(cell) if x.strip()))
+                if any(cells):
+                    lines.append("\t".join(cells))
+    return lines
 
 
 def _heuristic_title(full_text: str) -> str:
@@ -99,12 +135,20 @@ def ingest_file(filename: str, data: bytes) -> IngestedDoc:
     full_text = ""
     warnings: List[str] = []
     extraction_ok = True
+    partial = False
+    pages_total = pages_extracted = None
 
     if ext == ".pdf":
-        full_text, warnings, extraction_ok = _extract_text_pdf(data)
+        full_text, warnings, extraction_ok, pages_total, pages_extracted, partial = _extract_text_pdf(data)
     elif ext == ".docx":
         doc = DocxDocument(io.BytesIO(data))
-        full_text = "\n".join(p.text for p in doc.paragraphs)
+        full_text = "\n".join(_docx_body_lines(doc))
+        partial = bool(doc.element.body.xpath(".//w:drawing | .//w:pict | .//w:object"))
+        if partial:
+            warnings.append("Word 正文中的图片、绘图或嵌入对象未作为文字提取")
+        extraction_ok = bool(full_text.strip())
+        if not extraction_ok:
+            warnings.append("Word 正文与表格中未提取到可编辑文字")
     elif ext == ".txt":
         try:
             full_text = data.decode("utf-8")
@@ -128,6 +172,9 @@ def ingest_file(filename: str, data: bytes) -> IngestedDoc:
         extraction_ok=extraction_ok,
         warnings=warnings,
         source_filename=filename,
+        is_partial=partial and extraction_ok,
+        pages_total=pages_total,
+        pages_extracted=pages_extracted,
     )
 
 

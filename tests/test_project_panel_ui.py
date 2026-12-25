@@ -13,10 +13,7 @@
 `PROJECTS_DIR/.psy_project.lock` 写本机 pid），走 `instance_lock.project_lock` 的原路，
 不 monkeypatch、不模拟异常。
 
-**零生产码改动**：`src/ui/project_panel.py` 与 `src/utils/*` 一行未动。
-三处「现状与直觉不符」的行为按现场实测钉死（见 test_locked_copy_banner_is_wiped_by_the_rerun /
-test_banner_has_no_holder_because_the_exception_carries_only_one_arg /
-test_switch_to_the_same_project_skips_the_snapshot），一律不"顺手修好"。
+切换前验证目标能恢复且当前项目保存成功。锁占用时显示错误并保留当前工作区。
 
 红线自约：只测项目管理 UI 与项目文件读写路径；不触碰统计数值、鉴权、加密凭据、医疗内容。
 项目名/文件名/备注全是「甲项目」「A的人造文件.csv」这类人造文案，零被试数据。
@@ -130,6 +127,9 @@ def _captions(at: AppTest) -> list:
     return [c.value for c in at.caption]
 
 
+_SNAPSHOT_NOTICE = "项目快照包含表格和研究记录，请妥善保管。压缩不提供加密。"
+
+
 def _active(at: AppTest) -> str:
     return at.session_state["_active_project_id"]
 
@@ -187,8 +187,11 @@ def test_empty_state_create_button_makes_the_default_project_and_reopens_the_pan
     assert [p.name for p in projects] == ["我的研究"]
     assert _active(at) == projects[0].id
     assert _warnings(at) == []
-    assert _captions(at) == ["**当前**：我的研究", "共 1 个项目"]
-    assert _labels(at) == ["➕ 新建", "✏️ 重命名", "📋 复制", "🗑 删除"]
+    assert _captions(at) == ["**当前**：我的研究", _SNAPSHOT_NOTICE, "共 1 个项目"]
+    assert _labels(at) == ["➕ 新建", "✏️ 重命名", "📋 复制", "🗑 删除", "📥 导出项目快照"]
+    assert "_ws_export_json" not in at.session_state
+    _click(at, "📥 导出项目快照")
+    assert isinstance(at.session_state["_ws_export_json"], str)
 
 
 # ─────────────────────── render_project_panel：登录态（有活跃项目）分支 ───────────────────────
@@ -199,8 +202,8 @@ def test_logged_in_panel_with_single_project_shows_name_note_and_count():
 
     assert not at.exception
     assert _warnings(at) == []
-    assert _captions(at) == ["**当前**：甲项目", "📝 人造备注", "共 1 个项目"]
-    assert _labels(at) == ["➕ 新建", "✏️ 重命名", "📋 复制", "🗑 删除"]
+    assert _captions(at) == ["**当前**：甲项目", "📝 人造备注", _SNAPSHOT_NOTICE, "共 1 个项目"]
+    assert _labels(at) == ["➕ 新建", "✏️ 重命名", "📋 复制", "🗑 删除", "📥 导出项目快照"]
     assert list(at.selectbox) == []
     assert [e.label for e in at.expander] == ["📤 导出 / 导入项目"]
 
@@ -211,7 +214,7 @@ def test_note_caption_is_skipped_for_a_project_without_note():
     at = _at(_RENDER_SEEDED.replace("__ACTIVE__", proj.id))
 
     assert not at.exception
-    assert _captions(at) == ["**当前**：乙项目", "共 1 个项目"]
+    assert _captions(at) == ["**当前**：乙项目", _SNAPSHOT_NOTICE, "共 1 个项目"]
     assert not any(c.startswith("📝") for c in _captions(at))
 
 
@@ -270,20 +273,14 @@ def test_lock_on_empty_state_create_shows_the_banner_and_writes_nothing():
     assert pm.list_projects() == [] and "_active_project_id" not in at.session_state
 
 
-def test_locked_copy_button_is_caught_but_the_rerun_wipes_the_banner():
-    """`:169-172`（现状钉桩，不改判据）：copy 分支是 `banner` 紧跟 `st.rerun()` ⇒ 横幅被下一帧冲掉。
-
-    钉的三件事：①锁异常**没有**冒到会话外（`at.exception` 空）；②一个副本都没建出来；
-    ③用户侧看不到文案——这四条 except（copy / 新建表单 / 重命名 / 删除）全同样写法，
-    只有空态那条 `:126-127` 是 `return` 不 `rerun`。差异属实测，见 result 遗留问题。
-    """
+def test_locked_copy_keeps_the_banner_visible_and_current_project_active():
     proj = pm.create_project("甲项目")
     _seed_lock_file()
     at = _at(_RENDER_SEEDED.replace("__ACTIVE__", proj.id))
     _click(at, "📋 复制")
 
     assert not at.exception
-    assert _errors(at) == []
+    assert _errors(at)
     assert [p.name for p in pm.list_projects()] == ["甲项目"]
     assert _active(at) == proj.id
 
@@ -305,12 +302,7 @@ def test_lock_on_new_project_form_leaves_the_form_open_and_creates_nothing():
     assert "创建" in _labels(at)
 
 
-def test_lock_mid_delete_leaves_the_switch_done_and_the_delete_undone():
-    """`:231-245`：确认删除先 `_save_active_then_load(兄弟)` 再 `delete_project`。
-
-    锁抛在第二步 ⇒ 第一步已成：活跃项目切走了，目标项目**还在**。
-    （`touch_project` / `_write_index` 没挂 `@_locked`，切换那一步压根不查锁——现状如此，本单只钉不改。）
-    """
+def test_lock_mid_delete_prevents_both_switch_and_delete():
     a = pm.create_project("甲项目")
     b = pm.create_project("乙项目")
     _seed_lock_file()
@@ -320,7 +312,7 @@ def test_lock_mid_delete_leaves_the_switch_done_and_the_delete_undone():
 
     assert not at.exception
     assert {p.name for p in pm.list_projects()} == {"甲项目", "乙项目"}   # 一个都没删掉
-    assert _active(at) == b.id                                          # 但活跃已经切走了
+    assert _active(at) == a.id and _errors(at)
 
 
 # ─────────────────────── _show_locked_banner 文案本体 ───────────────────────
@@ -365,7 +357,7 @@ def test_delete_button_opens_the_confirmation_in_the_same_frame():
 
     assert not at.exception
     assert _warnings(at) == [_visible(_SRC_CONFIRM_DELETE.format(name="甲项目"))]
-    assert _labels(at)[-2:] == ["✅ 确认删除", "取消"]
+    assert _labels(at)[-3:] == ["✅ 确认删除", "取消", "📥 导出项目快照"]
     assert at.session_state["_proj_show_delete"] is True
 
 
@@ -447,11 +439,7 @@ st.session_state["junk_transient"] = "这把键不该活过切换"
 
 
 def test_switch_to_the_same_project_skips_the_snapshot():
-    """`:38` 的 `and active_id != target_id`：自己切自己不落快照 ⇒ 内存里未保存的编辑会被磁盘版覆盖。
-
-    钉成两条断言是因为这两半会被不同的改法分别打破：去掉守卫 ⇒ 第一条红；
-    去掉 `if target_ws:` 的判空 ⇒ 第二条红。
-    """
+    """自己切自己既不落盘，也不从磁盘覆盖内存编辑。"""
     a = pm.create_project("甲项目")
     pm.save_workspace(a.id, {"_schema": "v2.9", "file_name": "磁盘上的旧文件.csv"})
     plant = """
@@ -463,11 +451,33 @@ st.session_state["file_name"] = "只在内存里的人造文件.csv"
     assert not at.exception
     assert _active(at) == a.id
     assert pm.load_workspace(a.id)["file_name"] == "磁盘上的旧文件.csv"
-    assert at.session_state["file_name"] == "磁盘上的旧文件.csv"
+    assert at.session_state["file_name"] == "只在内存里的人造文件.csv"
 
 
-def test_switch_with_nothing_saved_yet_still_activates_the_target():
-    """`:59` 的 `if target_ws:` 假分支：目标没有工作区文件时不 restore，但活跃键照切。"""
+def test_switch_to_null_schema_cannot_silently_reinterpret_text_groups():
+    import pandas as pd
+    from src.utils.workspace_frame import pack_frame
+
+    a = pm.create_project("当前项目")
+    encoded, _ = pack_frame(pd.DataFrame({"group": ["01", "1"]}))
+    b = pm.create_project("列信息损坏", initial_workspace={
+        "_schema": "v3.5", "df_b64": encoded, "df_schema": None,
+        "file_name": "B.csv", "meta": {}, "inspector": {}, "analysis_history": [],
+    })
+    before = {p: p.read_bytes() for p in (a.file_path, b.file_path, pm.INDEX_FILE)}
+    plant = """
+import pandas as pd
+st.session_state["_active_project_id"] = "__A__"
+st.session_state["file_name"] = "未保存.csv"
+st.session_state["df"] = pd.DataFrame({"group": ["02"]})
+""".replace("__A__", a.id)
+    at = _at(_SWITCH.replace("__PLANT__", plant).replace("__TARGET__", b.id))
+    assert not at.exception and _errors(at)
+    assert _active(at) == a.id and at.session_state["df"]["group"].tolist() == ["02"]
+    assert {p: p.read_bytes() for p in before} == before
+
+
+def test_switch_missing_target_preserves_current_session():
     a = pm.create_project("甲项目")
     b = pm.create_project("乙项目")
     (pm.PROJECTS_DIR / f"{b.id}.json").unlink()          # 造「有索引、没工作区」的半边状态
@@ -475,9 +485,8 @@ def test_switch_with_nothing_saved_yet_still_activates_the_target():
     at = _at(_SWITCH.replace("__PLANT__", plant).replace("__TARGET__", b.id))
 
     assert not at.exception
-    assert _active(at) == b.id
-    assert "junk" not in at.session_state                 # 清空照做
-    assert "file_name" not in at.session_state            # 没东西可 restore
+    assert _active(at) == a.id and _errors(at)
+    assert at.session_state["junk"] == 1
 
 
 # ─────────────────────── ensure_active_project_on_first_visit ───────────────────────

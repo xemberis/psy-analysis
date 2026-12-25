@@ -84,14 +84,15 @@ def compute_readiness(session_state: dict) -> ReadinessReport:
 
 
 def _score_data_health(ss: dict) -> ReadinessItem:
-    df = ss.get("uploaded_df")
-    if df is None:
+    from src.ui.state_keys import current_frame
+
+    df = current_frame(ss)
+    if df is None or df.empty:
         return ReadinessItem(
             dimension="数据健康", score=0, weight=0.15,
             status="missing", detail="未上传数据",
             action="上传研究数据或从模板创建项目",
         )
-    missing_pct = df.isnull().sum().sum() / (df.shape[0] * df.shape[1]) * 100
     n_rows = len(df)
     if n_rows < 10:
         return ReadinessItem(
@@ -99,6 +100,7 @@ def _score_data_health(ss: dict) -> ReadinessItem:
             status="warning", detail=f"样本量过小 (n={n_rows})",
             action="增加样本量到至少 30",
         )
+    missing_pct = df.isnull().sum().sum() / df.size * 100
     if missing_pct > 20:
         return ReadinessItem(
             dimension="数据健康", score=50, weight=0.15,

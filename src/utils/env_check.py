@@ -173,26 +173,12 @@ def run_startup_check() -> Dict:
 
 
 def render_env_status_toasts(status: Dict):
-    """用 st.toast() 显示启动检查结果"""
+    """启动只通知影响主要流程的错误。可选组件状态集中放在页面检查详情。"""
     import streamlit as st
-    import time
 
-    if status["errors"]:
-        for err in status["errors"]:
-            st.toast(err, icon="❌")
-        time.sleep(0.3)
-
-    if status["warnings"]:
-        for w in status["warnings"]:
-            st.toast(w, icon="⚠️")
-        time.sleep(0.3)
-
-    if not status["errors"] and not status["warnings"]:
-        st.toast("✅ 环境检查通过，所有核心功能可用", icon="✅")
-    elif not status["errors"]:
-        st.toast("⚠️ 部分可选功能不可用，核心功能正常", icon="⚠️")
-    else:
-        st.toast("❌ 关键依赖缺失，请检查环境", icon="❌")
+    errors = status.get("errors") or []
+    if errors:
+        st.toast(f"{len(errors)} 项核心依赖异常，请查看环境检查详情。", icon="❌")
 
 
 # --------------------------------------------------------------------------- #
@@ -327,23 +313,27 @@ def render_env_health_banner():
     report = st.session_state["_env_deep_check"]
 
     failures = [c for c in report["checks"] if not c[1]]
-    if not failures:
+    startup = st.session_state.get("env_status") or {}
+    errors = startup.get("errors") or []
+    ai_missing = startup.get("llm_ok") is False
+    if not failures and not errors and not ai_missing:
         return  # 一切正常，不显示
 
-    summary = "、".join(name for name, _, _ in failures[:3])
-    if len(failures) > 3:
-        summary += f"…等 {len(failures)} 项"
-
     with st.container():
-        st.warning(
-            f"⚠️ 检测到环境问题：**{summary}**，部分功能可能受影响。"
-            "点击下方查看具体解决方案。"
-        )
-        with st.expander("🔧 查看环境检查详情与修复建议", expanded=False):
+        if errors or not report["all_ok"]:
+            st.warning("有依赖项未安装，部分分析可能无法运行。")
+            label = "查看环境检查详情与修复建议"
+        else:
+            label = f"可选功能 · {len(failures) + int(ai_missing)} 项未配置"
+        with st.expander(label, expanded=False):
+            for error in errors:
+                st.text(error)
+            if ai_missing:
+                st.caption("尚未配置云端 AI，本地统计分析可正常使用。")
             for name, ok, msg in report["checks"]:
                 icon = "✅" if ok else "❌"
                 st.text(f"{icon} {name}：{msg}")
             if report["fix_actions"]:
-                st.markdown("**建议执行：**")
+                st.markdown("**如需使用对应功能，可安装以下组件**")
                 for action in report["fix_actions"]:
                     st.code(action, language="bash")

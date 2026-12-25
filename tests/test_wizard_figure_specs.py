@@ -42,6 +42,25 @@ def test_empty_output_yields_no_specs(figs):
     assert _spec({"charts_data": {"box_data": {"dv": "分数", "iv": "组别"}}}, wiz_data={}) == []
 
 
+def test_zip_and_document_figures_share_the_filtered_input(figs, monkeypatch):
+    from src.analysis.runner import run_analysis
+    from src.parser.intent_resolver import AnalysisPlan
+
+    frame = DF.assign(备注分=[1.0, None, 2.0, 3.0])
+    output = run_analysis(frame, AnalysisPlan("descriptive", ["分数"]))
+    monkeypatch.setattr(uw, "to_paper_png", lambda *a, **k: b"synthetic-image")
+    assert _spec(output, wiz_data={"df": frame})
+    assert uw._build_paper_figures(output, {}, {"df": frame})
+    assert [call["fn"] for call in figs] == ["bar_with_error", "distribution_plot", "qq_plot"] * 2
+    for call in figs:
+        if call["fn"] in {"distribution_plot", "qq_plot"}:
+            assert call["args"][0]["分数"].tolist() == [1, 3, 4]
+        if call["fn"] == "qq_plot":
+            assert not call["kwargs"]["show_test"]
+    assert not _spec(output, wiz_data={"df": DF})
+    assert len(figs) == 6
+
+
 def test_missing_dataframe_short_circuits(figs):
     out = {"charts_data": {"box_data": {"dv": "分数", "iv": "组别"}}}
 
@@ -95,6 +114,86 @@ def test_single_column_scatter_request_is_dropped(figs):
     specs = _spec({"charts_data": {"scatter_cols": ["分数"]}})
 
     assert specs == []
+
+
+def test_chart_picker_handles_paired_samples_and_does_not_duplicate_anova_boxes(figs):
+    paired = _spec({"charts_data": {"paired_cols": ["分数", "组别"]}})
+    assert len(paired) == 1 and paired[0]["chart_type"] == "配对箱线图"
+    assert figs[0]["args"] == (DF, ["分数", "组别"], None)
+    anova = _spec({"charts_data": {"anova_result": object(), "box_data": {"dv": "分数", "iv": "组别"}}})
+    assert len(anova) == 1 and anova[0]["chart_type"] == "ANOVA箱线图"
+    assert len(figs) == 2
+
+
+def test_broken_chart_does_not_block_other_figures_or_expose_the_exception(figs, monkeypatch):
+    def failed(*args, **kwargs):
+        raise ValueError("private-study-path")
+
+    monkeypatch.setattr(charts, "box_plot", failed)
+    made, skipped = charts.build_result_charts({
+        "box_data": {"dv": "分数", "iv": "组别"}, "histogram_cols": ["分数"],
+    }, DF)
+    assert len(made) == 1 and made[0][1] == "分布图"
+    assert skipped[0][0] == "箱线图" and "private-study-path" not in str(skipped)
+
+
+def test_chart_zip_check_actual_png_count_and_survive_rerender(monkeypatch):
+    import io
+    from zipfile import ZipFile
+    from streamlit.testing.v1 import AppTest
+
+    def archive(pngs):
+        stream = io.BytesIO()
+        with ZipFile(stream, "w") as package:
+            package.writestr("图表说明.txt", "本地合成测试")
+            for i in range(pngs):
+                package.writestr(f"图{i}.png", b"synthetic")
+        return stream.getvalue()
+
+    generated = iter([archive(0), archive(1), b"broken"])
+    monkeypatch.setattr(uw, "run_export_gate", lambda *_: (True, [], []))
+    monkeypatch.setattr(uw, "export_all_figures_zip", lambda *a, **k: next(generated))
+    monkeypatch.setattr(uw, "_build_figure_specs", lambda *a, **k: [object(), object()])
+    ui = AppTest.from_string("""
+from src.ui.undergrad_wizard import _render_figures_zip_download
+_render_figures_zip_download({"snapshot_id": "snapshot1"}, {}, {})
+""", default_timeout=20).run()
+    ui.button(key="zip_gen").click().run()
+    assert not ui.exception and ui.session_state["_figures_zip_count"] == 0
+    assert any("仅含图表说明" in warn.value for warn in ui.warning)
+    ui.run()
+    assert not ui.exception and len(ui.get("download_button")) == 1
+    ui.radio(key="zip_palette").set_value("color").run()
+    assert not ui.exception and not ui.get("download_button")
+    ui.button(key="zip_gen").click().run()
+    assert ui.session_state["_figures_zip_count"] == 1
+    assert any("ZIP 中包含 1 张 PNG" in warn.value for warn in ui.warning)
+    ui.button(key="zip_gen").click().run()
+    assert not ui.exception and not ui.get("download_button") and "_figures_zip" not in ui.session_state
+    assert "打包失败" in ui.error[0].value
+
+
+def test_partial_zip_contains_only_png_images_and_safe_explanations(monkeypatch):
+    from io import BytesIO
+    from zipfile import ZipFile
+    import src.visualization.paper_export as pe
+
+    def fake_png(fig, **kwargs):
+        if fig == "failure":
+            raise RuntimeError("secret_path")
+        return b"\x89PNG\r\n\x1a\nmock" if fig == "valid" else b"error text"
+
+    monkeypatch.setattr(pe, "_kaleido_available", lambda: True)
+    monkeypatch.setattr(pe, "to_paper_png", fake_png)
+    specs = [{"fig": fig, "test_name_zh": "demo/foo\r\n\u202e", "chart_type": "x\\y", "variables": [2]}
+             for fig in ("valid", "failure", "wrong-format")]
+    with ZipFile(BytesIO(pe.export_all_figures_zip(specs))) as package:
+        names = package.namelist()
+        assert len(names) == 2 and names[0].endswith(".png") and names[1] == "图表说明.txt"
+        assert not any(c in names[0] for c in "\r\n\u202e/\\")
+        text = package.read(names[1]).decode("utf-8-sig")
+        assert "1 / 3" in text and "变量：2" in text and text.count("生成失败") == 2
+        assert "secret_path" not in text and "\u202e" not in text
 
 
 def test_histogram_caps_at_three_and_skips_columns_absent_from_df(figs):

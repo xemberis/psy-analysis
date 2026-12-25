@@ -248,7 +248,7 @@ def check_multiple_comparisons(
 
     recent_similar = []
     for h in analysis_history[-10:]:
-        if h.get("test_type") in ("independent_ttest", "mann_whitney"):
+        if isinstance(h, dict) and h.get("test_type") in ("independent_ttest", "mann_whitney"):
             recent_similar.append(h)
 
     if len(recent_similar) >= 3:
@@ -323,13 +323,12 @@ def check_effect_size_present(
     return GuardrailResult(passed=True, severity="info", title="", message="")
 
 
-def hash_column(df, col_name: str) -> str:
-    """对姓名列进行 SHA256 哈希脱敏"""
-    import pandas as pd
-    hashed = df[col_name].astype(str).apply(
-        lambda x: hashlib.sha256(x.encode("utf-8")).hexdigest()[:12]
+def hash_column(df, col_name: str):
+    """只散列有值的标识。缺失值保留在原行，不会被当作新的被试或组别。"""
+    return df[col_name].astype(object).map(
+        lambda value: hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:12],
+        na_action="ignore",
     )
-    return hashed
 
 
 def detect_name_columns(df) -> List[str]:
@@ -409,24 +408,37 @@ def redact_dataframe_for_storage(df):
             redacted[column] = hash_column(redacted, column)
 
     # PII 也可能藏在“备注/说明”等普通文本列中，不能只依赖列名。
-    from src.utils.privacy_ethics import redact_sensitive_text
+    from functools import lru_cache
+    from pandas import CategoricalDtype
     from pandas.api.types import is_object_dtype, is_string_dtype
+    from src.utils.privacy_ethics import redact_sensitive_text
 
     content_redactions: dict[str, int] = {}
     for column in redacted.columns:
-        if not (is_object_dtype(redacted[column].dtype) or is_string_dtype(redacted[column].dtype)):
+        values = redacted[column]
+        if isinstance(values.dtype, CategoricalDtype):
+            # 仅导出实际出现的内容。分类映射默认每个水平只调用一次，会漏计重复行。
+            values = values.astype(object)
+        elif not (is_object_dtype(values.dtype) or is_string_dtype(values.dtype)):
             continue
+
+        # 组别、选项等短答高度重复。结果仅在本列复用，不跨列或跨用户持留原文。
+        cached_redact = lru_cache(maxsize=256)(redact_sensitive_text)
 
         def _redact_cell(value):
             if not isinstance(value, str):
                 return value
-            cleaned, counts = redact_sensitive_text(value)
+            clean = cached_redact if len(value) <= 2048 else redact_sensitive_text
+            cleaned, counts = clean(value)
             for pii_type, count in counts.items():
                 key = f"{column}:{pii_type}"
                 content_redactions[key] = content_redactions.get(key, 0) + count
             return cleaned
 
-        redacted[column] = redacted[column].map(_redact_cell)
+        try:
+            redacted[column] = values.map(_redact_cell)
+        finally:
+            cached_redact.cache_clear()
 
     return redacted, {
         "dropped_high_risk_columns": [str(c) for c in dropped],

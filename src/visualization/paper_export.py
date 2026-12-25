@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import copy
 import io
-import os
 from pathlib import Path
 from typing import Literal
 
 import plotly.graph_objects as go
 
 from .fonts import get_chinese_font
+from .render_session import figure_batch, FigureRenderError
+from src.utils.archive_names import figure_name, figure_source_note, single_line
 
 
 PaletteName = Literal["color", "grayscale", "mono"]
@@ -80,14 +81,14 @@ def _find_local_chromium() -> Path | None:
 
 
 def _render_static_image(fig: go.Figure, **kwargs) -> bytes:
-    """渲染静态图；为 Kaleido 设置已安装的可靠浏览器并统一错误。"""
-    browser_path = _find_local_chromium()
-    if browser_path is not None:
-        os.environ["BROWSER_PATH"] = str(browser_path)
+    """使用本地浏览器与 Plotly 脚本，避免修改进程级环境变量。"""
     try:
-        return fig.to_image(**kwargs)
+        with figure_batch() as session:
+            return session.image(fig, kwargs, _find_local_chromium())
+    except FigureRenderError:
+        raise
     except Exception as exc:
-        raise KaleidoMissingError(str(exc)) from exc
+        raise KaleidoMissingError(type(exc).__name__) from exc
 
 
 def apply_paper_style(
@@ -121,7 +122,10 @@ def apply_paper_style(
             color = colors[color_idx % len(colors)]
             color_idx += 1
 
-            if "lines" in mode:
+            if trace.fill == "toself" and trace.fillcolor and palette != "color":
+                # 置信带只作背景，避免论文样式将其透明轮廓变成另一条拟合线。
+                trace.fillcolor = "rgba(80,80,80,0.18)"
+            if "lines" in mode and trace.line.width != 0:
                 if trace.line is None:
                     trace.line = {}
                 trace.line.color = color
@@ -134,7 +138,8 @@ def apply_paper_style(
                     trace.marker = {}
                 trace.marker.color = color
                 trace.marker.symbol = PAPER_MARKER_CYCLE[marker_idx % len(PAPER_MARKER_CYCLE)]
-                trace.marker.size = max(trace.marker.size or 8, 8)
+                if trace.marker.size is None or isinstance(trace.marker.size, (int, float)):
+                    trace.marker.size = max(trace.marker.size or 8, 8)
                 marker_idx += 1
 
         elif ttype == "bar":
@@ -161,6 +166,16 @@ def apply_paper_style(
             trace.marker.color = color
             trace.marker.line = {"color": "black", "width": 0.5}
 
+    if palette in ("grayscale", "mono"):
+        for annotation in paper_fig.layout.annotations:
+            if annotation.showarrow:
+                annotation.arrowcolor = colors[0]
+            if annotation.bordercolor:
+                annotation.bordercolor = colors[0]
+        for shape in paper_fig.layout.shapes:
+            if shape.type == "line":
+                shape.line.color = colors[1]
+
     paper_fig.update_layout(
         template="simple_white",
         font=dict(family=font_family, size=body_size, color="black"),
@@ -183,7 +198,7 @@ def apply_paper_style(
             font=dict(family=font_family, size=body_size - 2, color="black"),
             bordercolor="black", borderwidth=0.5,
         ),
-        margin=dict(l=80, r=40, t=80, b=80),
+        margin=dict(l=80, r=40, t=max(paper_fig.layout.margin.t or 0, 80), b=80),
     )
 
     return paper_fig
@@ -254,6 +269,7 @@ def get_palette_label(palette: PaletteName) -> str:
 # v2.8: 批量 ZIP 导出
 # --------------------------------------------------------------------------- #
 
+@figure_batch()
 def export_all_figures_zip(
     figure_specs: list,
     palette: PaletteName = "grayscale",
@@ -298,32 +314,32 @@ def export_all_figures_zip(
         else:
             for i, spec in enumerate(figure_specs, start=1):
                 fig = spec.get("fig")
-                test_name = spec.get("test_name_zh", "未知检验")
-                chart_type = spec.get("chart_type", "图表")
-                variables = spec.get("variables", [])
-                timestamp = spec.get("timestamp", datetime.now().strftime("%Y-%m-%d %H:%M"))
-
-                safe_name = f"图{i}_{test_name}_{chart_type}"
-                for ch in '<>:"/\\|?*':
-                    safe_name = safe_name.replace(ch, "_")
-                filename = f"{safe_name}.png"
+                test_name = single_line(spec.get("test_name_zh", "未知检验"))
+                chart_type = single_line(spec.get("chart_type", "图表"))
+                variables = [single_line(value) for value in (spec.get("variables") or [])]
+                timestamp = single_line(spec.get("timestamp", datetime.now().strftime("%Y-%m-%d %H:%M")))
+                filename = figure_name(i, test_name, chart_type)
+                source_note = figure_source_note(spec)
 
                 try:
                     png_bytes = to_paper_png(
                         fig, palette=palette,
                         width_px=width_px, height_px=height_px,
                     )
+                    if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                        raise ValueError("渲染器未返回 PNG")
                     zf.writestr(filename, png_bytes)
                     successes += 1
                     desc_lines.append(
                         f"图{i}：{test_name} - {chart_type}\n"
                         f"  文件名：{filename}\n"
                         f"  变量：{', '.join(variables) if variables else '—'}\n"
+                        f"  来源：{source_note or '未记录'}\n"
                         f"  生成时间：{timestamp}\n"
                     )
-                except Exception as e:
+                except Exception:
                     desc_lines.append(
-                        f"图{i}：{test_name} - {chart_type} ❌ 生成失败：{e}\n"
+                        f"图{i}：{test_name} - {chart_type} ❌ 生成失败，请检查图表或本机渲染组件。\n"
                     )
 
             desc_lines.insert(2, f"成功导出：{successes} / {len(figure_specs)} 张")

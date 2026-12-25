@@ -22,6 +22,49 @@ def test_list_empty_when_no_index(temp_projects):
     assert pm.list_projects() == []
 
 
+def test_overlapping_sidebar_read_and_save_release_process_lock(temp_projects, monkeypatch):
+    """让保存先退出、后来的读操作再退出，复现页面重绘撞上后台保存的顺序。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, get_ident
+    from src.utils import instance_lock
+
+    project = pm.create_project("project")
+    writer = get_ident()
+    reader_waiting, saved = Event(), Event()
+    lock, write = pm._IO_LOCK, pm._atomic_write_json
+
+    class ReadGate:
+        def __enter__(self):
+            if get_ident() != writer:
+                reader_waiting.set()
+                assert saved.wait(5)
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
+    readers = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def overlap(path, data, **options):
+            if path == project.file_path and not readers:
+                readers.append(pool.submit(pm.list_projects))
+                assert reader_waiting.wait(5)
+            return write(path, data, **options)
+
+        monkeypatch.setattr(pm, "_IO_LOCK", ReadGate())
+        monkeypatch.setattr(pm, "_atomic_write_json", overlap)
+        try:
+            assert pm.save_workspace(project.id, {"version": 1})
+        finally:
+            saved.set()
+        assert readers[0].result(timeout=5)[0].id == project.id
+    lock_path = temp_projects / instance_lock.LOCK_FILENAME
+    assert not lock_path.exists()
+    assert str(lock_path) not in instance_lock._depth_by_path
+    assert pm.save_workspace(project.id, {"version": 2})
+    assert pm.load_workspace(project.id) == {"version": 2}
+
+
 def test_create_project_returns_with_id_and_files(temp_projects):
     proj = pm.create_project("毕业论文")
     assert proj.id
@@ -36,17 +79,93 @@ def test_create_empty_name_falls_back_to_default(temp_projects):
     assert proj.name == "未命名项目"
 
 
-def test_create_multiple_projects_listed_in_recency_order(temp_projects):
-    import time
+def test_create_multiple_projects_listed_in_recency_order(temp_projects, monkeypatch):
+    monkeypatch.setattr(pm, "_now_str", lambda: "2026-12-12 08:12:15")
     p1 = pm.create_project("项目1")
-    time.sleep(1.1)  # 确保 updated_at 不同
     p2 = pm.create_project("项目2")
-    time.sleep(1.1)
+    assert [p.id for p in pm.list_projects()] == [p2.id, p1.id]
     pm.touch_project(p1.id)  # p1 重新成为最近访问
 
     listed = pm.list_projects()
     assert len(listed) == 2
     assert listed[0].id == p1.id  # 最近访问在前
+
+
+def test_missing_index_recovers_only_native_ids_without_modifying_workspaces(temp_projects):
+    original = pm.create_project("找回", initial_workspace={"proof": "retained", "_schema": "v3.5"})
+    before = original.file_path.read_bytes()
+    pm.INDEX_FILE.unlink()
+    (temp_projects / "user-settings.json").write_text("{}")
+    projects = pm.list_projects()
+    assert len(projects) == 1 and projects[0].id == original.id
+    assert pm.load_workspace(original.id)["proof"] == "retained"
+    assert original.file_path.read_bytes() == before
+    assert not list(temp_projects.glob("index.corrupt*"))
+
+
+def test_transient_index_read_failure_never_quarantines_or_rewrites_index(temp_projects, monkeypatch):
+    import builtins
+
+    project = pm.create_project("保留名称")
+    before = pm.INDEX_FILE.read_bytes()
+    real_open = builtins.open
+
+    def locked(path, *args, **kwargs):
+        if path == pm.INDEX_FILE:
+            raise PermissionError("occupied")
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", locked)
+        with pytest.raises(PermissionError):
+            pm.list_projects()
+    assert pm.INDEX_FILE.read_bytes() == before and not list(temp_projects.glob("index.corrupt*"))
+    assert pm.get_project(project.id).name == "保留名称"
+
+
+def test_renaming_and_updating_note_are_a_single_index_change(temp_projects, monkeypatch):
+    original = pm.create_project("原名")
+    before = original.file_path.read_bytes()
+    write, updates = pm._write_index, []
+    monkeypatch.setattr(pm, "_write_index", lambda data: updates.append(data) or write(data))
+    assert pm.update_project_details(original.id, "  新研究 ", "第一组")
+    assert len(updates) == 1
+    assert pm.get_project(original.id).name == "新研究"
+    assert pm.get_project(original.id).note == "第一组"
+    assert original.file_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("stage", ["index", "workspace"])
+def test_interrupted_delete_keeps_original_and_index(temp_projects, monkeypatch, stage):
+    original = pm.create_project("不可丢失")
+    before = original.file_path.read_bytes()
+    metadata = pm.INDEX_FILE.read_bytes()
+    unlink = Path.unlink
+
+    def failure(*args, **kwargs):
+        raise PermissionError("occupied")
+
+    if stage == "index":
+        monkeypatch.setattr(pm, "_write_index", failure)
+    else:
+        def blocked(path, *args, **kwargs):
+            if path == original.file_path:
+                failure()
+            return unlink(path, *args, **kwargs)
+        monkeypatch.setattr(Path, "unlink", blocked)
+    with pytest.raises(PermissionError):
+        pm.delete_project(original.id)
+    assert original.file_path.read_bytes() == before and pm.INDEX_FILE.read_bytes() == metadata
+    assert pm.get_project(original.id).name == "不可丢失"
+
+
+def test_abnormal_index_entries_cannot_become_workspace_paths(temp_projects):
+    project = pm.create_project("仍可恢复")
+    pm.INDEX_FILE.write_text(json.dumps([project.to_dict(), {"id": "../other", "name": "坏条目"}]))
+    assert [p.id for p in pm.list_projects()] == [project.id]
+    assert pm.get_project(project.id).name == "仍可恢复"
+    assert len(list(temp_projects.glob("index.corrupt.*.bak"))) == 1
+    assert pm.get_project("../other") is None
 
 
 def test_get_project_returns_none_for_unknown_id(temp_projects):
@@ -115,6 +234,24 @@ def test_failed_atomic_save_keeps_previous_workspace(temp_projects, monkeypatch)
     assert list(temp_projects.glob(".*.tmp")) == []
 
 
+@pytest.mark.parametrize("blocked", ["index", "workspace"])
+def test_partial_save_failure_keeps_data_and_project_order(temp_projects, monkeypatch, blocked):
+    project = pm.create_project("研究", initial_workspace={"rows": [1]})
+    pm.create_project("另一个")
+    before = {p: p.read_bytes() for p in (project.file_path, pm.INDEX_FILE)}
+    replace = pm.os.replace
+
+    def block_one(source, target):
+        if target == (pm.INDEX_FILE if blocked == "index" else project.file_path):
+            raise PermissionError("locked")
+        replace(source, target)
+
+    monkeypatch.setattr(pm.os, "replace", block_one)
+    assert not pm.save_workspace(project.id, {"rows": [2]})
+    assert {p: p.read_bytes() for p in before} == before
+    assert not list(temp_projects.glob(".*.tmp"))
+
+
 def test_corrupt_index_is_quarantined_and_workspaces_are_recovered(temp_projects):
     first = pm.create_project("项目一")
     second = pm.create_project("项目二")
@@ -181,6 +318,42 @@ def test_migrate_legacy_autosave_creates_project(tmp_path, monkeypatch):
     # 工作区数据应能加载
     ws = pm.load_workspace(proj.id)
     assert ws["file_name"] == "old.csv"
+
+
+@pytest.mark.parametrize("stage", ["workspace", "index"])
+def test_import_and_migration_fail_without_publishing_a_blank_project(tmp_path, monkeypatch, stage):
+    root = tmp_path / "projects"
+    monkeypatch.setattr(pm, "PROJECTS_DIR", root)
+    monkeypatch.setattr(pm, "INDEX_FILE", root / "index.json")
+    existing = pm.create_project("已有项目")
+    payload = {"_schema": "v2.9", "file_name": "synthetic.csv"}
+    legacy = tmp_path / "autosave.json"
+    legacy.write_text(json.dumps(payload))
+    before = {p.name: p.read_bytes() for p in root.glob("*.json")}
+    original = pm._atomic_write_json
+
+    def broken(path, data, **options):
+        if (path == pm.INDEX_FILE) == (stage == "index"):
+            raise OSError("simulated write failure")
+        return original(path, data, **options)
+
+    monkeypatch.setattr(pm, "_atomic_write_json", broken)
+    with pytest.raises(OSError, match="simulated write failure"):
+        pm.migrate_legacy_autosave()
+    assert json.loads(legacy.read_text()) == payload
+    with pytest.raises(OSError, match="simulated write failure"):
+        pm.create_project("手动导入", initial_workspace=payload)
+    assert [p.id for p in pm.list_projects()] == [existing.id]
+    assert {p.name: p.read_bytes() for p in root.glob("*.json")} == before
+
+
+def test_copy_corrupt_project_does_not_create_a_blank_placeholder(temp_projects):
+    source = pm.create_project("源项目")
+    source.file_path.write_bytes(b"{broken")
+    with pytest.raises(ValueError, match="未创建副本"):
+        pm.copy_project(source.id)
+    assert source.file_path.read_bytes() == b"{broken"
+    assert [p.id for p in pm.list_projects()] == [source.id]
 
 
 def test_migrate_legacy_returns_none_when_no_legacy(tmp_path, monkeypatch):

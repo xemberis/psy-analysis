@@ -15,8 +15,10 @@ import atexit
 import json
 import logging
 import os
+import sys
 import time
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Dict, Optional
 
@@ -47,6 +49,7 @@ SESSION_LAST_SAVE_KEY = "_autosave_last_ts"
 SESSION_LAST_PROJECT_KEY = "_autosave_last_project_id"
 SESSION_LAST_ERROR_KEY = "_autosave_last_error"
 SESSION_LAST_SAVED_LABEL_KEY = "_workspace_last_saved"
+SESSION_RECEIPT_KEY = "_autosave_receipt"
 
 
 # --------------------------------------------------------------------------- #
@@ -87,45 +90,85 @@ class FakeSessionState:
 
 
 def _capture_refs(session_state: Any) -> Optional[Dict[str, Any]]:
-    """主线程引用级捕获全部键值（零序列化、零深拷贝）。
-
-    捕获的是每个键的引用；凡被 build_workspace_snapshot() 读取的 session_state 键
-    （清单以 workspace.py 为准，不在此抄列）均按 Streamlit 惯例「整体替换、不就地改」。
-    就地写违规的当前基线由 tests/audit_inplace_scan.py 报告。捕获失败返回 None，
-    调用方落回同步路径。
-    """
+    """在主线程固定可能被就地编辑的容器。保留大表与图形引用，不序列化或深拷贝。"""
     try:
-        return {k: session_state[k] for k in list(session_state.keys())}
+        refs = {
+            k: session_state[k] for k in list(session_state.keys())
+            if k not in (SESSION_RECEIPT_KEY, "_ws_export_json", "_paper_download")
+            and not str(k).startswith(("workspace_loader", "file_uploader", "methods_file_upload", "lit_file_upload"))
+        }
+        for name in ("meta", "questionnaire_design", "analysis_history", "undergrad_wizard_data",
+                     "upstream_state", "download_history", "defense_qa_mastered", "literature_review_state"):
+            if isinstance(refs.get(name), (dict, list)):
+                refs[name] = refs[name].copy()
+        collection = refs.get("figure_collection")
+        if collection is not None:
+            refs["figure_collection"] = replace(collection, entries=[
+                replace(item, variables=list(item.variables)) for item in collection.entries
+            ])
+        paper = refs.get("paper_engine")
+        if paper is not None:
+            frozen = copy(paper)
+            frozen.state = copy(paper.state)
+            for name, value in vars(paper.state).items():
+                if isinstance(value, (list, dict)):
+                    setattr(frozen.state, name, value.copy())
+            frozen.lit_manager = copy(paper.lit_manager)
+            frozen.lit_manager.citation_order = list(paper.lit_manager.citation_order)
+            refs["paper_engine"] = frozen
+        return refs
     except Exception:
         logger.debug("autosave: 引用捕获失败，回退同步保存", exc_info=True)
         return None
 
 
+def _save_failed(session_state, message):
+    """最新一次保存失败后允许立即重试，旧回执不能覆盖这次失败。"""
+    session_state.pop(SESSION_RECEIPT_KEY, None)
+    session_state.pop(SESSION_LAST_SAVE_KEY, None)
+    session_state.pop(SESSION_LAST_SAVED_LABEL_KEY, None)
+    session_state[SESSION_LAST_ERROR_KEY] = message
+    return False
+
+
+def _save_succeeded(session_state, saved_at):
+    session_state.pop(SESSION_RECEIPT_KEY, None)
+    session_state.pop(SESSION_LAST_ERROR_KEY, None)
+    session_state[SESSION_LAST_SAVED_LABEL_KEY] = saved_at
+
+
 def _drain_background_result(session_state: Any) -> None:
     """把已完成的后台结果结转进 session_state（必须只在主线程调用）。"""
+    receipt = session_state.get(SESSION_RECEIPT_KEY)
+    if receipt is None:
+        return
     try:
-        from src.utils import autosave_bg
+        from src.utils import autosave_bg, project_manager
     except Exception:
         logger.debug("autosave: autosave_bg 导入失败，后台结转跳过", exc_info=True)
         return
-    res = autosave_bg.drain_result()
+    res = autosave_bg.drain_result(receipt)
     if res is None:
         return
+    if res["project_id"] != project_manager.get_active_project_id(session_state):
+        session_state.pop(SESSION_RECEIPT_KEY, None)
+        return
     if res.get("ok"):
-        session_state[SESSION_LAST_SAVED_LABEL_KEY] = datetime.now().strftime("%Y-%m-%d %H:%M")
-        session_state.pop(SESSION_LAST_ERROR_KEY, None)
+        _save_succeeded(session_state, res["saved_at"])
     elif res.get("error"):
-        session_state[SESSION_LAST_ERROR_KEY] = res["error"]
+        _save_failed(session_state, res["error"])
 
 
-def flush_background(timeout: float = 10.0):
+def flush_background(timeout: float = 10.0, *, project_id=None):
     """等待后台保存队列清空（退出钩子/测试/脚本用）。返回 (是否完成, 末次 worker 毫秒)。"""
     try:
         from src.utils import autosave_bg
+        if project_id is not None:
+            return autosave_bg.flush(timeout, project_id=project_id)
         return autosave_bg.flush(timeout)
     except Exception:
-        logger.debug("autosave: 后台 flush 失败，按已落账处理", exc_info=True)
-        return True, 0.0
+        logger.warning("autosave: 未能确认后台保存完成", exc_info=True)
+        return False, 0.0
 
 
 atexit.register(flush_background, 5.0)
@@ -157,12 +200,10 @@ def trigger_autosave(session_state: Any, workspace_builder, *, force: bool = Fal
         from src.utils import project_manager as pm
         active_id = pm.get_active_project_id(session_state)
         if active_id is None:
-            session_state[SESSION_LAST_ERROR_KEY] = "没有可保存的当前项目"
-            return False  # 还没有项目，跳过
+            return _save_failed(session_state, "没有可保存的当前项目")
     except Exception:
         logger.debug("autosave: 获取当前项目失败", exc_info=True)
-        session_state[SESSION_LAST_ERROR_KEY] = "自动保存准备失败，请手动导出项目快照"
-        return False
+        return _save_failed(session_state, "自动保存准备失败，请手动导出项目快照")
 
     last = session_state.get(SESSION_LAST_SAVE_KEY)
     last_project_id = session_state.get(SESSION_LAST_PROJECT_KEY)
@@ -185,17 +226,32 @@ def trigger_autosave(session_state: Any, workspace_builder, *, force: bool = Fal
         if autosave_bg is not None:
             refs = _capture_refs(session_state)
             if refs is not None:
-                autosave_bg.submit(active_id, refs)
+                receipt = session_state.get(SESSION_RECEIPT_KEY)
+                if receipt is None or last_project_id != active_id:
+                    receipt = {}
+                    session_state[SESSION_RECEIPT_KEY] = receipt
+                try:
+                    accepted = autosave_bg.submit(active_id, refs, receipt=receipt)
+                except Exception:
+                    logger.warning("autosave: 无法提交后台任务", exc_info=True)
+                    return _save_failed(session_state, "自动保存任务提交失败，请重试或下载快照。")
+                if not accepted:
+                    return _save_failed(session_state, "后台保存队列已满。请先下载快照或稍后重试。")
+                session_state.pop(SESSION_LAST_ERROR_KEY, None)
                 session_state[SESSION_LAST_SAVE_KEY] = now
                 session_state[SESSION_LAST_PROJECT_KEY] = active_id
                 return True  # 已受理；落盘结果由后续调用的 _drain_background_result 结转
 
+    # 捕获失败或切回同步模式时，旧任务可能还在序列化。先等同项目写完再发布新版本。
+    # 无后台模块也无回执时，没有可等待的任务，仍支持纯同步脚本。
+    has_worker = sys.modules.get("src.utils.autosave_bg") is not None or session_state.get(SESSION_RECEIPT_KEY) is not None
+    if has_worker and not flush_background(timeout=5, project_id=active_id)[0]:
+        return _save_failed(session_state, "后台保存尚未完成，本次修改未保存。请稍后重试或下载快照。")
     try:
         ws = workspace_builder()
     except Exception:
         logger.debug("autosave: workspace 构建失败", exc_info=True)
-        session_state[SESSION_LAST_ERROR_KEY] = "自动保存准备失败，请手动导出项目快照"
-        return False
+        return _save_failed(session_state, "自动保存准备失败，请手动导出项目快照")
 
     try:
         from src.utils import project_manager as pm
@@ -203,17 +259,13 @@ def trigger_autosave(session_state: Any, workspace_builder, *, force: bool = Fal
         if ok:
             session_state[SESSION_LAST_SAVE_KEY] = now
             session_state[SESSION_LAST_PROJECT_KEY] = active_id
-            session_state[SESSION_LAST_SAVED_LABEL_KEY] = datetime.now().strftime(
-                "%Y-%m-%d %H:%M"
-            )
-            session_state.pop(SESSION_LAST_ERROR_KEY, None)
+            _save_succeeded(session_state, datetime.now().strftime("%Y-%m-%d %H:%M"))
         else:
-            session_state[SESSION_LAST_ERROR_KEY] = "自动保存写入失败，请检查磁盘空间或导出快照"
+            return _save_failed(session_state, "自动保存写入失败，请检查磁盘空间或导出快照")
         return ok
     except Exception:
         logger.debug("autosave: 保存到项目失败", exc_info=True)
-        session_state[SESSION_LAST_ERROR_KEY] = "自动保存写入失败，请检查磁盘空间或导出快照"
-        return False
+        return _save_failed(session_state, "自动保存写入失败，请检查磁盘空间或导出快照")
 
 
 # --------------------------------------------------------------------------- #

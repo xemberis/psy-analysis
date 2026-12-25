@@ -5,14 +5,15 @@
 v6 与 v7 的关键差异已通过自动检测和兼容路径处理。
 """
 
-import csv
-import json
 import re
 from typing import List, Dict, Optional
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import pandas as pd
+
+from src.data.tabular import check_header, read_csv
+from src.data.trial_records import DECODER, RecordColumns, read_trial_frame
 
 
 # jsPsych v7 典型列名映射
@@ -81,20 +82,11 @@ def parse_jspsych_csv(
     """
     warnings = []
 
-    # 尝试多种编码
-    df = None
-    for enc in [encoding, "utf-8", "utf-8-sig", "gbk", "gb2312", "latin-1"]:
-        try:
-            df = pd.read_csv(filepath_or_buffer, encoding=enc)
-            break
-        except (UnicodeDecodeError, UnicodeError):
-            continue
-
-    if df is None:
-        raise ValueError(
-            f"无法读取CSV文件，尝试了多种编码均失败。"
-            f"请检查文件是否为有效的CSV格式。"
-        )
+    # 与主页面共用编码识别、列名检查和回卷逻辑。保留原始表，不再次打开已消耗的上传流。
+    df, source_meta = read_csv(filepath_or_buffer, preferred_encoding=encoding)
+    enc = source_meta["encoding"]
+    warnings.extend(source_meta["warnings"])
+    raw_df = df.copy(deep=False)
 
     original_n = len(df)
     metadata = {
@@ -116,7 +108,7 @@ def parse_jspsych_csv(
         else:
             # 从 trial_type 内容判断：v6 trial_type 是插件名（html-keyboard-response等）
             if "trial_type" in df.columns:
-                sample = df["trial_type"].dropna().iloc[0] if len(df) > 0 else ""
+                sample = next(iter(df["trial_type"].dropna()), "")
                 if isinstance(sample, str) and ("html-" in sample or "survey-" in sample or "image-" in sample):
                     jspsych_version = "v6"
                 else:
@@ -204,7 +196,7 @@ def parse_jspsych_csv(
     n_trials = len(df)
 
     return JsPsychData(
-        raw_df=pd.read_csv(filepath_or_buffer, encoding=enc),
+        raw_df=raw_df,
         trial_df=df,
         subject_ids=subject_ids,
         n_subjects=n_subjects,
@@ -225,24 +217,9 @@ def parse_jspsych_json(
 
     部分 jsPsych 版本以 JSONL 格式存储数据。
     """
-    trials = []
-    warnings = []
-
-    with open(filepath, "r", encoding=encoding) as f:
-        for line_num, line in enumerate(f, 1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                trial = json.loads(line)
-                trials.append(trial)
-            except json.JSONDecodeError:
-                warnings.append(f"第{line_num}行JSON解析失败")
-
-    if not trials:
-        raise ValueError("未能从文件中解析到任何有效的JSON试次数据。")
-
-    df = pd.DataFrame(trials)
+    df, meta = read_trial_frame(filepath, encoding=encoding)
+    raw_df = df.copy(deep=False)
+    warnings = meta["warnings"]
     df = _normalize_jspsych_columns(df)
     df = _detect_and_convert_rt(df, warnings)
 
@@ -256,14 +233,14 @@ def parse_jspsych_json(
         subject_ids = ["unknown"]
 
     trial_type_col = None
-    for c in ["trial_type", "task", "phase"]:
+    for c in ["试次类型", "trial_type", "task", "phase"]:
         if c in df.columns:
             trial_type_col = c
             break
     trial_types = df[trial_type_col].dropna().unique().tolist() if trial_type_col else []
 
     return JsPsychData(
-        raw_df=df.copy(),
+        raw_df=raw_df,
         trial_df=df,
         subject_ids=subject_ids,
         n_subjects=len(subject_ids),
@@ -271,9 +248,12 @@ def parse_jspsych_json(
         trial_types=trial_types,
         metadata={
             "source": filepath,
-            "format": "jsonl",
+            "format": meta["format"],
             "parse_time": datetime.now(timezone.utc).isoformat(),
-            "total_trials": len(trials),
+            "total_trials": len(df),
+            "skipped_rows": meta["skipped_rows"],
+            "skipped_row_examples": meta["skipped_row_examples"],
+            "skipped_reasons": meta["skipped_reasons"],
         },
         warnings=warnings,
     )
@@ -455,33 +435,35 @@ def _flatten_json_data_column(df: pd.DataFrame, warnings: List[str]) -> pd.DataF
     if "data" not in df.columns:
         return df
 
-    expanded_rows = []
-    for idx, row in df.iterrows():
-        raw = row.get("data", "")
-        if pd.isna(raw) or str(raw).strip() == "":
-            expanded_rows.append(row.to_dict())
-            continue
-
-        try:
-            if isinstance(raw, str):
-                parsed = json.loads(raw)
-            elif isinstance(raw, dict):
-                parsed = raw
-            else:
-                expanded_rows.append(row.to_dict())
-                continue
-
-            new_row = row.to_dict()
-            for k, v in parsed.items():
-                if isinstance(v, (list, dict)):
-                    new_row[f"data_{k}"] = json.dumps(v, ensure_ascii=False)
+    # 只处理 data 列。避免 iterrows 改变其他列的数据类型或覆盖已有 data_* 变量。
+    expanded = RecordColumns()
+    invalid = 0
+    collisions = set()
+    for raw in df["data"]:
+        fields = {}
+        if isinstance(raw, str) and raw.strip():
+            try:
+                raw = DECODER.decode(raw)
+            except (ValueError, RecursionError):
+                invalid += 1
+                raw = None
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                column = f"data_{key}"
+                if column in df.columns:
+                    collisions.add(column)
                 else:
-                    new_row[f"data_{k}"] = v
-            expanded_rows.append(new_row)
-        except (json.JSONDecodeError, TypeError):
-            expanded_rows.append(row.to_dict())
-
-    return pd.DataFrame(expanded_rows)
+                    fields[column] = value
+        elif isinstance(raw, list) or (not pd.isna(raw) and raw != ""):
+            invalid += 1
+        expanded.append(fields)
+    if invalid:
+        warnings.append(f"{invalid} 行 data 字段不是有效的 JSON 对象，已保留原值。")
+    if collisions:
+        warnings.append(f"{len(collisions)} 个展开字段与已有列重名，已保留原列和原始 data。")
+    if not expanded.columns:
+        return df
+    return pd.concat([df, expanded.frame(index=df.index)], axis=1)
 
 
 def _drop_empty_trials(df: pd.DataFrame, warnings: List[str]) -> pd.DataFrame:
@@ -511,7 +493,9 @@ def _normalize_jspsych_columns(df: pd.DataFrame) -> pd.DataFrame:
     for col in df.columns:
         if col in _JSPsych_COLUMN_MAP:
             rename[col] = _JSPsych_COLUMN_MAP[col]
-    return df.rename(columns=rename)
+    normalized = df.rename(columns=rename)
+    check_header(normalized.columns)
+    return normalized
 
 
 def _detect_and_convert_rt(df: pd.DataFrame, warnings: List[str]) -> pd.DataFrame:

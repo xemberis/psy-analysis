@@ -27,20 +27,21 @@ def fisher_z_ci(
     """Fisher z 变换计算相关系数置信区间。
 
     Args:
-        r: 相关系数（-1 < r < 1）。
+        r: 相关系数（-1 ≤ r ≤ 1）。
         n: 样本量（必须 >= 4 才有意义）。
         confidence: 置信水平（默认 0.95）。
 
     Returns:
         (ci_low, ci_high)，r 不可计算时返回 (None, None)。
     """
-    if not np.isfinite(r):
+    if not np.isfinite(r) or abs(r) > 1:
         return (None, None)
     if n < 4:
         return (None, None)
     # 边界：r=±1 时 z 发散，返回与 r 等值的边界
-    r_clip = max(min(r, 0.999999), -0.999999)
-    z = np.arctanh(r_clip)
+    if abs(r) == 1:
+        return (float(r), float(r))
+    z = np.arctanh(r)
     se = 1.0 / np.sqrt(n - 3)
     alpha = 1.0 - confidence
     z_crit = stats.norm.ppf(1 - alpha / 2)

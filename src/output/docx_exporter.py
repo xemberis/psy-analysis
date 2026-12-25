@@ -17,6 +17,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
+from src.visualization.render_session import figure_batch
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ class FigureItem:
     width_cm: float = 12.0
 
 
+@figure_batch()
 def plotly_figs_to_figure_items(
     plotly_specs: List[Tuple[str, "object"]],
     palette: str = "grayscale",
@@ -475,7 +477,7 @@ def _add_title_page(doc, meta: ThesisMeta):
 
 
 def build_thesis_with_custom_cover(
-    cover_template_path: str,
+    cover_template_path: str | io.BytesIO,
     meta: ThesisMeta,
     method_md: str = "",
     result_md: str = "",
@@ -490,7 +492,7 @@ def build_thesis_with_custom_cover(
     然后在末尾拼接：摘要、关键词、方法、结果、表格、图表、答辩附录。
 
     Args:
-        cover_template_path: 用户上传的 .docx 模板路径
+        cover_template_path: 用户上传的 .docx 模板路径或内存中的二进制流
         meta: 摘要/关键词等元信息（标题不再单独渲染——假设模板已含）
         其他参数同 build_thesis_docx
 
@@ -719,11 +721,28 @@ def build_experiment_protocol_docx(design, *, researcher: str = "", date: str = 
     n_subjects = _v("n_subjects", 0)
     n_per_group = _v("n_per_group", 0)
     n_groups = _v("n_groups", 0)
-    sample_text = (
-        f"本实验计划招募 {n_subjects} 名被试"
-        + (f"（{n_groups} 组，每组 {n_per_group} 人）。" if n_groups else "。")
-        + " 样本量基于 G*Power 软件计算（α=.05, power=.80, 预期中等效应量）确定。"
-    )
+    estimate = getattr(design, "power_result", None)
+    if not getattr(design, "power_solved", True) or (estimate is not None and not estimate.solved):
+        reason = getattr(design, "power_failure_reason", "") or getattr(estimate, "failure_reason", "")
+        sample_text = "本次未算出样本量建议，请核对检验设置后重新估算。"
+        if reason:
+            sample_text += f" 原因：{reason}"
+    elif n_subjects <= 0:
+        sample_text = "尚未指定样本量。"
+    elif estimate is None:
+        source = "样本量来自手动填写，未运行自动检验力计算。"
+        if not hasattr(design, "power_result"):
+            source = "未记录样本量的计算依据。"
+        sample_text = f"本实验计划招募 {n_subjects} 名被试。 {source}"
+    else:
+        groups = f"（{n_groups} 组，每组 {n_per_group} 人）" if n_groups > 1 and n_per_group > 0 else ""
+        method = estimate.test_name_zh or estimate.test_type or "统计检验力分析"
+        effect = estimate.effect_size_name or "效应量"
+        sample_text = (
+            f"本实验计划招募 {n_subjects} 名被试{groups}。 "
+            f"样本量依据：{method}；{effect} = {estimate.effect_size:g}；"
+            f"目标检验力 {estimate.power:.0%}；α = {estimate.alpha:g}。"
+        )
     _add_paragraph_with_inline_format(doc, sample_text)
 
     _add_paragraph(doc, "（二）纳入标准", level=2)
@@ -839,6 +858,9 @@ def build_experiment_protocol_docx(design, *, researcher: str = "", date: str = 
     plan_detailed = _v("analysis_plan_detailed", "")
     if plan_detailed:
         _add_paragraph_with_inline_format(doc, plan_detailed)
+    elif isinstance(plan, (list, tuple)):
+        for item in plan:
+            _add_paragraph_with_inline_format(doc, str(item))
     elif plan:
         _add_paragraph_with_inline_format(doc, plan)
     else:
@@ -848,7 +870,11 @@ def build_experiment_protocol_docx(design, *, researcher: str = "", date: str = 
     notes = _v("notes", "")
     if notes:
         _add_paragraph(doc, "（四）补充说明", level=2)
-        _add_paragraph_with_inline_format(doc, notes)
+        if isinstance(notes, (list, tuple)):
+            for item in notes:
+                _add_paragraph_with_inline_format(doc, str(item))
+        else:
+            _add_paragraph_with_inline_format(doc, notes)
 
     # ============ v2.9: 待补充事项清单（≥3 个时显示）============
     if len(placeholders) >= 3:

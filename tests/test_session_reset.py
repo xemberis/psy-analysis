@@ -7,6 +7,8 @@ def test_clear_research_session_removes_cross_project_assets_but_keeps_preferenc
     state = {
         "df": object(),
         "analysis_output": {"p": 0.01},
+        "analysis_pipeline": "contains previous column names",
+        "_pipeline_checkpoint": b"previous summaries",
         "analysis_cards": [{"id": "old"}],
         "paper_bundle": {"sections": {"results": "old"}},
         "uploaded_df": object(),
@@ -14,6 +16,8 @@ def test_clear_research_session_removes_cross_project_assets_but_keeps_preferenc
         "evidence_store": object(),
         "export_allowed": True,
         "figure_collection": ["old-figure"],
+        "_wizard_form_memory": {"docx_title": "previous", "docx_author": "previous"},
+        "qa_mastered_old_item": True,
         "quick_model_id": "deepseek",
         "privacy_accepted": True,
         "onboarding_completed": True,
@@ -28,10 +32,13 @@ def test_clear_research_session_removes_cross_project_assets_but_keeps_preferenc
     assert state["analysis_history"] == []
     for key in (
         "analysis_cards",
+        "analysis_pipeline",
+        "_pipeline_checkpoint",
         "paper_bundle",
         "evidence_store",
         "export_allowed",
         "figure_collection",
+        "_wizard_form_memory",
         "uploaded_df",
         "research_deliverable_bundle",
     ):
@@ -41,6 +48,7 @@ def test_clear_research_session_removes_cross_project_assets_but_keeps_preferenc
     assert state["onboarding_completed"] is True
     assert state["_active_project_id"] == "new-project"
     assert "file_uploader" in state["_pending_widget_resets"]
+    assert "qa_mastered_old_item" in state["_pending_widget_resets"]
     assert "workspace_loader" in state["_pending_widget_resets"]
 
 

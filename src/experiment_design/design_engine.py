@@ -614,7 +614,9 @@ class ExperimentDesignEngine:
         # A′ 调用方识别（报告出口）：哨兵态下 n_subjects/n_per_group 不是数，不能写成 N=0。
         if d.power_solved:
             lines.append(f"**计划样本量：** N = {d.n_subjects}")
-            if d.n_groups > 1:
+            if d.power_result is None:
+                lines.append("**样本量依据：** 手动填写，未运行自动检验力计算。")
+            elif d.n_groups > 1 and d.n_per_group > 0:
                 lines.append(f"**分组：** 共{d.n_groups}组，每组{d.n_per_group}人")
         else:
             lines.append(

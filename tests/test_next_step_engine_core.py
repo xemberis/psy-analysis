@@ -137,10 +137,17 @@ def test_df_only_turns_on_exactly_data_loaded():
 def test_legacy_and_new_df_keys_are_equivalent_and_empty_df_does_not_count():
     assert evaluate_project_state({"df": _DF([1])})["data_loaded"] is True
     assert evaluate_project_state({"uploaded_df": _DF([1])})["data_loaded"] is True
-    # 旧入口优先：uploaded_df 为空表时不再回落到 df（:45-47 的 `if df is None` 语义）
-    assert evaluate_project_state({"uploaded_df": _DF([]), "df": _DF([1, 2])})["data_loaded"] is False
+    # 已初始化的主表优先，防止替换或清空数据后继续显示旧模板状态。
+    assert evaluate_project_state({"uploaded_df": _DF([]), "df": _DF([1, 2])})["data_loaded"] is True
+    assert evaluate_project_state({"uploaded_df": _DF([1]), "df": None})["data_loaded"] is False
     assert evaluate_project_state({"uploaded_df": None, "df": _DF([1, 2])})["data_loaded"] is True
     assert evaluate_project_state({"df": object()})["data_loaded"] is False, "无 __len__ 的对象不算数据"
+
+
+def test_first_failed_analysis_does_not_advance_progress():
+    output = {"errors": [{"severity": "error"}]}
+    assert not evaluate_project_state({"analysis_output": output})["analysis_done"]
+    assert evaluate_project_state({"analysis_output": output, "analysis_history": [{"ok": 1}]})["analysis_done"]
 
 
 # ===========================================================================

@@ -12,7 +12,7 @@ def render_privacy_gate() -> None:
     """首次使用弹出隐私声明；未同意则终止本轮脚本（与原内联块逐字等价）。"""
     if not st.session_state.privacy_accepted:
         with st.container():
-            st.markdown("### 🔒 隐私声明")
+            st.markdown("# 🔒 隐私声明")
             st.markdown("""
             <div class="info-box">
             <p><strong>数据隐私承诺</strong></p>

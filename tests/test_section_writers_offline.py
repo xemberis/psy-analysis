@@ -215,7 +215,7 @@ def test_write_abstract_four_elements_and_marker():
 def test_write_abstract_placeholder_when_sample_missing():
     ctx = PaperContext(topic="ABSTOPIC-MARKER-1ab4")
     text = write_abstract(ctx)
-    assert "XXX名" in text, "participants_n 缺省时应回落到占位串"
+    assert "待补充样本量" in text and "XXX名" not in text
     assert "ABSTOPIC-MARKER-1ab4" in text
 
 
@@ -296,8 +296,8 @@ def test_write_introduction_structure_and_markers():
 def test_write_introduction_gap_fallback_without_control_vars():
     ctx = PaperContext(topic="GAPTOPIC-MARKER-52e9")
     text = write_introduction(ctx)
-    assert "然而，" in text
-    assert "理论框架不够整合" in text, "无控制变量/无中介时应走通用缺口句"
+    assert "待结合原文说明证据缺口" in text
+    assert "理论框架不够整合" not in text, "未提供依据时不得直接声称存在研究缺口"
     assert "GAPTOPIC-MARKER-52e9" in text
 
 
@@ -310,11 +310,11 @@ def test_write_methods_survives_missing_stats():
     text = write_methods(ctx)  # analysis_results 为空 dict：不得抛异常
     assert "## 2 方法" in text
     assert "### 2.4 数据分析策略" in text
-    assert "（1）首先" in text
+    assert "待补充实际使用的分析方法" in text
     assert "（2）" not in text, "无分析结果时数据分析策略不应出现第 2 步"
-    assert "XXX名被试" in text, "participants_n=0 应走占位分支"
+    assert "待补充招募人数" in text, "participants_n=0 应走占位分支"
     assert "量表信息待补充" in text, "materials 为空应走待补充分支"
-    assert "METH-MARKER-84d1" in text or "（具体信息待补充" in text
+    assert "已获得伦理审批" not in text and "待核对伦理审查" in text
 
 
 def test_write_methods_materials_and_procedure_markers():
@@ -334,7 +334,7 @@ def test_write_methods_materials_and_procedure_markers():
     assert "PROC-MARKER-90de" in text
     assert "ETHICS-MARKER-5bff" in text
     assert "200名被试" in text
-    assert "（2）使用层次回归分析" in text, "analysis_results 的 key 决定策略步骤"
+    assert "regression_analysis 缺少结果" in text and "使用层次回归分析" not in text
 
 
 # ===========================================================================

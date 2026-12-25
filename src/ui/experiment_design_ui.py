@@ -1,5 +1,8 @@
 """实验设计 UI — 从 app.py 拆分出的独立模块"""
 
+import hashlib
+import inspect
+import json
 import logging
 import sys
 import os
@@ -16,6 +19,12 @@ from src.experiment_design import (
 
 logger = logging.getLogger(__name__)
 
+_EFFECT_LABELS = {
+    "中（medium, d=0.5）": "中等效应",
+    "小（small, d=0.2）": "小效应",
+    "大（large, d=0.8）": "大效应",
+}
+
 
 def render_experiment_design_ui():
     """渲染实验设计界面"""
@@ -25,28 +34,15 @@ def render_experiment_design_ui():
     eng = st.session_state.experiment_engine
 
     st.title("🧪 实验设计")
-    st.caption("输入研究方向 → 智能推荐设计模板 → 统计检验力分析 → 生成完整方案")
+    st.caption("先明确研究问题和样本量假设，再生成可核对的实验方案。默认使用本地模板，不调用 AI。")
 
     with st.sidebar:
         st.divider()
-        st.header("💡 设计指南")
-        st.markdown("""
-        **支持的设计类型：**
-        - 单因素被试间/被试内设计
-        - 多因素因素设计
-        - 混合实验设计
-        - 问卷调查研究
-        - 情绪诱发实验
-        - 干预研究（前测-后测）
-        - 启动实验 / IAT
-
-        **如何使用：**
-        1. 输入您的研究方向和目标人群
-        2. 可选择指定设计类型偏好
-        3. 系统自动推荐最合适的设计模板
-        4. 进行统计检验力分析，确定样本量
-        5. 生成包含完整程序的实验方案
-        """)
+        with st.expander("💡 实验设计指南"):
+            st.markdown(
+                "支持被试间、被试内、混合、问卷与干预设计。"
+                "先填研究问题、核对样本量假设，再生成方案。正式研究前请结合文献和预实验复核。"
+            )
 
         st.divider()
         if st.button("🔄 重置设计", width="stretch"):
@@ -54,7 +50,7 @@ def render_experiment_design_ui():
             st.rerun()
 
     # -- 主界面 --
-    col_e1, col_e2 = st.columns([3, 1])
+    col_e1, col_e2 = st.columns([1.65, 1])
     # 前向传递：从向导预填充
     _prefill_topic = st.session_state.pop("_prefill_exp_topic", "")
     _prefill_ivs = st.session_state.pop("_prefill_exp_ivs", "")
@@ -74,6 +70,7 @@ def render_experiment_design_ui():
             _design_hint_default = 0
 
     with col_e1:
+        st.markdown("#### 01 · 研究问题")
         exp_topic = st.text_area(
             "请输入您想研究的方向或论题：",
             value=_prefill_topic,
@@ -92,7 +89,7 @@ def render_experiment_design_ui():
         )
 
     with col_e2:
-        st.markdown("<br>", unsafe_allow_html=True)
+        st.markdown("#### 02 · 样本量假设")
 
         exp_design_hint = st.selectbox(
             "设计类型偏好",
@@ -102,17 +99,13 @@ def render_experiment_design_ui():
         )
         exp_effect = st.selectbox(
             "预期效应量",
-            ["中（medium, d=0.5）", "小（small, d=0.2）", "大（large, d=0.8）"],
+            list(_EFFECT_LABELS),
+            format_func=_EFFECT_LABELS.__getitem__,
             key="exp_effect",
+            help="这里选择效应大小档位。实际使用的效应量指标和值取决于所选模板，在结果中核对。",
         )
         exp_power = st.slider("目标统计检验力", 0.50, 0.99, 0.80, 0.05, key="exp_power")
-        use_llm_enhance = st.checkbox(
-            "🤖 使用LLM增强设计",
-            value=False,
-            key="exp_use_llm_enhance",
-            help="启用后，系统将调用大语言模型对实验设计进行深度增强（生成更丰富的背景、假设、程序等）。需要配置API密钥。",
-        )
-        design_btn_exp = st.button("🔬 设计实验", type="primary", width="stretch")
+        st.caption("效应量是规划假设，不是研究发现。可用先前研究或预实验结果校准。")
 
     # 高级选项
     with st.expander("⚙ 高级选项"):
@@ -138,6 +131,22 @@ def render_experiment_design_ui():
             )
             exp_include_budget = st.checkbox("包含预算估算", value=False, key="exp_budget")
 
+    with st.expander("可选：用 AI 补充方案"):
+        use_llm_enhance = st.checkbox(
+            "🤖 使用LLM增强设计",
+            value=False,
+            key="exp_use_llm_enhance",
+            help="可补写背景、假设和程序。不启用则使用本地模板。",
+        )
+        st.caption("启用且选择远程模型后，研究主题、人群与变量描述会发送给该模型。")
+    design_btn_exp = st.button("🔬 设计实验", type="primary")
+
+    draft_values = (
+        exp_topic.strip(), exp_population.strip(), exp_design_hint, exp_effect,
+        exp_power, exp_ivs.strip(), exp_dvs.strip(), int(exp_n_hint), exp_include_budget,
+    )
+    draft_signature = hashlib.sha256(json.dumps(draft_values, ensure_ascii=True).encode()).hexdigest()
+
     # ── LLM 增强 pending 状态 ──
     pending = st.session_state.get("_exp_design_pending")
     if pending is not None:
@@ -159,6 +168,7 @@ def render_experiment_design_ui():
             st.session_state.pop("_exp_design_pending", None)
             try:
                 llm_result = future.result()
+                st.session_state.pop("_exp_protocol_origin", None)
                 _apply_llm_enhancement(eng, llm_result)
                 st.success("LLM 增强完成！")
             except CancelledLLMError:
@@ -188,14 +198,17 @@ def render_experiment_design_ui():
                     effect_size_expected=effect_map[exp_effect],
                     include_budget=exp_include_budget,
                 )
+                st.session_state["_exp_applied_draft"] = (id(design), draft_signature)
                 st.success("实验方案设计完成！")
                 st.balloons()
             except Exception as e:
                 st.error(f"设计失败：{e}")
 
-        # LLM 增强（v4.6: 单轨化，从顶部「🤖 AI 模型」激活的预设读）
-        from src.llm_gateway.active_config import get_active_llm_config as _gac_exp
-        _exp_cfg = _gac_exp()
+        # Local design needs neither provider config nor a cloud call.
+        _exp_cfg = None
+        if use_llm_enhance:
+            from src.llm_gateway.active_config import get_active_llm_config as _gac_exp
+            _exp_cfg = _gac_exp()
         if use_llm_enhance and _exp_cfg:
             async_result = design_experiment_llm_async(
                 topic=exp_topic.strip(),
@@ -217,7 +230,7 @@ def render_experiment_design_ui():
             st.rerun()
         elif use_llm_enhance and not _exp_cfg:
             st.warning(
-                "未激活 AI 模型，无法使用 LLM 增强。请在侧栏顶部「🤖 AI 模型」选一个预设；"
+                "未激活 AI 模型，无法使用 LLM 增强。请在侧栏「设置 · 状态 → AI 模型」选一个预设；"
                 r"密钥配在 `D:\code\.env.local`。"
             )
 
@@ -227,21 +240,48 @@ def render_experiment_design_ui():
     # 展示设计方案
     if eng.design is not None:
         d = eng.design
+        estimate = d.power_result
+        unsolved = not d.power_solved or (estimate is not None and not estimate.solved)
+        sample_display = "未算出" if unsolved else f"N = {d.n_subjects}"
 
         st.divider()
+        st.markdown("#### 03 · 上次生成的方案")
+        applied_draft = st.session_state.get("_exp_applied_draft")
+        draft_changed = (
+            applied_draft is not None and applied_draft[0] == id(d)
+            and applied_draft[1] != draft_signature
+        )
+        if draft_changed:
+            st.warning("上方设置已修改；下方仍是上次生成的方案。点击「设计实验」后才会更新。")
         st.subheader(f"📋 {d.title}")
 
         # 概览
         col_ov1, col_ov2, col_ov3, col_ov4 = st.columns(4)
         col_ov1.metric("设计类型", d.design_type_zh)
         col_ov2.metric("模板", d.template_name)
-        col_ov3.metric("样本量", f"N = {d.n_subjects}")
+        col_ov3.metric("样本量", sample_display)
         col_ov4.metric("预计时长", f"{d.procedure.total_duration_min}分钟" if d.procedure else "待定")
 
+        if unsolved:
+            st.warning("本次未能算出样本量建议。请在「被试与效力」查看原因；不要把未求解当作 0 人。")
+        elif estimate is None:
+            st.info("样本量来自手动填写的总人数，未运行自动检验力计算。")
+        else:
+            st.info(
+                f"样本量依据：{estimate.test_name_zh} · {estimate.effect_size_name} = {estimate.effect_size:g}"
+                f" · 目标检验力 {estimate.power:.0%} · α = {estimate.alpha:g}。"
+            )
+
         # 标签页展示详细内容
-        det1, det2, det3, det4, det5 = st.tabs([
+        tab_labels = [
             "📖 研究框架", "👥 被试与效力", "🔬 实验程序", "📊 分析计划", "📄 完整报告"
-        ])
+        ]
+        # Older supported Streamlit releases do not have stateful tabs.
+        tab_options = (
+            {"key": "exp_details_tab", "on_change": "rerun"}
+            if "on_change" in inspect.signature(st.tabs).parameters else {}
+        )
+        det1, det2, det3, det4, det5 = st.tabs(tab_labels, **tab_options)
 
         with det1:
             st.markdown("### 研究背景与目的")
@@ -283,8 +323,11 @@ def render_experiment_design_ui():
                     st.markdown(f"- ❌ {c}")
 
             st.markdown(f"### 样本量")
-            st.markdown(f"**总样本量：N = {d.n_subjects}**")
-            if d.n_groups > 1:
+            if unsolved:
+                st.markdown("**总样本量：未算出。**")
+            else:
+                st.markdown(f"**总样本量：N = {d.n_subjects}**")
+            if d.n_groups > 1 and estimate is not None and not unsolved:
                 st.markdown(f"**分组：** {d.n_groups}组，每组{d.n_per_group}人")
 
             if d.power_result:
@@ -391,19 +434,29 @@ def render_experiment_design_ui():
             except Exception as exc:
                 logger.debug("render_experiment_design_ui: 静默回退 %s", exc)
 
-            if st.button("📄 生成实验程序文档", type="primary",
+            export_origin = st.session_state.get("_exp_protocol_origin")
+            if draft_changed:
+                st.caption("请先按最新设置重新设计实验，再生成 Word。")
+            if st.button("📄 生成实验程序文档", type="primary", disabled=draft_changed,
                          width="stretch", key="exp_protocol_gen"):
                 try:
                     from src.output.docx_exporter import build_experiment_protocol_docx
                     with st.spinner("正在生成 Word 文档..."):
                         docx_bytes = build_experiment_protocol_docx(d, researcher=researcher)
-                    st.session_state["_exp_protocol_docx"] = docx_bytes
                     from src.utils.export_naming import export_filename
-                    st.session_state["_exp_protocol_filename"] = export_filename("实验设计", "docx", title=title_safe)
+                    filename = export_filename("实验设计", "docx", title=title_safe)
+                    st.session_state["_exp_protocol_docx"] = docx_bytes
+                    st.session_state["_exp_protocol_filename"] = filename
+                    export_origin = (d, researcher)
+                    st.session_state["_exp_protocol_origin"] = export_origin
                 except Exception as e:
                     st.error(f"生成失败：{e}")
 
-            if st.session_state.get("_exp_protocol_docx"):
+            if (
+                export_origin is not None and export_origin[0] is d
+                and export_origin[1] == researcher and not draft_changed
+                and st.session_state.get("_exp_protocol_docx")
+            ):
                 st.download_button(
                     "⬇ 下载实验程序文档（Word）",
                     data=st.session_state["_exp_protocol_docx"],

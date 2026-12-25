@@ -1,15 +1,15 @@
 """工作区序列化与恢复工具：将 session_state 关键数据持久化为 JSON"""
 from __future__ import annotations
 
-import json
-import base64
-import io
 import logging
+import math
 from datetime import datetime
 from typing import Dict, Any, Optional, TYPE_CHECKING
 
 import pandas as pd
 import streamlit as st
+
+from src.utils.workspace_frame import pack_frame, unpack_frame
 
 logger = logging.getLogger(__name__)
 
@@ -150,10 +150,22 @@ def _serialize_plan(plan: Any) -> Optional[Dict]:
             "blocks": plan.blocks,
             "test_value": plan.test_value,
             "confidence_level": plan.confidence_level,
+            "missing_strategy": plan.missing_strategy,
             "raw_request": plan.raw_request,
             "parsed_keywords": plan.parsed_keywords,
             "ambiguity_score": plan.ambiguity_score,
             "suggested_followups": plan.suggested_followups,
+            "factor_structure": plan.factor_structure,
+            "time1_col": plan.time1_col,
+            "time2_col": plan.time2_col,
+            "rater_cols": plan.rater_cols,
+            "rater1_col": plan.rater1_col,
+            "rater2_col": plan.rater2_col,
+            "icc_type": plan.icc_type,
+            "kappa_weights": plan.kappa_weights,
+            "criterion_col": plan.criterion_col,
+            "criterion_kind": plan.criterion_kind,
+            "structural_paths": plan.structural_paths,
             # s1025-03 工单-2：域声明随工作区往返（r6 决议#21）；JSON 面存 [lo, hi] 列表
             "item_ranges": (
                 {k: [v[0], v[1]] for k, v in plan.item_ranges.items()}
@@ -173,6 +185,29 @@ def _deserialize_plan(data: Dict) -> Any:
     t = data.get("__type__")
     if t == "AnalysisPlan":
         from src.parser.intent_resolver import AnalysisPlan
+        for name in ("dependent_vars", "independent_vars", "covariates", "scale_items",
+                     "parsed_keywords", "suggested_followups", "rater_cols"):
+            values = data.get(name, [])
+            if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+                raise ValueError("快照分析变量格式无效")
+        for name in ("test_type", "raw_request", "missing_strategy"):
+            if not isinstance(data.get(name, ""), str):
+                raise ValueError("快照分析计划格式无效")
+        for name in ("confidence_level", "ambiguity_score"):
+            value = data.get(name, 0)
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError("快照分析设置格式无效")
+        if not 0 < data.get("confidence_level", 0.95) < 1:
+            raise ValueError("快照置信水平无效")
+        ranges = data.get("item_ranges")
+        if ranges is not None and (
+            not isinstance(ranges, dict) or any(
+                not isinstance(key, str) or not isinstance(bounds, (tuple, list)) or len(bounds) != 2
+                or any(type(x) not in (int, float) or not math.isfinite(x) for x in bounds)
+                or bounds[0] > bounds[1] for key, bounds in ranges.items()
+            )
+        ):
+            raise ValueError("快照题项取值范围无效")
         return AnalysisPlan(
             test_type=data.get("test_type", "descriptive"),
             dependent_vars=data.get("dependent_vars", []),
@@ -183,19 +218,25 @@ def _deserialize_plan(data: Dict) -> Any:
             blocks=data.get("blocks", []),
             test_value=data.get("test_value"),
             confidence_level=data.get("confidence_level", 0.95),
+            missing_strategy=data.get("missing_strategy", "listwise"),
             raw_request=data.get("raw_request", ""),
             parsed_keywords=data.get("parsed_keywords", []),
             ambiguity_score=data.get("ambiguity_score", 0.0),
             suggested_followups=data.get("suggested_followups", []),
+            factor_structure=data.get("factor_structure"),
+            time1_col=data.get("time1_col"),
+            time2_col=data.get("time2_col"),
+            rater_cols=data.get("rater_cols", []),
+            rater1_col=data.get("rater1_col"),
+            rater2_col=data.get("rater2_col"),
+            icc_type=data.get("icc_type", "ICC2"),
+            kappa_weights=data.get("kappa_weights"),
+            criterion_col=data.get("criterion_col"),
+            criterion_kind=data.get("criterion_kind", "concurrent"),
+            structural_paths=data.get("structural_paths"),
             # s1025-03 工单-2：JSON 往返把 tuple 变 list，载入侧转回 (lo, hi)；
             # 旧工作区文件无该键 ⇒ None＝零行为变更
-            item_ranges=(
-                {
-                    k: (float(v[0]), float(v[1]))
-                    for k, v in (data.get("item_ranges") or {}).items()
-                }
-                or None
-            ),
+            item_ranges={k: tuple(v) for k, v in ranges.items()} if ranges else None,
         )
     if t == "dict":
         return data.get("data", {})
@@ -208,13 +249,17 @@ def _serialize_analysis_output(ao: Dict) -> Dict:
         return None
     out = {}
     # 保留纯文本/数值字段
-    for k in ["test_type", "test_name_zh", "p_value", "effect_size", "ci_lower", "ci_upper"]:
+    for k in ["test_type", "test_name_zh", "p_value", "effect_size", "ci_lower", "ci_upper",
+              "snapshot_id", "missing_strategy"]:
         if k in ao:
             v = ao[k]
             if isinstance(v, (str, int, float, bool, type(None))):
                 out[k] = v
             else:
                 out[k] = str(v)
+    # 只保留分析当时的汇总记录，不从恢复时的数据重新估算。
+    if isinstance(ao.get("missing_meta"), dict):
+        out["missing_meta"] = ao["missing_meta"]
     # 保留 errors/warnings
     for k in ["errors", "warnings"]:
         if k in ao:
@@ -227,21 +272,43 @@ def _serialize_analysis_output(ao: Dict) -> Dict:
     assumptions = ao.get("assumptions")
     if isinstance(assumptions, dict):
         out["assumptions"] = assumptions
+    if ao.get("result") is not None or ao.get("_saved_tables"):
+        from src.output.result_tables import pack_result_tables
+        out["result_tables"] = pack_result_tables(ao)
     return out if out else None
 
 
 def _deserialize_analysis_output(data: Dict) -> Dict:
     """反序列化 analysis_output，将 DataFrame 字符串还原为对象"""
     if not isinstance(data, dict):
-        return {}
-    out = dict(data)
+        raise ValueError("快照分析结果格式无效")
+    errors = data.get("errors", [])
+    if not isinstance(errors, list) or any(
+        not isinstance(e, dict) or not isinstance(e.get("severity"), str)
+        or not isinstance(e.get("message"), str) for e in errors
+    ):
+        raise ValueError("快照错误记录格式无效")
+    if data.get("missing_meta") is not None and not isinstance(data["missing_meta"], dict):
+        raise ValueError("快照缺失处理记录格式无效")
+    out = {k: data[k] for k in (
+        "test_type", "test_name_zh", "p_value", "effect_size", "ci_lower", "ci_upper",
+        "snapshot_id", "missing_strategy", "missing_meta", "errors", "warnings",
+        "assumptions", "descriptive",
+    ) if k in data}
+    out["_workspace_summary"] = True
+    if "result_tables" in data:
+        from src.output.result_tables import unpack_result_tables
+        out["_saved_tables"] = unpack_result_tables(data["result_tables"])
     desc = out.get("descriptive")
     if isinstance(desc, dict) and desc.get("__type__") == "dataframe":
         out["descriptive"] = pd.DataFrame(desc["data"])
     return out
 
 
-def build_workspace_snapshot() -> Dict[str, Any]:
+_WIZARD_SHARED_KEYS = frozenset({"df", "inspector", "plan", "analysis_output"})
+
+
+def build_workspace_snapshot(*, include_figures=True) -> Dict[str, Any]:
     """从当前 session_state 构建可序列化的工作区快照"""
     ws = {}
 
@@ -249,10 +316,9 @@ def build_workspace_snapshot() -> Dict[str, Any]:
     df = st.session_state.get("df")
     inspector = st.session_state.get("inspector")
     if df is not None and hasattr(df, "to_csv"):
-        # 使用 base64 编码 CSV，保留原始类型
-        buf = io.StringIO()
-        df.to_csv(buf, index=False, encoding="utf-8")
-        ws["df_b64"] = base64.b64encode(buf.getvalue().encode("utf-8")).decode("ascii")
+        ws["df_b64"], schema = pack_frame(df)
+        if schema is not None:
+            ws["df_schema"] = schema
         # s930-01（q927-28 遗留·写侧补法①）：df 落快照即成对——「df 有、inspector 尚未跑」
         # 的正常中间态会产出 df-only 快照文件（s922-108 已证），此处当场补跑 inspect_dataframe
         # 并回填 session，切断 df-only 繁殖链；检查失败维持 df-only（恢复侧 s927-28 案 a 有整组拦截）。
@@ -264,10 +330,6 @@ def build_workspace_snapshot() -> Dict[str, Any]:
                 st.session_state["inspector"] = ws["inspector"]
             except Exception:
                 pass
-        # s930-01（q927-28 遗留·写侧补法①）：df 落快照即成对——「df 有、inspector 尚未跑」
-        # 的正常中间态会产出 df-only 快照文件（s922-108 已证），此处当场补跑 inspect_dataframe
-        # 并回填 session，切断 df-only 繁殖链；检查失败维持 df-only（恢复侧 s927-28 案 a 有整组拦截）。
-
     for k in ["meta", "inspector", "file_name", "analysis_history"]:
         v = st.session_state.get(k)
         if v is not None:
@@ -291,7 +353,10 @@ def build_workspace_snapshot() -> Dict[str, Any]:
         # 过滤掉不可序列化的对象
         clean_wd = {}
         for wk, wv in wiz_data.items():
-            if isinstance(wv, (str, int, float, bool, type(None), list, dict)):
+            if wk in _WIZARD_SHARED_KEYS and wv is not None and wv is st.session_state.get(wk):
+                # 主表有类型、校验和及缺失位置。避免再次保存为无类型记录和原始分析对象。
+                clean_wd[wk] = {"__type__": "workspace_ref"}
+            elif isinstance(wv, (str, int, float, bool, type(None), list, dict)):
                 clean_wd[wk] = wv
             elif hasattr(wv, "to_dict"):
                 clean_wd[wk] = {"__type__": "dataframe", "data": wv.to_dict(orient="records")}
@@ -322,11 +387,8 @@ def build_workspace_snapshot() -> Dict[str, Any]:
 
     pe = st.session_state.get("paper_engine")
     if pe is not None:
-        ws["paper_engine_state"] = {
-            "topic": pe.state.topic,
-            "hypotheses": pe.state.hypotheses,
-            "participants_n": pe.state.participants_n,
-        }
+        from src.paper_writer.workspace_io import paper_snapshot
+        ws["paper_engine_state"] = paper_snapshot(pe)
 
     # 用户设置（v4.4: llm_* 字段已移除，仅保留 app_mode；老项目读到 llm_* 会被忽略）
     for k in ["app_mode", "quick_model_id"]:
@@ -335,13 +397,11 @@ def build_workspace_snapshot() -> Dict[str, Any]:
             ws[k] = v
 
     # v2.9: 图表收藏夹
-    try:
+    if include_figures and st.session_state.get("figure_collection") is not None:
         from src.utils.figure_collection import FigureCollection, SESSION_KEY
         coll = st.session_state.get(SESSION_KEY)
         if isinstance(coll, FigureCollection):
             ws["figure_collection"] = coll.to_serializable()
-    except Exception:
-        pass
 
     # v2.9: 答辩问答掌握状态（map: question_text → bool）
     mastery = st.session_state.get("defense_qa_mastered")
@@ -397,6 +457,7 @@ def build_workspace_snapshot() -> Dict[str, Any]:
             "funnel_history": list(upstream.get("funnel_history") or []),
             "advanced_meta": dict(upstream.get("advanced_meta") or {}),
             "asked_themes": list(upstream.get("asked_themes") or []),
+            "last_position": get_last_position(st.session_state) or dict(_DEFAULT_UPSTREAM_STATE["last_position"]),
         }
 
     # v3.4: 文献综述工作台状态
@@ -482,57 +543,41 @@ def _migrate_v2_9_to_v3_2(data: Dict[str, Any]) -> Dict[str, Any]:
     return data
 
 
+def _migrate_v1_defaults(data):
+    data.setdefault("experiment_design", None)
+    data.setdefault("paper_engine_state", None)
+    return data
+
+
+def _migrate_v2_5_wizard(data):
+    if "wizard_data" in data:
+        data.setdefault("undergrad_wizard_data", data.pop("wizard_data"))
+    else:
+        data.setdefault("undergrad_wizard_data", {})
+    return data
+
+
+def _migrate_v2_5_pipeline(data):
+    data.setdefault("pipeline_config", None)
+    return data
+
+
+def _migrate_v2_6_collections(data):
+    data.setdefault("figure_collection", [])
+    data.setdefault("defense_qa_mastered", {})
+    data.setdefault("download_history", [])
+    return data
+
+
+# 每个迁移步骤必须返回完整项目。setdefault 返回的是字段本身，非空时不能作为迁移结果。
+# 同一数据格式的连续版本只在最后一个版本处注册迁移，避免对旧项目执行多遍。
 MIGRATIONS: Dict[str, list] = {
-    "workspace_v1": [
-        # v1 → v2: 添加实验设计和论文引擎状态占位
-        lambda data: data.setdefault("experiment_design", None) or data,
-        lambda data: data.setdefault("paper_engine_state", None) or data,
-    ],
-    "v2.5": [
-        # v2.5 → v2.6: 若旧版缺少新字段 pipeline_config，填充默认值 None
-        lambda data: data.setdefault("pipeline_config", None) or data,
-        # 重命名字段路径: old_field → new_field (示例)
-        lambda data: data.update({"undergrad_wizard_data": data.pop("wizard_data", data.get("undergrad_wizard_data", {}))}) or data,
-    ],
-    "v2.5.1": [
-        # v2.5.1 → v2.6: 补充 pipeline_config 默认值
-        lambda data: data.setdefault("pipeline_config", None) or data,
-    ],
-    "v2.6": [
-        # v2.6 → v2.9: 初始化空的图表收藏夹、空的答辩掌握状态、空的下载历史
-        lambda data: data.setdefault("figure_collection", []) or data,
-        lambda data: data.setdefault("defense_qa_mastered", {}) or data,
-        lambda data: data.setdefault("download_history", []) or data,
-    ],
-    "v2.7": [
-        lambda data: data.setdefault("figure_collection", []) or data,
-        lambda data: data.setdefault("defense_qa_mastered", {}) or data,
-        lambda data: data.setdefault("download_history", []) or data,
-    ],
-    "v2.8": [
-        lambda data: data.setdefault("figure_collection", []) or data,
-        lambda data: data.setdefault("defense_qa_mastered", {}) or data,
-        lambda data: data.setdefault("download_history", []) or data,
-    ],
-    "v2.9": [
-        # v2.9 → v3.2: 添加 upstream_state（v3.0/v3.1 未变更 schema，沿用此迁移）
-        _migrate_v2_9_to_v3_2,
-        # v3.2 → v3.4: 顺带补 literature_review_state
-        _migrate_v3_2_to_v3_4,
-    ],
-    "v3.2": [
-        # v3.2 → v3.4: 添加 literature_review_state（v3.3 未变 schema，沿用此迁移）
-        _migrate_v3_2_to_v3_4,
-    ],
-    "v3.3": [
-        # v3.3 → v3.4: 添加 literature_review_state（向前兼容标签）
-        _migrate_v3_2_to_v3_4,
-    ],
-    "v3.4": [
-        # v3.4 → v3.5: 无字段变更（仅新增 WorkspaceState 视图，不动底层结构）
-        # 占位 lambda 确保版本号被推进
-        lambda data: data,
-    ],
+    "workspace_v1": [_migrate_v1_defaults],
+    "v2.5": [_migrate_v2_5_wizard],
+    "v2.5.1": [_migrate_v2_5_pipeline],
+    "v2.8": [_migrate_v2_6_collections],
+    "v3.1": [_migrate_v2_9_to_v3_2],
+    "v3.3": [_migrate_v3_2_to_v3_4],
 }
 
 
@@ -552,6 +597,8 @@ def _migrate_workspace(data: Dict[str, Any]) -> Dict[str, Any]:
 
     if schema == CURRENT_SCHEMA:
         return data
+    if not isinstance(schema, str):
+        raise ValueError("工作区文件版本格式无效。")
 
     # 检查是否为未来版本（版本号高于当前系统）
     schema_parts = schema.lstrip("v").split(".")
@@ -567,17 +614,16 @@ def _migrate_workspace(data: Dict[str, Any]) -> Dict[str, Any]:
     except (ValueError, TypeError):
         pass
 
-    # 按顺序执行迁移链
+    # 迁移步骤只更改顶层键，保留调用方的源快照，避免失败时留下半迁移状态。
+    data = dict(data)
     migration_chain = _build_migration_chain(schema, CURRENT_SCHEMA)
     for migrate_fn in migration_chain:
         try:
             data = migrate_fn(data)
-        except Exception:
-            pass
-
-    if not isinstance(data, dict):
-        # s1007-21 隐患①防御：某 migrate_fn 把载荷改成了非 dict（实测 str）——拒绝并报可读错误
-        raise ValueError(f"工作区迁移产生非 dict 载荷（实为 {type(data).__name__}），已拒绝加载。")
+        except (TypeError, ValueError, KeyError, IndexError, AttributeError) as exc:
+            raise ValueError("旧版项目迁移失败，请核对原始备份。") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"工作区迁移产生非 dict 载荷（实为 {type(data).__name__}），已拒绝加载。")
     data["_schema"] = CURRENT_SCHEMA
     data["_migrated_from"] = schema
     return data
@@ -597,6 +643,8 @@ def _build_migration_chain(from_schema: str, to_schema: str) -> list:
         "v2.7",
         "v2.8",
         "v2.9",
+        "v3.0",
+        "v3.1",
         "v3.2",
         "v3.3",
         "v3.4",
@@ -605,6 +653,8 @@ def _build_migration_chain(from_schema: str, to_schema: str) -> list:
     chain = []
     started = False
     for key in VERSION_ORDER:
+        if key == to_schema:
+            break
         if key == from_schema:
             started = True
         if started:
@@ -632,13 +682,62 @@ def missing_df_partner_keys(loaded: Dict[str, Any]) -> tuple:
     return tuple(k for k in DF_PARTNER_KEYS if loaded.get(k) is None)
 
 
-def restore_workspace(loaded: Dict[str, Any]) -> int:
+def prepare_workspace(loaded: Dict[str, Any]) -> dict:
+    """重建到临时映射。项目切换或导入失败时不污染正在使用的会话。"""
+    if not isinstance(loaded, dict) or not any(
+        key in loaded for key in ("_schema", "df_b64", "file_name", "analysis_history", "upstream_state")
+    ):
+        raise ValueError("没有识别到项目快照，请选择从工作区导出的 JSON 或 ZIP 文件。")
+    # 只有未提供列信息的旧文件可沿用 CSV 自动推断。显式 null 会把 "01" 与 "1" 合并。
+    if "df_schema" in loaded and not isinstance(loaded["df_schema"], dict):
+        raise ValueError("快照数据不完整或无法读取，当前项目未变更。")
+    staged = {}
+    try:
+        restore_workspace(dict(loaded), destination=staged)
+    except (TypeError, KeyError, AttributeError, IndexError, OverflowError) as exc:
+        raise ValueError("快照字段不完整或格式不正确，当前项目未变更。") from exc
+    if ("df_b64" in loaded or "df_schema" in loaded) and "df" not in staged:
+        raise ValueError("快照数据不完整或无法读取，当前项目未变更。")
+    if "analysis_history" in staged and not isinstance(staged["analysis_history"], list):
+        raise ValueError("快照分析历史格式无效。")
+    for entry in staged.get("analysis_history", []):
+        if isinstance(entry, dict) and "dv" in entry:
+            if not isinstance(entry["dv"], list) or any(not isinstance(v, str) for v in entry["dv"]):
+                raise ValueError("快照分析历史变量格式无效。")
+    if "df" in staged:
+        frame, info = staged["df"], staged["inspector"]
+        if not isinstance(staged["meta"], dict) or not isinstance(staged["file_name"], str):
+            raise ValueError("快照数据来源格式无效。")
+        schema = loaded.get("df_schema") or {}
+        fallback = sum(bool(t.get("text_fallback")) for t in schema.get("types", []))
+        if fallback:
+            staged["_workspace_column_notice"] = (
+                f"已按文本读取 {fallback} 列混合或特殊类型数据。请在变量列表中核对后再分析。"
+            )
+        # 类型和列名相同的两份表也可能有不同的分组、缺失数与均值。恢复时只从本表重建一次。
+        from src.data.inspector import inspect_dataframe
+        staged["meta"] = {**staged["meta"], "row_count": len(frame), "col_count": len(frame.columns)}
+        staged["inspector"] = inspect_dataframe(frame)
+        wizard = staged.get("undergrad_wizard_data")
+        if isinstance(wizard, dict) and "inspector" in wizard and (
+            wizard["inspector"] is info or wizard.get("df") is frame
+        ):
+            wizard["inspector"] = staged["inspector"]
+    if "undergrad_step" in staged and (
+        type(staged["undergrad_step"]) is not int or not 0 <= staged["undergrad_step"] <= 7
+    ):
+        raise ValueError("快照向导步骤无效。")
+    return staged
+
+
+def restore_workspace(loaded: Dict[str, Any], *, destination=None) -> int:
     """从已加载的字典恢复 session_state，返回恢复的数据项数。
 
     s927-28 案 a：`df` 只在**四键（meta/inspector/file_name/analysis_history）齐备且非 None**
     时才写回 session_state；不齐备则整组不写并记一条 warning（宁可不给数据，
     也不给「df 有、兄弟键 None」这种下游测不出来的半成品现场）。
     """
+    target = st.session_state if destination is None else destination
     restored = 0
 
     # 迁移（可能抛出未来版本错误）
@@ -648,8 +747,8 @@ def restore_workspace(loaded: Dict[str, Any]) -> int:
     if loaded.get("_migrated_from"):
         from_version = loaded["_migrated_from"]
         # 记录到 session_state，UI 层可读取并显示
-        st.session_state.setdefault("_workspace_migration_info", {})
-        st.session_state["_workspace_migration_info"] = {
+        target.setdefault("_workspace_migration_info", {})
+        target["_workspace_migration_info"] = {
             "from_version": from_version,
             "to_version": CURRENT_SCHEMA,
         }
@@ -657,6 +756,7 @@ def restore_workspace(loaded: Dict[str, Any]) -> int:
     # DataFrame
     # s927-28 案 a（普查档结论 4 的收口第一步）：四键不齐 ⇒ 连 df 一起不写。
     df_b64 = loaded.get("df_b64")
+    restored_df = False
     if df_b64:
         _partner_gaps = missing_df_partner_keys(loaded)
         if _partner_gaps:
@@ -666,11 +766,11 @@ def restore_workspace(loaded: Dict[str, Any]) -> int:
             )
         else:
             try:
-                csv_bytes = base64.b64decode(df_b64)
-                st.session_state.df = pd.read_csv(io.BytesIO(csv_bytes))
+                target["df"] = unpack_frame(df_b64, loaded.get("df_schema"))
+                restored_df = True
                 restored += 1
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("工作区数据恢复失败（%s），已跳过数据。", type(exc).__name__)
 
     # 简单字段
     # v4.4: llm_provider / llm_model / llm_temperature 已从 session_state 移除；
@@ -679,37 +779,56 @@ def restore_workspace(loaded: Dict[str, Any]) -> int:
               "undergrad_mode", "undergrad_path", "undergrad_step",
               "app_mode", "quick_model_id"]:
         if k in loaded:
-            st.session_state[k] = loaded[k]
+            target[k] = loaded[k]
             restored += 1
 
     # 向导数据
     wd = loaded.get("undergrad_wizard_data")
+    wizard_refs = set()
     if isinstance(wd, dict):
         clean_wd = {}
         for wk, wv in wd.items():
-            if isinstance(wv, dict) and wv.get("__type__") == "dataframe":
+            if isinstance(wv, dict) and wv.get("__type__") == "workspace_ref":
+                if wk in _WIZARD_SHARED_KEYS:
+                    wizard_refs.add(wk)
+            elif isinstance(wv, dict) and wv.get("__type__") == "dataframe":
                 clean_wd[wk] = pd.DataFrame(wv["data"])
             else:
                 clean_wd[wk] = wv
-        st.session_state.undergrad_wizard_data = clean_wd
+        target["undergrad_wizard_data"] = clean_wd
         restored += 1
 
     # 分析计划
     plan_data = loaded.get("plan")
     if plan_data is not None:
-        st.session_state.plan = _deserialize_plan(plan_data)
+        target["plan"] = _deserialize_plan(plan_data)
         restored += 1
 
     # 分析输出
     ao_data = loaded.get("analysis_output")
     if ao_data is not None:
-        st.session_state.analysis_output = _deserialize_analysis_output(ao_data)
+        output = _deserialize_analysis_output(ao_data)
+        if plan_data is not None and not isinstance(target.get("plan"), dict):
+            output["plan"] = target.get("plan")
+        if output.get("snapshot_id") and "df" in target:
+            from src.analysis.runner import snapshot_matches_input
+            output["_input_verified"] = snapshot_matches_input(target["df"], output)
+        target["analysis_output"] = output
         restored += 1
+
+    for key in wizard_refs:
+        if key in target and (restored_df if key == "df" else loaded.get(key) is not None):
+            target["undergrad_wizard_data"][key] = target[key]
 
     # 问卷设计
     qd = loaded.get("questionnaire_design")
     if isinstance(qd, dict):
-        st.session_state.questionnaire_design = qd
+        target["questionnaire_design"] = qd
+        restored += 1
+
+    if loaded.get("paper_engine_state") is not None:
+        from src.paper_writer.workspace_io import restore_paper
+        target["paper_engine"] = restore_paper(loaded["paper_engine_state"], target.get("analysis_output"))
         restored += 1
 
     # v2.9: 图表收藏夹
@@ -719,7 +838,7 @@ def restore_workspace(loaded: Dict[str, Any]) -> int:
             from src.utils.figure_collection import (
                 FigureCollection, SESSION_KEY,
             )
-            st.session_state[SESSION_KEY] = FigureCollection.from_serializable(fc_data)
+            target[SESSION_KEY] = FigureCollection.from_serializable(fc_data)
             restored += 1
         except Exception:
             pass
@@ -727,13 +846,13 @@ def restore_workspace(loaded: Dict[str, Any]) -> int:
     # v2.9: 答辩掌握状态
     mastery = loaded.get("defense_qa_mastered")
     if isinstance(mastery, dict):
-        st.session_state["defense_qa_mastered"] = mastery
+        target["defense_qa_mastered"] = mastery
         restored += 1
 
     # v2.9: 下载历史
     download_history = loaded.get("download_history")
     if isinstance(download_history, list):
-        st.session_state["download_history"] = download_history
+        target["download_history"] = download_history
         restored += 1
 
     # v3.1: AI 助教对话历史
@@ -742,13 +861,13 @@ def restore_workspace(loaded: Dict[str, Any]) -> int:
         try:
             from src.paper_writer.ai_tutor import ChatMessage
             for key, msgs in tutor_histories.items():
-                if not isinstance(msgs, list):
+                if not isinstance(key, str) or not key.startswith("_tutor_history_") or not isinstance(msgs, list):
                     continue
                 rebuilt = []
                 for m in msgs:
                     if isinstance(m, dict) and "role" in m and "content" in m:
                         rebuilt.append(ChatMessage(role=m["role"], content=m["content"]))
-                st.session_state[key] = rebuilt
+                target[key] = rebuilt
             restored += 1
         except Exception:
             pass
@@ -759,7 +878,7 @@ def restore_workspace(loaded: Dict[str, Any]) -> int:
         defaults = _default_literature_review_state()
         for k, v in defaults.items():
             lr.setdefault(k, v)
-        st.session_state[LITERATURE_REVIEW_SESSION_KEY] = lr
+        target[LITERATURE_REVIEW_SESSION_KEY] = lr
         restored += 1
 
     # v3.5: 顶层 WorkspaceState 视图（如有则恢复）
@@ -767,7 +886,7 @@ def restore_workspace(loaded: Dict[str, Any]) -> int:
     if isinstance(wsv_dict, dict):
         try:
             from src.utils.workspace_state import WORKSPACE_KEY, WorkspaceState
-            st.session_state[WORKSPACE_KEY] = WorkspaceState.from_dict(wsv_dict)
+            target[WORKSPACE_KEY] = WorkspaceState.from_dict(wsv_dict)
             restored += 1
         except Exception:
             pass
@@ -800,7 +919,7 @@ def restore_workspace(loaded: Dict[str, Any]) -> int:
         defaults = _default_upstream_state()
         for k, v in defaults.items():
             upstream.setdefault(k, v)
-        st.session_state[UPSTREAM_SESSION_KEY] = upstream
+        target[UPSTREAM_SESSION_KEY] = upstream
         restored += 1
 
     return restored
@@ -868,13 +987,21 @@ def get_last_position(session_state=None) -> Optional[Dict[str, Any]]:
     if not isinstance(state, dict):
         return None
     pos = state.get("last_position") or {}
-    if not isinstance(pos, dict) or not pos.get("phase"):
+    if not isinstance(pos, dict) or not isinstance(pos.get("phase"), str) or pos["phase"] not in _PHASE_LABEL_ZH:
+        return None
+    try:
+        step = int(pos.get("step") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if pos["phase"] == "funnel" and not 1 <= step <= 5:
+        return None
+    if pos["phase"] == "wizard" and not 0 <= step <= 7:
         return None
     return {
         "phase": pos.get("phase", ""),
-        "step": int(pos.get("step") or 0),
-        "label": pos.get("label", ""),
-        "timestamp": pos.get("timestamp", ""),
+        "step": step if pos["phase"] in ("funnel", "wizard") else 0,
+        "label": pos["label"] if isinstance(pos.get("label"), str) else _PHASE_LABEL_ZH[pos["phase"]],
+        "timestamp": pos["timestamp"] if isinstance(pos.get("timestamp"), str) else "",
     }
 
 
@@ -886,7 +1013,7 @@ def humanize_elapsed(timestamp: str) -> str:
         ts = datetime.fromisoformat(timestamp)
     except (ValueError, TypeError):
         return ""
-    delta = datetime.now() - ts
+    delta = datetime.now(tz=ts.tzinfo) - ts
     secs = delta.total_seconds()
     if secs < 60:
         return "刚刚"
@@ -910,4 +1037,6 @@ def is_at_last_position(session_state=None) -> bool:
     if pos["phase"] == "wizard":
         # wizard step 单独读 undergrad_step
         cur_step = int(session_state.get("undergrad_step", 0) or 0)
+    elif pos["phase"] != "funnel":
+        cur_step = 0
     return pos["phase"] == cur_phase and pos["step"] == cur_step

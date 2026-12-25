@@ -1,8 +1,11 @@
 """本科论文向导 UI — 从 app.py 拆分出的 7 步引导式界面"""
 
+import html
 import sys
 import os
+import io
 import logging
+from copy import deepcopy
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -11,14 +14,17 @@ import streamlit as st
 import pandas as pd
 
 from config.settings import get_test_name, VAR_ROLE_LABELS
-from src.data.loader import load_data, validate_data
+from src.data.loader import MAX_FILE_SIZE_MB, validate_data
+from src.ui.data_upload import prepare_upload, render_import_details, upload_error_message
+from src.ui.upload_state import clear_analysis_for_table, commit_loaded_dataset
 from src.data.inspector import inspect_dataframe
-from src.parser.intent_resolver import resolve as resolve_intent
+from src.ui.wizard_analysis import last_wizard_plan, render_plan_settings, wizard_columns
+from src.ui.analysis_state import detach_wizard_output, resume_wizard
 from src.analysis.runner import run_analysis
 from src.output.formatter import format_result_summary
 from src.output.interpretation import generate_interpretation
 from src.ui.renderers import (
-    render_assumption, render_result_table, render_charts,
+    render_assumption, render_result_table, render_charts, prepare_chart_frame, render_missingness_preflight,
     render_routing_banner, render_post_hoc_power,
     export_html, export_csv,
 )
@@ -39,6 +45,7 @@ from src.data.demo_datasets_hr import (
 from src.output.docx_exporter import (
     FigureItem, ThesisMeta, build_thesis_docx, build_thesis_with_custom_cover,
 )
+from src.visualization.render_session import figure_batch
 from src.visualization.paper_export import (
     KaleidoMissingError, export_all_figures_zip, to_paper_png,
 )
@@ -52,6 +59,10 @@ from src.ui.cleaning_wizard import (
     cleaning_log_to_method_paragraph, render_cleaning_wizard,
 )
 from src.ui.export_gate import run_export_gate
+from src.ui.wizard_artifacts import (
+    DELIVERY_KEYS, HANDBOOK_KEYS, PAPER_KEYS, WORD_KEYS, bind_inputs, bind_output, clear_generated,
+    FIGURE_ZIP_KEYS, COLLECTION_ZIP_KEYS, collection_changed,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +106,12 @@ def _render_status_badges():
 
     # 上次工作区保存
     saved_at = st.session_state.get("_workspace_last_saved", "")
-    saved_text = f"💾 上次保存：{saved_at}" if saved_at else "💾 未保存"
+    if st.session_state.get("_autosave_last_error"):
+        saved_text = "💾 保存失败，请下载快照或重试"
+    elif st.session_state.get("_autosave_receipt") is not None:
+        saved_text = "💾 正在保存…"
+    else:
+        saved_text = f"💾 上次保存：{saved_at}" if saved_at else "💾 未保存"
 
     cols = st.columns(4)
     cols[0].metric("📊 已运行分析", f"{n_analyses}")
@@ -339,7 +355,21 @@ def _render_unfinished_reminders():
     st.warning("\n".join(parts))
 
 
-def _render_delivery_package_top_card():
+def _collection_source(entry, snapshot_id):
+    if not entry.snapshot_id:
+        return "旧版未记录来源"
+    return "本次分析" if entry.snapshot_id == snapshot_id else "其他分析"
+
+
+def _collection_spec(entry, snapshot_id):
+    return {
+        "fig": entry.fig_object, "test_name_zh": entry.test_type, "chart_type": entry.chart_type or "图表",
+        "variables": entry.variables, "timestamp": entry.created_at, "title": entry.title,
+        "snapshot_id": entry.snapshot_id, "source_label": _collection_source(entry, snapshot_id),
+    }
+
+
+def _render_delivery_package_top_card(snapshot_id=None):
     """v2.9: 第 7 步顶部「一键打包论文交付包」卡片。"""
     from src.output.delivery_package import DeliverySpec, build_delivery_package
     from src.utils.figure_collection import get_collection_from_session
@@ -358,15 +388,16 @@ def _render_delivery_package_top_card():
     )
 
     with st.expander("🎁 配置并下载交付包", expanded=False):
+        prefs = st.session_state.setdefault("_wizard_form_memory", {})
         coll = get_collection_from_session(st.session_state)
         items_qa = st.session_state.get("_defense_qa_items", [])
         n_unmastered = sum(1 for it in items_qa if not it.mastered) if items_qa else 0
 
         cols = st.columns(2)
-        author = cols[0].text_input("作者姓名", value="", key="delivery_author")
+        author = cols[0].text_input("作者姓名", value=prefs.get("delivery_author", ""), key="delivery_author")
         title = cols[1].text_input(
             "研究主题",
-            value=st.session_state.get("docx_title", "本科毕业论文"),
+            value=prefs.get("delivery_title", st.session_state.get("docx_title", "本科毕业论文")),
             key="delivery_title",
         )
 
@@ -390,6 +421,19 @@ def _render_delivery_package_top_card():
             key="delivery_include_figs",
             disabled=len(coll) == 0,
         )
+        available = [e for e in coll.list_all() if e.fig_object is not None] if include_figs else []
+        selected = available
+        if include_figs and len(available) != len(coll):
+            st.caption(f"有 {len(coll) - len(available)} 条收藏缺少图像，无法加入交付包。")
+        if snapshot_id and available:
+            current = [e for e in available if e.snapshot_id == snapshot_id]
+            if len(current) < len(available):
+                st.warning(f"有 {len(available) - len(current)} 张收藏来自其他分析或未记录来源。"
+                           "同时交付多次结果时，请先核对各图对应的数据。")
+                scope = st.radio("交付包图表范围", ["仅本次分析", "全部收藏"], horizontal=True,
+                                 key=f"delivery_figure_scope_{snapshot_id}")
+                selected = current if scope == "仅本次分析" else available
+            st.caption(f"本次交付包含 {len(selected)} 张收藏图，图表来源会写入 README。")
 
         palette = st.radio(
             "图表配色",
@@ -404,35 +448,35 @@ def _render_delivery_package_top_card():
         )
 
         notes = st.text_area(
-            "README 备注（可选）", height=70,
+            "README 备注（可选）", height=70, value=prefs.get("delivery_notes", ""),
             placeholder="例：本论文已通过预答辩，2026-06 提交终审版",
             key="delivery_notes",
         )
 
-        if st.button("🎁 生成论文交付包 ZIP", type="primary",
+        prefs.update(delivery_author=author, delivery_title=title, delivery_notes=notes)
+        thesis = st.session_state.get("_docx_bytes") if include_thesis else None
+        handbook = st.session_state.get("_handbook_pdf") if include_handbook else None
+        if bind_inputs(
+            st.session_state, "_wizard_delivery_inputs", DELIVERY_KEYS, title, author, notes,
+            thesis, handbook, palette, snapshot_id,
+            [(e.figure_id, e.snapshot_id, e.title, e.test_type, e.chart_type, e.variables) for e in selected],
+        ):
+            st.caption("交付内容或设置有变更，请重新生成交付包。")
+        ready = bool(thesis or handbook or selected)
+        if not ready:
+            st.caption("请先生成并勾选论文、手册或已收藏的图表。")
+        if st.button("🎁 生成论文交付包 ZIP", type="primary", disabled=not ready,
                      width="stretch", key="delivery_gen"):
+            clear_generated(st.session_state, DELIVERY_KEYS)
             with st.spinner("正在打包交付物..."):
-                figures = []
-                if include_figs:
-                    for e in coll.list_all():
-                        if e.fig_object is not None:
-                            figures.append({
-                                "fig": e.fig_object,
-                                "test_name_zh": e.test_type,
-                                "chart_type": e.chart_type or "图表",
-                                "variables": e.variables,
-                            })
+                figures = [_collection_spec(e, snapshot_id) for e in selected]
 
                 spec = DeliverySpec(
-                    thesis_docx=(
-                        st.session_state.get("_docx_bytes") if include_thesis else None
-                    ),
+                    thesis_docx=thesis,
                     thesis_filename=st.session_state.get(
                         "_docx_filename", "论文初稿.docx"
                     ),
-                    handbook_pdf=(
-                        st.session_state.get("_handbook_pdf") if include_handbook else None
-                    ),
+                    handbook_pdf=handbook,
                     handbook_filename=st.session_state.get(
                         "_handbook_filename", "答辩备战手册.pdf"
                     ),
@@ -447,18 +491,19 @@ def _render_delivery_package_top_card():
                 )
                 try:
                     zip_bytes = build_delivery_package(spec)
-                    st.session_state["_delivery_zip"] = zip_bytes
+                    _store_figure_zip("_delivery_zip", zip_bytes, len(selected))
                     from src.utils.export_naming import export_filename
                     st.session_state["_delivery_filename"] = export_filename(
                         "论文交付包", "zip", title=title
                     )
-                except Exception as e:
-                    st.error(f"打包失败：{e}")
+                except Exception:
+                    clear_generated(st.session_state, DELIVERY_KEYS)
+                    st.error("交付包生成失败，已保留论文和手册。请检查导出内容。")
 
         if st.session_state.get("_delivery_zip"):
-            _render_official_download(
+            shown = _render_official_download(
                 "⬇ 下载论文交付包 ZIP",
-                artifact_state_keys=("_delivery_zip", "_delivery_filename"),
+                artifact_state_keys=tuple(DELIVERY_KEYS),
                 data=st.session_state["_delivery_zip"],
                 file_name=st.session_state.get("_delivery_filename", "论文交付包.zip"),
                 mime="application/zip",
@@ -468,9 +513,12 @@ def _render_delivery_package_top_card():
                     "ZIP", st.session_state.get("_delivery_filename", "论文交付包.zip")
                 ),
             )
-            st.caption(
-                "💡 ZIP 内含 README.txt 列出所有文件 + 使用说明。"
-            )
+            if shown:
+                expected = st.session_state.get("_delivery_zip_requested", 0)
+                actual = st.session_state.get("_delivery_zip_count", 0)
+                if actual < expected:
+                    st.warning(f"选择了 {expected} 张图，交付包实际包含 {actual} 张 PNG。请查看 README 并检查图形组件。")
+                st.caption("ZIP 内含 README.txt，列出实际文件与图表来源。")
 
 
 def _render_download_history():
@@ -637,7 +685,30 @@ def _render_ai_tutor(output: dict, ctx: dict, *, location: str = "step7"):
             cols[2].caption(f"对话历史：{len(history)} 条（已自动保存到当前项目）")
 
 
-def _render_collection_manager():
+def _store_figure_zip(key, data, requested):
+    """检查生成物中的实际文件数，渲染组件不可用时 ZIP 可能只有说明文件。"""
+    from zipfile import ZipFile
+
+    with ZipFile(io.BytesIO(data)) as package:
+        exported = sum(entry.filename.lower().endswith(".png") and entry.file_size > 0
+                       for entry in package.infolist())
+    st.session_state[key] = data
+    st.session_state[key + "_count"] = exported
+    st.session_state[key + "_requested"] = requested
+
+
+def _show_figure_zip_status(key):
+    exported = st.session_state.get(key + "_count", 0)
+    requested = st.session_state.get(key + "_requested", exported)
+    if not exported:
+        st.warning("此 ZIP 仅含图表说明，未生成 PNG。请查看包内说明并检查本机图表渲染组件。")
+    elif exported < requested:
+        st.warning(f"共选择 {requested} 张图，ZIP 中包含 {exported} 张 PNG。请查看图表说明并核对其余图表。")
+    else:
+        st.caption(f"已打包 {exported} 张 PNG，另附图表说明。")
+
+
+def _render_collection_manager(snapshot_id=None):
     """v2.9: 图表收藏夹管理 expander。"""
     from src.utils.figure_collection import get_collection_from_session
     from src.visualization.paper_export import export_all_figures_zip
@@ -649,6 +720,8 @@ def _render_collection_manager():
         expanded=False,
     ):
         if len(coll) == 0:
+            clear_generated(st.session_state, COLLECTION_ZIP_KEYS)
+            st.session_state.pop("_coll_pending_delete", None)
             st.info(
                 "💡 你还没有收藏任何图表。"
                 "回到第 5 步运行分析后，每张图下方点「📌 加入论文图表集」即可收藏。"
@@ -656,10 +729,24 @@ def _render_collection_manager():
             )
             return
 
-        st.caption(
-            "选中图表后可批量下载为 ZIP（与 v2.8 单次 ZIP 导出格式一致），"
-            "或批量删除/编辑备注。"
-        )
+        entries = coll.list_all()
+        if snapshot_id and len(entries) > 1:
+            scope = st.selectbox("按分析来源查看", ["全部收藏", "本次分析", "其他分析", "旧版未记录来源"],
+                                 key="coll_scope")
+            if scope != "全部收藏":
+                entries = [e for e in entries if _collection_source(e, snapshot_id) == scope]
+        query = st.text_input("查找标题、变量或备注", key="coll_search").strip().casefold()
+        if query:
+            entries = [e for e in entries if query in " ".join(map(str, (
+                e.title, e.note, e.test_type, e.chart_type, e.snapshot_id, *e.variables,
+            ))).casefold()]
+        st.caption(f"当前显示 {len(entries)} / {len(coll)} 张。全选、下载和删除选中仅作用于当前结果。"
+                   "收藏夹和交付包的图表范围可分别设置。")
+        if not entries:
+            clear_generated(st.session_state, COLLECTION_ZIP_KEYS)
+            st.session_state.pop("_coll_pending_delete", None)
+            st.info("未找到匹配图表，请尝试其他关键词或来源。")
+            return
 
         # 全选/取消全选
         all_selected_key = "collection_all_selected"
@@ -669,12 +756,12 @@ def _render_collection_manager():
         cols = st.columns([1, 1, 2])
         if cols[0].button("☑ 全选", key="coll_select_all"):
             st.session_state[all_selected_key] = True
-            for e in coll.list_all():
+            for e in entries:
                 st.session_state[f"coll_sel_{e.figure_id}"] = True
             st.rerun()
         if cols[1].button("☐ 取消全选", key="coll_unselect_all"):
             st.session_state[all_selected_key] = False
-            for e in coll.list_all():
+            for e in entries:
                 st.session_state[f"coll_sel_{e.figure_id}"] = False
             st.rerun()
         # v5.9: 收藏夹跨会话累积，误触清空不可恢复 → 两步确认
@@ -683,6 +770,7 @@ def _render_collection_manager():
             _k1, _k2 = st.columns(2)
             if _k1.button("⚠️ 确认清空", type="primary", key="coll_clear_yes"):
                 coll.clear_all()
+                collection_changed(st.session_state)
                 st.session_state["_coll_clear_confirm"] = False
                 st.rerun()
             if _k2.button("取消", key="coll_clear_no"):
@@ -696,7 +784,7 @@ def _render_collection_manager():
 
         # 列出每个收藏
         selected_ids = []
-        for entry in coll.list_all():
+        for entry in entries:
             sel_key = f"coll_sel_{entry.figure_id}"
             cell_cols = st.columns([0.4, 5, 1])
             checked = cell_cols[0].checkbox(
@@ -707,7 +795,9 @@ def _render_collection_manager():
                 selected_ids.append(entry.figure_id)
 
             with cell_cols[1]:
-                st.markdown(f"**{entry.title}**")
+                st.text(entry.title)
+                source = _collection_source(entry, snapshot_id)
+                st.caption(f"{source} · {entry.snapshot_id}" if entry.snapshot_id else source)
                 st.caption(
                     f"{entry.test_type} · {entry.chart_type} · "
                     f"变量：{', '.join(str(v) for v in entry.variables) if entry.variables else '—'} · "
@@ -716,7 +806,9 @@ def _render_collection_manager():
                 if entry.note:
                     st.caption(f"📝 备注：{entry.note}")
                 with st.expander("👁 预览图表 / 编辑", expanded=False):
-                    if entry.fig_object is not None:
+                    if entry.fig_object is None:
+                        st.caption("旧收藏缺少图像，仅能查看说明。")
+                    elif st.toggle("加载图表预览", key=f"coll_load_{entry.figure_id}"):
                         st.plotly_chart(
                             entry.fig_object, width="stretch",
                             config={"staticPlot": True},
@@ -732,17 +824,22 @@ def _render_collection_manager():
                         height=70,
                     )
                     if st.button("💾 保存修改", key=f"coll_save_edit_{entry.figure_id}"):
-                        coll.update_title(entry.figure_id, new_title)
+                        coll.update_title(entry.figure_id, new_title.strip() or entry.title)
                         coll.update_note(entry.figure_id, new_note)
+                        collection_changed(st.session_state)
                         st.rerun()
 
             if cell_cols[2].button("🗑️", key=f"coll_del_{entry.figure_id}"):
                 coll.remove(entry.figure_id)
+                collection_changed(st.session_state)
                 st.rerun()
 
             st.divider()
 
         # 批量操作
+        if not selected_ids:
+            clear_generated(st.session_state, COLLECTION_ZIP_KEYS)
+            st.session_state.pop("_coll_pending_delete", None)
         if selected_ids:
             st.markdown(f"**已选中 {len(selected_ids)} 张图**")
             cols2 = st.columns(2)
@@ -756,47 +853,61 @@ def _render_collection_manager():
                 }[p],
                 key="coll_zip_palette",
             )
+            if bind_inputs(st.session_state, "_wizard_collection_inputs", COLLECTION_ZIP_KEYS,
+                           selected_ids, palette, snapshot_id):
+                st.caption("选择的图表或配色已改变，请重新打包。")
             if cols2[1].button("📦 批量下载 ZIP", type="primary",
                               width="stretch", key="coll_zip"):
+                clear_generated(st.session_state, COLLECTION_ZIP_KEYS)
                 specs = []
                 for fid in selected_ids:
                     e = coll.get(fid)
                     if e and e.fig_object is not None:
-                        specs.append({
-                            "fig": e.fig_object,
-                            "test_name_zh": e.test_type,
-                            "chart_type": e.chart_type or "图表",
-                            "variables": e.variables,
-                            "timestamp": e.created_at,
-                        })
-                with st.spinner(f"正在打包 {len(specs)} 张图..."):
-                    zip_bytes = export_all_figures_zip(
-                        specs, palette=palette,
-                        width_px=1500, height_px=1000,
-                    )
-                st.session_state["_collection_zip"] = zip_bytes
-                st.session_state["_collection_zip_count"] = len(specs)
+                        specs.append(_collection_spec(e, snapshot_id))
+                if not specs:
+                    st.warning("所选条目只有说明，没有可用图表。请回到分析结果重新收藏。")
+                else:
+                    try:
+                        with st.spinner(f"正在打包 {len(specs)} 张图..."):
+                            zip_bytes = export_all_figures_zip(
+                                specs, palette=palette, width_px=1500, height_px=1000,
+                            )
+                        _store_figure_zip("_collection_zip", zip_bytes, len(selected_ids))
+                    except Exception:
+                        st.error("图表集打包失败，请检查图表和本机渲染组件。")
 
             if st.session_state.get("_collection_zip"):
-                _render_official_download(
+                shown = _render_official_download(
                     "⬇ 下载论文图表集 ZIP",
-                    artifact_state_keys=("_collection_zip", "_collection_zip_count"),
+                    artifact_state_keys=tuple(COLLECTION_ZIP_KEYS),
                     data=st.session_state["_collection_zip"],
                     file_name="论文图表集.zip",
                     mime="application/zip",
                     key="coll_zip_dl",
                     width="stretch",
                 )
+                if shown:
+                    _show_figure_zip_status("_collection_zip")
 
             if st.button("🗑️ 删除选中", key="coll_batch_del"):
+                st.session_state["_coll_pending_delete"] = tuple(selected_ids)
+            if st.session_state.get("_coll_pending_delete") != tuple(selected_ids):
+                st.session_state.pop("_coll_pending_delete", None)
+            elif st.button(f"确认删除以上 {len(selected_ids)} 张图", key="coll_batch_confirm"):
                 for fid in selected_ids:
                     coll.remove(fid)
+                st.session_state.pop("_coll_pending_delete", None)
+                collection_changed(st.session_state)
+                st.rerun()
+            elif st.button("取消删除", key="coll_batch_cancel"):
+                st.session_state.pop("_coll_pending_delete", None)
                 st.rerun()
 
 
 def _render_defense_handbook_download(items, ctx: dict):
     """v2.8 + v2.9: 答辩备战手册 PDF 下载控件，含完整版/精准版切换。"""
     with st.expander("📥 下载答辩备战手册（PDF）", expanded=False):
+        prefs = st.session_state.setdefault("_wizard_form_memory", {})
         st.caption(
             "包含问答分级、笔记区、考前 3 天复习计划的完整 PDF，"
             "建议打印后随身携带，答辩前 3 天开始翻阅练习。"
@@ -821,18 +932,23 @@ def _render_defense_handbook_download(items, ctx: dict):
 
         cols = st.columns(2)
         author = cols[0].text_input(
-            "作者姓名（PDF 标题页）", value="", key="handbook_author",
+            "作者姓名（PDF 标题页）", value=prefs.get("handbook_author", ""), key="handbook_author",
         )
         advisor = cols[1].text_input(
-            "指导教师", value="", key="handbook_advisor",
+            "指导教师", value=prefs.get("handbook_advisor", ""), key="handbook_advisor",
         )
         title = st.text_input(
             "研究主题（标题页用）",
-            value=ctx.get("test_name_zh", "本科毕业论文研究"),
+            value=prefs.get("handbook_title", ctx.get("test_name_zh", "本科毕业论文研究")),
             key="handbook_title",
         )
+        prefs.update(handbook_title=title, handbook_author=author, handbook_advisor=advisor)
+        if bind_inputs(st.session_state, "_wizard_handbook_inputs", HANDBOOK_KEYS,
+                       title, author, advisor, version_label, items):
+            st.caption("手册内容或标题页已变更，请重新生成 PDF 手册。")
         if st.button("🖨 生成 PDF 手册", type="secondary",
                      width="stretch", key="handbook_gen"):
+            clear_generated(st.session_state, HANDBOOK_KEYS)
             try:
                 meta = HandbookMeta(
                     research_title=title,
@@ -946,13 +1062,40 @@ def _generate_paper_aware_with_context(plan, output: dict, ctx: dict, max_items:
     return list(result.items), meta
 
 
+def _masked_copy(df, columns):
+    from src.utils.guardrails import hash_column
+
+    candidate = df.copy(deep=False)
+    for col in columns:
+        candidate[col] = hash_column(df, col)
+    return candidate
+
+
+def _mask_current_identifiers(expected_id, columns):
+    """在页面重绘和生成预览之前换表。回调只保留表格标识，不保存原始答卷。"""
+    from src.ui.upload_state import commit_masked_table
+
+    state = st.session_state
+    df = state.get("df")
+    if df is None or id(df) != expected_id or set(columns).intersection(state.get("_masked_identifier_columns", ())):
+        state["_mask_identifier_error"] = "当前数据已变化，请核对列名后再进行脱敏。"
+        return
+    try:
+        candidate = _masked_copy(df, columns)
+        commit_masked_table(state, candidate, inspect_dataframe(candidate), columns)
+    except Exception:
+        state["_mask_identifier_error"] = "脱敏失败：请检查标识列的内容和类型。"
+
+
 def render_pii_warning(df) -> None:
     """v3.9 U5: 上传后检测 PII 列并提醒。
 
     高/中危列默认醒目展示并提供「一键脱敏」按钮（哈希替换原列）；低危列折叠。
     """
-    from src.utils.guardrails import detect_pii_columns, hash_column
+    from src.utils.guardrails import detect_pii_columns
 
+    if error := st.session_state.pop("_mask_identifier_error", None):
+        st.error(error)
     pii = detect_pii_columns(df)
     if not pii.get("any"):
         return
@@ -967,16 +1110,26 @@ def render_pii_warning(df) -> None:
             + "、".join(f"`{c}`" for c in high_cols)
             + "\n\n**强烈建议**：在分析前直接删除这些列；勿在交付物/截图中留存。"
         )
+    active = st.session_state.get("df") is df
+    applied = set(st.session_state.get("_masked_identifier_columns", ())) if active else set()
+    if applied:
+        st.success("已处理本会话当前表格的标识列。" + "、".join(str(c) for c in med_cols if c in applied))
+        st.caption("当前项目沿用自动保存设置。原始文件和最近副本未改动。哈希值仍可关联记录，不能保证匿名。")
+    med_cols = [name for name in med_cols if name not in applied]
     if med_cols:
         st.warning(
             "⚠️ **可识别身份信息**：下列列疑似含真实身份标识——\n\n"
             + "、".join(f"`{c}`" for c in med_cols)
             + "\n\n建议哈希脱敏（系统保存档案时会自动哈希），或在分析前替换为纯数字 ID。"
         )
-        if st.button("🔐 一键脱敏（哈希这些列）", key="_pii_hash_all"):
+        if active:
+            st.caption("操作将替换当前表格，并清除原表的分析、导出和撤销记录。原始文件和最近副本不变。")
+            st.button("🔐 一键脱敏（哈希这些列）", key="_pii_hash_all",
+                      on_click=_mask_current_identifiers, args=(id(df), tuple(med_cols)))
+        elif st.button("🔐 一键脱敏（哈希这些列）", key="_pii_hash_all"):
             try:
-                for col in med_cols:
-                    df[col] = hash_column(df, col)
+                # 非会话表调用方仍接收原地更新，全部列转换成功后才提交。
+                df[med_cols] = _masked_copy(df, med_cols)[med_cols]
                 st.success(f"✅ 已对 {len(med_cols)} 个列做哈希脱敏；后续分析将使用脱敏后值。")
                 st.rerun()
             except Exception as exc:
@@ -990,6 +1143,30 @@ def render_pii_warning(df) -> None:
             st.write("、".join(f"`{c}`" for c in low_cols))
 
 
+def _load_wizard_table(wiz, df, filename, *, demo=False, hr=False):
+    """示例与最近数据同上传共用一次性提交，切断上份文件的清洗、图表和下载。"""
+    commit_loaded_dataset(
+        wiz, dataframe=df, inspector=inspect_dataframe(df), file_name=filename,
+        identity=(filename, 0, "demo" if demo else "recent"), source="local",
+        meta={"source_type": "csv" if demo else "recent", "row_count": len(df),
+              "col_count": len(df.columns), "file_name": filename},
+    )
+    if demo:
+        wiz.undergrad_wizard_data["is_demo"] = True
+    if hr:
+        wiz.undergrad_wizard_data["is_hr_demo"] = True
+
+
+def _refresh_wizard_table(wiz, df, meta):
+    inspector = inspect_dataframe(df)
+    wiz.df = df
+    wiz.meta = {**meta, "row_count": len(df), "col_count": len(df.columns)}
+    wiz.inspector = inspector
+    clear_analysis_for_table(wiz)
+    wiz.undergrad_wizard_data.pop("df", None)
+    wiz.undergrad_wizard_data.pop("inspector", None)
+
+
 def _render_jspsych_pivot_panel(wiz) -> None:
     """v3.9 N9: jsPsych 长表 → 被试级宽表 UI 面板。
 
@@ -1000,6 +1177,20 @@ def _render_jspsych_pivot_panel(wiz) -> None:
 
     df = wiz.df
     cols = list(df.columns)
+
+    if wiz.get("_jspsych_long_df") is not None:
+        st.caption("当前为被试级宽表。回退会撤销转表后的清洗与分析，恢复转换前的长表。")
+        if st.button("↩️ 回退到长表", key="_jspsych_pivot_revert"):
+            _refresh_wizard_table(wiz, wiz._jspsych_long_df, wiz.get("_jspsych_long_meta") or {})
+            wiz.pop("_jspsych_long_df", None)
+            wiz.pop("_jspsych_long_meta", None)
+            previous_log = wiz.pop("_jspsych_long_log", None)
+            if previous_log:
+                wiz.undergrad_wizard_data["cleaning_log_md"] = previous_log
+            else:
+                wiz.undergrad_wizard_data.pop("cleaning_log_md", None)
+            st.rerun()
+        return
 
     with st.expander("🔄 jsPsych 长表 → 被试级宽表（推荐用于配对 t / RM-ANOVA）", expanded=False):
         st.caption(
@@ -1066,18 +1257,10 @@ def _render_jspsych_pivot_panel(wiz) -> None:
                     st.error("❌ 转换结果为空。请检查列选择是否正确。")
                 else:
                     # 保留原长表副本（_long_df），便于回退
-                    if not hasattr(wiz, "_jspsych_long_df") or wiz._jspsych_long_df is None:
-                        wiz._jspsych_long_df = wiz.df
-                    wiz.df = wide_df
-                    wiz.meta = {
-                        **(wiz.meta or {}),
-                        **pivot_meta,
-                        "row_count": int(wide_df.shape[0]),
-                        "col_count": int(wide_df.shape[1]),
-                    }
-                    wiz.inspector = inspect_dataframe(wide_df)
-                    wiz.analysis_output = None
-                    wiz.plan = None
+                    original, meta = wiz.df, wiz.meta
+                    _refresh_wizard_table(wiz, wide_df, {**(wiz.meta or {}), **pivot_meta})
+                    wiz._jspsych_long_df, wiz._jspsych_long_meta = original, meta
+                    wiz._jspsych_long_log = wiz.undergrad_wizard_data.get("cleaning_log_md")
                     st.success(
                         f"✅ 已转为宽表：{pivot_meta['n_subjects']} 名被试 × "
                         f"{pivot_meta['n_conditions']} 个条件（{agg}）。"
@@ -1087,22 +1270,6 @@ def _render_jspsych_pivot_panel(wiz) -> None:
                 st.error(f"❌ {exc}")
             except Exception as exc:
                 st.error(f"❌ pivot 失败：{exc}")
-
-        if hasattr(wiz, "_jspsych_long_df") and wiz._jspsych_long_df is not None:
-            if st.button("↩️ 回退到长表", key="_jspsych_pivot_revert"):
-                wiz.df = wiz._jspsych_long_df
-                wiz._jspsych_long_df = None
-                wiz.inspector = inspect_dataframe(wiz.df)
-                wiz.meta = {
-                    **(wiz.meta or {}),
-                    "source_type": "jspsych_json",
-                    "row_count": int(wiz.df.shape[0]),
-                    "col_count": int(wiz.df.shape[1]),
-                }
-                wiz.analysis_output = None
-                wiz.plan = None
-                st.info("已回退到长表。")
-                st.rerun()
 
 
 def _render_ai_trace_check_section(default_draft: str = "") -> None:
@@ -1295,6 +1462,9 @@ def _render_defense_qa_section(plan, output: dict, ctx: dict):
             st.markdown(f"**已生成 {len(items)} 个问题，按难度排序：**")
 
             # v2.9: 总览进度
+            # 复选框的事件值在本轮渲染前已经到达，先同步再画汇总。
+            for item in items:
+                item.mastered = st.session_state.get(f"qa_mastered_{item.question_id}", item.mastered)
             progress = calculate_mastery_progress(items)
             total_mastered = sum(p["mastered"] for p in progress.values())
             total_count = sum(p["total"] for p in progress.values())
@@ -1366,6 +1536,7 @@ def _render_ai_paper_generation(output: dict, ctx: dict, wiz_data: dict):
             "生成后可替换上方模板文本，也可仅作参考。"
         )
         if st.button("🚀 AI 生成增强版论文段落", key="_ai_paper_gen"):
+            clear_generated(st.session_state, {"_ai_method_md", "_ai_result_md"})
             with st.spinner("AI 正在生成（可能需要 30-60 秒）..."):
                 try:
                     from src.paper_writer.workflow_service import (
@@ -1413,20 +1584,22 @@ def _render_docx_download(method_md: str, result_md: str, output: dict,
     所有 UI 状态保持局部，避免污染向导主流程的 session_state。
     """
     with st.expander("📄 下载 Word 论文初稿（.docx）", expanded=True):
+        # 只在本项目当前会话记忆表单，不将作者、单位或模板加入工作区快照。
+        prefs = st.session_state.setdefault("_wizard_form_memory", {})
         st.caption("一键生成符合 APA7 格式的中文论文初稿，含描述统计表、方法、结果。")
 
         cols = st.columns(2)
         thesis_title = cols[0].text_input(
             "论文题目",
-            value=wiz_data.get("title_hint", "心理学实证研究报告"),
+            value=prefs.get("docx_title", wiz_data.get("title") or wiz_data.get("title_hint") or "心理学实证研究报告"),
             key="docx_title",
         )
-        author_name = cols[1].text_input("作者姓名", value="", key="docx_author")
+        author_name = cols[1].text_input("作者姓名", value=prefs.get("docx_author", ""), key="docx_author")
 
         cols2 = st.columns(2)
-        affiliation = cols2[0].text_input("单位/院系", value="", key="docx_affil")
+        affiliation = cols2[0].text_input("单位/院系", value=prefs.get("docx_affil", ""), key="docx_affil")
         thesis_date = cols2[1].text_input(
-            "日期", value=pd.Timestamp.now().strftime("%Y 年 %m 月"),
+            "日期", value=prefs.get("docx_date", pd.Timestamp.now().strftime("%Y 年 %m 月")),
             key="docx_date",
         )
 
@@ -1443,7 +1616,7 @@ def _render_docx_download(method_md: str, result_md: str, output: dict,
 
         include_chart = st.checkbox(
             "嵌入论文版图表（PNG 300dpi）",
-            value=True,
+            value=prefs.get("docx_include_chart", True),
             key="docx_include_chart",
             help="使用与「下载论文版图表」完全一致的 300dpi 输出。需要 kaleido 包；缺失时自动跳过。",
         )
@@ -1467,8 +1640,19 @@ def _render_docx_download(method_md: str, result_md: str, output: dict,
             disabled=not include_chart,
         )
 
+        prefs.update(docx_title=thesis_title, docx_author=author_name, docx_affil=affiliation,
+                     docx_date=thesis_date, docx_include_chart=include_chart)
+        qa_md = st.session_state.get("_defense_qa_md", "") if include_qa else ""
+        cover_template = st.session_state.get("docx_cover_template")
+        cover = cover_template.getbuffer() if cover_template is not None else None
+        if bind_inputs(
+            st.session_state, "_wizard_word_inputs", WORD_KEYS, thesis_title, author_name, affiliation,
+            thesis_date, include_chart, chart_palette, qa_md, cover, method_md, result_md,
+        ):
+            st.caption("论文内容或设置有变更，请重新生成 Word 初稿。")
         if st.button("📄 生成 Word 初稿", type="primary", width="stretch",
                      key="docx_generate"):
+            clear_generated(st.session_state, WORD_KEYS)
             with st.spinner("正在生成 Word 文档..."):
                 try:
                     figures = []
@@ -1486,23 +1670,10 @@ def _render_docx_download(method_md: str, result_md: str, output: dict,
                         date=thesis_date,
                     )
 
-                    qa_md = (
-                        st.session_state.get("_defense_qa_md", "")
-                        if include_qa else ""
-                    )
-
-                    cover_template = st.session_state.get("docx_cover_template")
-                    if cover_template is not None:
-                        # v2.8: 用自定义封面模板
-                        import tempfile
-                        with tempfile.NamedTemporaryFile(
-                            suffix=".docx", delete=False
-                        ) as tmp:
-                            tmp.write(cover_template.getvalue())
-                            tmp_path = tmp.name
+                    if cover is not None:
                         try:
                             docx_bytes = build_thesis_with_custom_cover(
-                                cover_template_path=tmp_path,
+                                cover_template_path=io.BytesIO(cover),
                                 meta=meta,
                                 method_md=method_md,
                                 result_md=result_md,
@@ -1554,76 +1725,33 @@ def _render_docx_download(method_md: str, result_md: str, output: dict,
             st.caption("💡 已生成。请用 Word 2016+ 或 WPS 打开；中文字体使用宋体/黑体。")
 
 
-def _build_figure_specs(output: dict, ctx: dict, wiz_data: dict) -> list:
-    """v2.8: 生成图表 spec 列表（用于批量 ZIP 导出，含 metadata）。"""
-    from datetime import datetime
-    specs = []
-    if not output:
-        return specs
-    charts_data = output.get("charts_data", {}) or {}
-    df = wiz_data.get("df")
-    if df is None or not charts_data:
-        return specs
+def _build_figure_specs(output: dict, ctx: dict, wiz_data: dict, *, limit=None) -> list:
+    """批量 ZIP 和论文插图沿用分析页面的图表及顺序。"""
+    from src.visualization.charts import build_result_charts
 
+    charts_data = (output or {}).get("charts_data")
+    if not charts_data or wiz_data.get("df") is None:
+        return []
+    frame = prepare_chart_frame(wiz_data["df"], output)
+    if frame is None:
+        return []
+    charts, skipped = build_result_charts(charts_data, frame, limit=limit)
+    if skipped:
+        st.warning("部分图表未能生成，已保留其他结果。请核对" + "、".join(name for name, _ in skipped) + "。")
     test_name = ctx.get("test_name_zh", "分析")
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-
-    from src.visualization.charts import (
-        bar_with_error, box_plot, scatter_with_regression,
-        correlation_heatmap, distribution_plot, qq_plot,
-    )
-
-    if "box_data" in charts_data:
-        bd = charts_data["box_data"]
-        specs.append({
-            "fig": box_plot(df, bd["dv"], bd["iv"], title=f"{bd['dv']} 分组箱线图"),
-            "test_name_zh": test_name,
-            "chart_type": "箱线图",
-            "variables": [bd["dv"], bd["iv"]],
-            "timestamp": timestamp,
-        })
-    if "corr_matrix" in charts_data:
-        specs.append({
-            "fig": correlation_heatmap(charts_data["corr_matrix"]),
-            "test_name_zh": test_name,
-            "chart_type": "相关热力图",
-            "variables": list(charts_data["corr_matrix"].columns),
-            "timestamp": timestamp,
-        })
-    if "scatter_cols" in charts_data:
-        cols = charts_data["scatter_cols"]
-        if len(cols) >= 2:
-            specs.append({
-                "fig": scatter_with_regression(df, cols[0], cols[1], title=f"{cols[0]} vs {cols[1]}"),
-                "test_name_zh": test_name,
-                "chart_type": "散点图",
-                "variables": cols[:2],
-                "timestamp": timestamp,
-            })
-    if "histogram_cols" in charts_data:
-        for col in charts_data["histogram_cols"][:3]:
-            if col in df.columns:
-                specs.append({
-                    "fig": distribution_plot(df, col, title=f"{col} 分布图"),
-                    "test_name_zh": test_name,
-                    "chart_type": "分布图",
-                    "variables": [col],
-                    "timestamp": timestamp,
-                })
-    if "qq_col" in charts_data and charts_data["qq_col"] in df.columns:
-        col = charts_data["qq_col"]
-        specs.append({
-            "fig": qq_plot(df, col, title=f"{col} Q-Q 图"),
-            "test_name_zh": test_name,
-            "chart_type": "QQ图",
-            "variables": [col],
-            "timestamp": timestamp,
-        })
-    return specs
+    return [
+        {"fig": fig, "test_name_zh": test_name, "chart_type": name,
+         "variables": list(map(str, variables)), "timestamp": timestamp,
+         **({"snapshot_id": output["snapshot_id"]} if output.get("snapshot_id") else {})}
+        for fig, name, variables in charts
+    ]
 
 
 def _render_figures_zip_download(output: dict, ctx: dict, wiz_data: dict):
     """v2.8: 批量 ZIP 下载控件。"""
+    from src.utils.export_naming import export_filename
+
     with st.expander("📦 批量下载所有图表（ZIP）", expanded=False):
         st.caption(
             "把当前分析涉及的所有图表打包为 ZIP（含 PNG + 图表说明.txt），"
@@ -1640,9 +1768,12 @@ def _render_figures_zip_download(output: dict, ctx: dict, wiz_data: dict):
             horizontal=True,
             key="zip_palette",
         )
+        if bind_inputs(st.session_state, "_wizard_figures_inputs", FIGURE_ZIP_KEYS,
+                       (output or {}).get("snapshot_id"), palette):
+            st.caption("分析或配色已改变，请重新生成图表 ZIP。")
         if st.button("📦 生成 ZIP 包", type="secondary",
                      width="stretch", key="zip_gen"):
-            from src.utils.export_naming import export_filename
+            clear_generated(st.session_state, FIGURE_ZIP_KEYS)
             specs = _build_figure_specs(output, ctx, wiz_data)
             if not specs:
                 st.warning("当前分析没有可导出的图表。")
@@ -1653,80 +1784,41 @@ def _render_figures_zip_download(output: dict, ctx: dict, wiz_data: dict):
                         specs, palette=palette,
                         width_px=1500, height_px=1000,
                     )
-                    st.session_state["_figures_zip"] = zip_bytes
-                    st.session_state["_figures_zip_count"] = len(specs)
-                except Exception as e:
-                    st.error(f"打包失败：{e}")
+                    _store_figure_zip("_figures_zip", zip_bytes, len(specs))
+                except Exception:
+                    st.error("图表打包失败，请检查图表和本机渲染组件。")
 
         if st.session_state.get("_figures_zip"):
-            _render_official_download(
+            shown = _render_official_download(
                 "⬇ 下载 ZIP 包",
-                artifact_state_keys=("_figures_zip", "_figures_zip_count"),
+                artifact_state_keys=tuple(FIGURE_ZIP_KEYS),
                 data=st.session_state["_figures_zip"],
                 file_name=export_filename("论文图表", "zip", title=ctx.get('test_name_zh', '分析')),
                 mime="application/zip",
                 key="zip_dl",
                 width="stretch",
             )
-            st.caption(
-                f"已打包 {st.session_state.get('_figures_zip_count', 0)} 张图，"
-                "含「图表说明.txt」帮助你识别每张图。"
-            )
+            if shown:
+                _show_figure_zip_status("_figures_zip")
 
 
+@figure_batch()
 def _build_paper_figures(output: dict, ctx: dict, wiz_data: dict,
                         palette: str = "grayscale") -> list:
-    """根据 output 中的 charts_data 生成论文版 PNG 列表。"""
+    """Word 最多嵌入前三张可生成图表。"""
     figures = []
-    if not output:
-        return figures
-
-    charts_data = output.get("charts_data", {}) or {}
-    df = wiz_data.get("df")
-    if df is None or not charts_data:
-        return figures
-
-    from src.visualization.charts import (
-        bar_with_error, box_plot, scatter_with_regression,
-        correlation_heatmap, distribution_plot, qq_plot,
-    )
-
-    candidates = []
-    if "box_data" in charts_data:
-        bd = charts_data["box_data"]
-        candidates.append((
-            box_plot(df, bd["dv"], bd["iv"], title=f"{bd['dv']} 分组箱线图"),
-            f"{bd['dv']} 分组箱线图",
-        ))
-    if "corr_matrix" in charts_data:
-        candidates.append((
-            correlation_heatmap(charts_data["corr_matrix"]),
-            "相关矩阵热力图",
-        ))
-    if "scatter_cols" in charts_data:
-        cols = charts_data["scatter_cols"]
-        if len(cols) >= 2:
-            candidates.append((
-                scatter_with_regression(df, cols[0], cols[1], title=f"{cols[0]} vs {cols[1]}"),
-                f"{cols[0]} 与 {cols[1]} 的散点图",
-            ))
-    if "histogram_cols" in charts_data:
-        for col in charts_data["histogram_cols"][:2]:
-            if col in df.columns:
-                candidates.append((
-                    distribution_plot(df, col, title=f"{col} 分布图"),
-                    f"{col} 频数分布图",
-                ))
-
-    for fig, caption in candidates[:3]:  # 最多嵌入 3 张图
+    specs = _build_figure_specs(output, ctx, wiz_data, limit=3)
+    for spec in specs:
+        title = "、".join(spec["variables"][:2])
+        caption = f"{title} {spec['chart_type']}".strip()
         try:
-            png = to_paper_png(fig, palette=palette, width_px=1500, height_px=1000)
+            png = to_paper_png(spec["fig"], palette=palette, width_px=1500, height_px=1000)
             figures.append(FigureItem(caption=caption, png_bytes=png, width_cm=12.0))
         except KaleidoMissingError:
-            st.info("ℹ 图表导出已跳过：未安装 kaleido。运行 `pip install kaleido` 后重试。")
-            break  # 不再尝试后续图
+            st.info("本次 Word 保留文字与表格。图表导出需要 kaleido 和可用的 Chrome 或 Chromium。")
+            break
         except Exception:
-            continue
+            st.warning(f"未能嵌入{spec['chart_type']}，已保留其他结果。")
     return figures
 
 
@@ -1764,12 +1856,9 @@ def render_common_mistake_warnings(output, df, plan):
     if test_type == "mediation":
         st.markdown("""
         <div class="info-box">
-        <strong>📋 中介效应分析前提：</strong>Baron & Kenny (1986) 建议以下条件：<br>
-        1. X 对 Y 的总效应显著（c 路径）<br>
-        2. X 对 M 的效应显著（a 路径）<br>
-        3. 控制 X 后，M 对 Y 的效应显著（b 路径）<br>
-        4. 间接效应 (a×b) 的 bootstrap CI 不包含 0<br>
-        <strong>常见错误：</strong>未检验总效应是否显著就直接做中介分析。
+        <strong>📋 中介效应分析前提：</strong>核对自变量、中介变量、因变量的顺序与取值。<br>
+        本工具按间接效应的 Bootstrap 偏差校正区间显示判断。请同时核对有效重采样次数。<br>
+        有多个中介变量时，分别查看各条路径和总间接效应，避免用第一条路径代替总量。
         </div>
         """, unsafe_allow_html=True)
 
@@ -1786,14 +1875,15 @@ def render_common_mistake_warnings(output, df, plan):
 
     # ── 警告5: 缺失数据处理 ──
     if df is not None:
-        missing_cols = [c for c in df.columns if df[c].isna().any()]
+        missing_counts = df.isna().sum()
+        missing_cols = [str(c) for c, n in missing_counts.items() if n]
         if missing_cols:
-            total_missing = df.isna().sum().sum()
+            total_missing = int(missing_counts.sum())
             pct = total_missing / (df.shape[0] * df.shape[1]) * 100
             st.markdown(f"""
             <div class="info-box">
             <strong>📋 缺失数据提醒：</strong>你的数据包含 {total_missing} 个缺失值（{pct:.1f}%）。<br>
-            <strong>缺失列：</strong>{', '.join(missing_cols)}<br>
+            <strong>缺失列：</strong>{html.escape(', '.join(missing_cols))}<br>
             大多数统计分析会自动删除含缺失值的行（列表删除），可能导致有效样本减少。<br>
             <strong>论文中应：</strong>报告缺失值数量和比例，说明缺失数据处理方法（列表删除/插补/Full Information ML）。<br>
             <strong>注意：</strong>缺失率 > 5% 时，简单删除可能导致估计偏差。
@@ -1827,7 +1917,7 @@ def render_common_mistake_warnings(output, df, plan):
 
 def render_assumption_failure_guidance(output, plan, df):
     """检测假设检验失败并推荐替代方法"""
-    if plan is None or output is None:
+    if plan is None or output is None or any(e.get("severity") == "error" for e in output.get("errors", [])):
         return
 
     test_type = getattr(plan, "test_type", output.get("test_type", ""))
@@ -1845,29 +1935,27 @@ def render_assumption_failure_guidance(output, plan, df):
         if "方差不齐" in msg or ("方差齐" in msg and "不" in msg):
             homogeneity_failed = True
 
-    # 检查 assumptions 字典
-    for key in ["normality", "homogeneity"]:
-        val = assumptions.get(key)
-        if val is None:
-            continue
-        if isinstance(val, dict):
-            if not val.get("passed", True):
-                if key == "normality":
-                    normality_failed = True
-                elif key == "homogeneity":
-                    homogeneity_failed = True
-        elif isinstance(val, list):
-            for item in val:
-                if isinstance(item, dict) and not item.get("passed", True):
-                    normality_failed = True
-                    break
+    def failed(check):
+        if isinstance(check, (list, tuple)):
+            return any(failed(item) for item in check)
+        if isinstance(check, dict):
+            if "passed" not in check:
+                return any(failed(item) for item in check.values())
+            passed, p = check.get("passed"), check.get("p_value")
+        else:
+            passed, p = getattr(check, "passed", None), getattr(check, "p_value", None)
+        # 未能计算的检验（例如样本不足）不能当成已经拒绝的假设。
+        return passed is not None and not passed and (p is None or pd.notna(p))
+
+    normality_failed |= failed(assumptions.get("normality"))
+    homogeneity_failed |= failed(assumptions.get("homogeneity"))
 
     if not normality_failed and not homogeneity_failed:
         return
 
     # 正态性失败 → 非参数替代（Welch 仍要求正态性，故正态性失败时不推荐）
     nonparametric_map = {
-        "independent_ttest": ("mann_whitney", "Mann-Whitney U 检验", "不依赖正态性假设，比较两组中位数差异"),
+        "independent_ttest": ("mann_whitney", "Mann-Whitney U 检验", "基于秩次比较两个独立组，切换前请核对研究问题。"),
         "paired_ttest": ("wilcoxon", "Wilcoxon 符号秩检验", "配对样本的非参数替代方法"),
         "one_way_anova": ("kruskal_wallis", "Kruskal-Wallis H 检验", "单因素方差分析的非参数替代"),
         "pearson_corr": ("spearman_corr", "Spearman 等级相关", "不依赖正态性，基于秩次的相关系数"),
@@ -1907,7 +1995,7 @@ def render_assumption_failure_guidance(output, plan, df):
         st.markdown("""
         <div style="border:2px solid #2196f3; border-radius:10px; padding:16px; margin:12px 0; background:#e3f2fd;">
         <h4 style="margin:0 0 8px 0; color:#0d47a1;">✅ 方差不齐已自动处理</h4>
-        <p style="margin:4px 0;">系统检测到方差不齐，已自动使用 <strong>Welch 校正</strong>计算 t 检验结果，结果可靠，无需切换方法。</p>
+        <p style="margin:4px 0;">本次 t 检验已使用 <strong>Welch 校正</strong>。若只需校正方差不齐，无需切换方法。</p>
         </div>
         """, unsafe_allow_html=True)
         return
@@ -1921,30 +2009,55 @@ def render_assumption_failure_guidance(output, plan, df):
     </div>
     """, unsafe_allow_html=True)
 
-    dv = getattr(plan, "dependent_vars", [None])
-    dv = dv[0] if dv else None
-    iv = getattr(plan, "independent_vars", [None])
-    iv = iv[0] if iv else None
+    from src.analysis.runner import AnalysisRegistry
+
+    routing = output.get("routing") or {}
+    if not routing.get("hard_route_allowed", True):
+        st.info(routing.get("hard_route_reason") or "请核对样本信息，本次无法一键切换。")
+        return
+    if alt_type not in AnalysisRegistry:
+        st.caption("该方法暂不提供独立的一键切换入口，请核对原检验的校正说明。")
+        return
 
     if st.button(f"🔄 一键切换为 {alt_name}", type="primary", width="stretch",
                  key=f"switch_{alt_type}"):
-        from src.parser.parser import resolve_intent
-        from src.analysis.runner import run_analysis
-        request = f"用{alt_name}分析"
-        if dv:
-            request += f" {dv}"
-        if iv:
-            request += f" 和 {iv} 的差异"
-        new_plan = resolve_intent(df, request)
-        new_output = run_analysis(df, new_plan)
+        # 不重新猜测变量。配对列、分组、缺失策略以及题项范围均继承原计划。
+        try:
+            new_plan = deepcopy(plan)
+            new_plan.test_type = alt_type
+            new_plan.parsed_keywords = []
+            new_plan.raw_request = f"手动切换为{alt_name}"
+            new_output = run_analysis(df, new_plan)
+        except (ValueError, TypeError, KeyError) as exc:
+            st.error(f"切换失败，已保留原结果。{exc}")
+            return
+        error = next((e for e in new_output.get("errors", []) if e.get("severity") == "error"), None)
+        if error or new_output.get("result") is None or new_output.get("test_type") != alt_type:
+            detail = error.get("message") if error else "未生成相应的检验结果。"
+            st.error(f"切换失败，已保留原结果。{detail}")
+            return
+        if not st.session_state.get("undergrad_mode"):
+            detach_wizard_output(st.session_state)
         st.session_state.analysis_output = new_output
         st.session_state.plan = new_plan
-        if "undergrad_wizard_data" in st.session_state:
+        for key in ("_analysis_cache_key", "_ws_export_json", "_ws_export_ts", "_confirmed_multi_run"):
+            st.session_state.pop(key, None)
+        if st.session_state.get("undergrad_mode") and "undergrad_wizard_data" in st.session_state:
             wiz_data = st.session_state.undergrad_wizard_data
+            wiz_data.update(plan=new_plan, analysis_output=new_output)
             if "wizard_results_context" in wiz_data:
                 wiz_data["wizard_results_context"]["test_type"] = new_output.get("test_type", alt_type)
                 wiz_data["wizard_results_context"]["test_name_zh"] = new_output.get("test_name_zh", alt_name)
+                wiz_data["wizard_results_context"]["sample_size"] = getattr(
+                    new_output.get("result"), "n_used", (new_output.get("missing_meta") or {}).get("n_after")
+                )
         st.rerun()
+
+
+def _leave_upload_page(step):
+    """在下一轮渲染前切页，避免重复处理上传控件和已经离开的页面。"""
+    if step == 1 or st.session_state.df is not None:
+        st.session_state.undergrad_step = step
 
 
 def render_undergrad_wizard():
@@ -2048,9 +2161,12 @@ def render_undergrad_wizard():
         return
 
     # ── 分步骤向导 ──
+    resume_wizard(wiz)
     path = wiz.undergrad_path
     step = wiz.undergrad_step
     wiz_data = wiz.undergrad_wizard_data
+    if wiz_data.get("review_required") and step in (4, 5):
+        st.info("自由模式中的结果已更换或清空。请核对向导设置并重新运行，再用于论文。")
 
     # v3.7 N6: 记录断点位置（用户停留在哪一步就记录哪一步）
     try:
@@ -2071,36 +2187,34 @@ def render_undergrad_wizard():
 
     # ── 顶部进度条 ──
     st.title("📚 本科论文助手")
-    cols_title = st.columns([4, 1])
+    cols_title = st.columns([2, 1.5, 1.2])
     with cols_title[0]:
         st.caption(
             f"路径：{'📋 问卷调查研究' if path == 'survey' else '🧪 实验研究'} | "
             f"步骤 {step}/{total_steps}"
         )
     with cols_title[1]:
-        col_a, col_b = st.columns(2)
-        with col_a:
-            if st.button("🔄 回到选题漏斗", key="_wizard_back_to_funnel",
-                         help="返回漏斗修订选题——可选继续修改或新建分支"):
-                st.session_state["_wizard_back_dialog"] = True
-        with col_b:
-            # v3.4 文献综述工作台入口
-            if st.button("📚 文献综述", key="_wizard_to_literature_review",
-                         help="打开文献综述工作台（搜索/笔记/矩阵/Gap 分析）"):
-                from src.utils.workspace import (
-                    get_upstream_state as _gus,
-                    update_last_position as _ulp,
-                )
-                _us = _gus(st.session_state)
-                _us["phase"] = "literature_review"
-                _ulp("literature_review", session_state=st.session_state)
-                try:
-                    from src.utils.autosave import trigger_autosave
-                    from src.utils.workspace import build_workspace_snapshot
-                    trigger_autosave(st.session_state, build_workspace_snapshot, force=True)
-                except Exception:
-                    pass
-                st.rerun()
+        if st.button("🔄 回到选题漏斗", key="_wizard_back_to_funnel",
+                     help="返回漏斗修订选题——可选继续修改或新建分支"):
+            st.session_state["_wizard_back_dialog"] = True
+    with cols_title[2]:
+        # v3.4 文献综述工作台入口
+        if st.button("📚 文献综述", key="_wizard_to_literature_review",
+                     help="打开文献综述工作台（搜索/笔记/矩阵/Gap 分析）"):
+            from src.utils.workspace import (
+                get_upstream_state as _gus,
+                update_last_position as _ulp,
+            )
+            _us = _gus(st.session_state)
+            _us["phase"] = "literature_review"
+            _ulp("literature_review", session_state=st.session_state)
+            try:
+                from src.utils.autosave import trigger_autosave
+                from src.utils.workspace import build_workspace_snapshot
+                trigger_autosave(st.session_state, build_workspace_snapshot, force=True)
+            except Exception:
+                pass
+            st.rerun()
 
     # v3.3 二级确认对话框
     if st.session_state.get("_wizard_back_dialog"):
@@ -2134,16 +2248,19 @@ def render_undergrad_wizard():
     progress = step / total_steps
     st.progress(progress, text=f"第 {step} 步：{step_names[step - 1]}")
 
-    # ── 步骤导航 ──
-    nav_cols = st.columns(total_steps)
+    # 七列在窄屏上会堆叠成七行。用一个有序列表标明当前步骤和已完成项。
+    items = []
     for i, name in enumerate(step_names, 1):
-        with nav_cols[i - 1]:
-            if i < step:
-                st.markdown(f"✅ ~~{name}~~")
-            elif i == step:
-                st.markdown(f"**🔵 {name}**")
-            else:
-                st.markdown(f"⚪ {name}")
+        state = "complete" if i < step else "active" if i == step else "pending"
+        current = ' aria-current="step"' if i == step else ""
+        items.append(
+            f'<li class="psy-stepper psy-stepper--{state}"{current}>'
+            f'<span aria-hidden="true">{"✓" if i < step else i}</span> {name}</li>'
+        )
+    st.markdown(
+        f'<ol class="psy-wizard-steps" aria-label="论文助手步骤">{"".join(items)}</ol>',
+        unsafe_allow_html=True,
+    )
 
     # ── v2.9: 全局状态徽章 ──
     _render_status_badges()
@@ -2427,34 +2544,14 @@ def render_undergrad_wizard():
                 if st.button("📋 加载问卷示例数据", width="stretch",
                              help="200名被试的社交焦虑问卷数据（含焦虑总分、维度分、自尊分）"):
                     demo_df = generate_demo_questionnaire_data(200)
-                    wiz.df = demo_df
-                    wiz.meta = {
-                        "source_type": "csv", "row_count": len(demo_df),
-                        "col_count": len(demo_df.columns), "file_name": "demo_questionnaire.csv",
-                    }
-                    wiz.inspector = inspect_dataframe(demo_df)
-                    wiz.file_name = "demo_questionnaire.csv"
-                    wiz.analysis_output = None
-                    wiz.plan = None
-                    wiz_data["data_loaded"] = True
-                    wiz_data["is_demo"] = True
+                    _load_wizard_table(wiz, demo_df, "demo_questionnaire.csv", demo=True)
                     st.success(f"✅ 已加载问卷示例数据 ({len(demo_df)} 名被试, {len(demo_df.columns)} 个变量)")
                     st.rerun()
             with demo_col2:
                 if st.button("🧪 加载实验示例数据", width="stretch",
                              help="80名被试的认知实验数据（实验组/控制组，前测/后测）"):
                     demo_df = generate_demo_experiment_data(40)
-                    wiz.df = demo_df
-                    wiz.meta = {
-                        "source_type": "csv", "row_count": len(demo_df),
-                        "col_count": len(demo_df.columns), "file_name": "demo_experiment.csv",
-                    }
-                    wiz.inspector = inspect_dataframe(demo_df)
-                    wiz.file_name = "demo_experiment.csv"
-                    wiz.analysis_output = None
-                    wiz.plan = None
-                    wiz_data["data_loaded"] = True
-                    wiz_data["is_demo"] = True
+                    _load_wizard_table(wiz, demo_df, "demo_experiment.csv", demo=True)
                     st.success(f"✅ 已加载实验示例数据 ({len(demo_df)} 名被试, {len(demo_df.columns)} 个变量)")
                     st.rerun()
             demo_col3, demo_col4 = st.columns(2)
@@ -2462,34 +2559,14 @@ def render_undergrad_wizard():
                 if st.button("🔄 加载重复测量示例", width="stretch",
                              help="50名被试×3个时间点的焦虑追踪数据（T1→T2→T3递减趋势）"):
                     demo_df = generate_demo_repeated_measures_data(50)
-                    wiz.df = demo_df
-                    wiz.meta = {
-                        "source_type": "csv", "row_count": len(demo_df),
-                        "col_count": len(demo_df.columns), "file_name": "demo_repeated_measures.csv",
-                    }
-                    wiz.inspector = inspect_dataframe(demo_df)
-                    wiz.file_name = "demo_repeated_measures.csv"
-                    wiz.analysis_output = None
-                    wiz.plan = None
-                    wiz_data["data_loaded"] = True
-                    wiz_data["is_demo"] = True
+                    _load_wizard_table(wiz, demo_df, "demo_repeated_measures.csv", demo=True)
                     st.success(f"✅ 已加载重复测量示例 ({len(demo_df)} 名被试, {len(demo_df.columns)} 个变量)")
                     st.rerun()
             with demo_col4:
                 if st.button("📊 加载多组干预示例", width="stretch",
                              help="120名被试×4组干预数据（1对照组+3实验组，前测/后测）"):
                     demo_df = generate_demo_multi_group_data(30)
-                    wiz.df = demo_df
-                    wiz.meta = {
-                        "source_type": "csv", "row_count": len(demo_df),
-                        "col_count": len(demo_df.columns), "file_name": "demo_multi_group.csv",
-                    }
-                    wiz.inspector = inspect_dataframe(demo_df)
-                    wiz.file_name = "demo_multi_group.csv"
-                    wiz.analysis_output = None
-                    wiz.plan = None
-                    wiz_data["data_loaded"] = True
-                    wiz_data["is_demo"] = True
+                    _load_wizard_table(wiz, demo_df, "demo_multi_group.csv", demo=True)
                     st.success(f"✅ 已加载多组干预示例 ({len(demo_df)} 名被试, {len(demo_df.columns)} 个变量)")
                     st.rerun()
             demo_col5, _ = st.columns([1, 1])
@@ -2497,17 +2574,7 @@ def render_undergrad_wizard():
                 if st.button("🔗 加载中介效应示例", width="stretch",
                              help="150名被试的中介模型数据（培训→学习动机→学业成绩, ab路径显著）"):
                     demo_df = generate_demo_mediation_data(150)
-                    wiz.df = demo_df
-                    wiz.meta = {
-                        "source_type": "csv", "row_count": len(demo_df),
-                        "col_count": len(demo_df.columns), "file_name": "demo_mediation.csv",
-                    }
-                    wiz.inspector = inspect_dataframe(demo_df)
-                    wiz.file_name = "demo_mediation.csv"
-                    wiz.analysis_output = None
-                    wiz.plan = None
-                    wiz_data["data_loaded"] = True
-                    wiz_data["is_demo"] = True
+                    _load_wizard_table(wiz, demo_df, "demo_mediation.csv", demo=True)
                     st.success(f"✅ 已加载中介效应示例 ({len(demo_df)} 名被试, {len(demo_df.columns)} 个变量)")
                     st.rerun()
 
@@ -2531,20 +2598,7 @@ def render_undergrad_wizard():
                             key=f"hr_demo_{spec['key']}",
                         ):
                             demo_df = spec["loader"]()
-                            wiz.df = demo_df
-                            wiz.meta = {
-                                "source_type": "csv",
-                                "row_count": len(demo_df),
-                                "col_count": len(demo_df.columns),
-                                "file_name": f"demo_hr_{spec['key']}.csv",
-                            }
-                            wiz.inspector = inspect_dataframe(demo_df)
-                            wiz.file_name = f"demo_hr_{spec['key']}.csv"
-                            wiz.analysis_output = None
-                            wiz.plan = None
-                            wiz_data["data_loaded"] = True
-                            wiz_data["is_demo"] = True
-                            wiz_data["is_hr_demo"] = True
+                            _load_wizard_table(wiz, demo_df, f"demo_hr_{spec['key']}.csv", demo=True, hr=True)
                             st.success(
                                 f"✅ 已加载 {spec['title']} "
                                 f"({len(demo_df)} 行, {len(demo_df.columns)} 列)"
@@ -2578,42 +2632,48 @@ def render_undergrad_wizard():
                     if col2.button("恢复", key=f"restore_{rf['dataset_id']}"):
                         restored_df = restore_dataset(rf["dataset_id"])
                         if restored_df is not None:
-                            wiz.df = restored_df
-                            wiz.file_name = rf.get("display_name", "restored")
-                            wiz.meta = {"row_count": len(restored_df), "col_count": len(restored_df.columns)}
-                            wiz.inspector = inspect_dataframe(restored_df)
-                            wiz.analysis_output = None
-                            wiz.plan = None
-                            wiz_data["data_loaded"] = True
+                            _load_wizard_table(wiz, restored_df, rf.get("display_name", "restored"))
                             st.rerun()
-                if st.button("🗑️ 清除所有最近数据", key="clear_recent_datasets"):
-                    clear_all()
-                    st.rerun()
+                        else:
+                            st.warning("无法读取最近数据快照，当前数据未改变。")
+                confirm = st.checkbox("确认清除以上本地副本，保留项目和原始文件", key="confirm_clear_recent")
+                if st.button("🗑️ 清除所有最近数据", key="clear_recent_datasets", disabled=not confirm):
+                    if clear_all():
+                        st.rerun()
+                    else:
+                        st.warning("部分本地副本或索引未能清除，请检查目录权限后重试。")
 
+        keep_recent = st.checkbox(
+            "将之后上传的数据保存在本机「最近使用的数据集」",
+            value=wiz.get("_store_recent_uploads", True), key="wizard_keep_recent",
+            help="最多保留 5 份。关闭后不会为接下来上传的文件创建副本。已有副本、项目和项目自动保存不受影响。",
+        )
+        wiz["_store_recent_uploads"] = keep_recent
         uploaded_file = st.file_uploader(
             "拖拽数据文件到此处或点击上传",
-            type=["csv", "xlsx", "xls", "sav", "json", "jsonl", "docx", "md", "markdown"],
-            help="支持 CSV、Excel (.xlsx/.xls)、SPSS (.sav)、jsPsych (.json/.jsonl)、Word 表格 (.docx)、Markdown 表格 (.md) 格式",
-            key="wizard_file_uploader",
+            type=["csv", "tsv", "xlsx", "xls", "sav", "json", "jsonl", "docx", "md", "markdown"],
+            help=f"单个文件上限 {MAX_FILE_SIZE_MB} MB。支持 CSV、TSV、Excel、SPSS、jsPsych、Word 和 Markdown 表格。",
+            key="wizard_file_uploader" + wiz.get("_wizard_file_uploader_suffix", ""),
         )
 
         if uploaded_file is not None:
-            current_name = uploaded_file.name
-            if current_name != wiz.file_name:
-                wiz.file_name = current_name
-                try:
-                    with st.spinner("正在加载数据..."):
-                        df, meta = load_data(uploaded_file)
-                        wiz.df = df
-                        wiz.meta = meta
-                        wiz.inspector = inspect_dataframe(df)
-                        wiz.analysis_output = None
-                        wiz.plan = None
-                        wiz_data["data_loaded"] = True
-                        save_dataset(df, current_name)
-                except Exception as e:
-                    st.error(f"❌ 数据加载失败：{e}")
-                    wiz.df = None
+            try:
+                candidate = prepare_upload(uploaded_file)
+            except Exception as exc:
+                reason = upload_error_message(exc, uploaded_file.name)
+                suffix = " 已保留当前数据和分析结果。" if wiz.df is not None else ""
+                st.error(f"数据加载失败。{reason}{suffix}")
+            else:
+                if candidate is not None:
+                    prepared = bool(wiz.get("_ws_export_json"))
+                    reloading = wiz.get("_uploaded_file_identity") == candidate["identity"]
+                    commit_loaded_dataset(wiz, source="wizard", **candidate)
+                    if keep_recent and not save_dataset(wiz.df, wiz.file_name):
+                        st.caption("数据已载入。本次未生成最近数据快照，请保留原文件。")
+                    if prepared or reloading:
+                        st.rerun()
+        else:
+            wiz.pop("_upload_preview", None)
 
         if wiz.df is not None:
             meta = wiz.meta
@@ -2623,27 +2683,23 @@ def render_undergrad_wizard():
             )
             with st.expander("📋 数据预览（前10行）"):
                 st.dataframe(wiz.df.head(10), width="stretch")
+            render_import_details(meta, wiz.df)
 
             # v3.9 U5: PII 隐私风险检测
             render_pii_warning(wiz.df)
 
             # v3.9 N9: jsPsych 长→宽 auto-pivot
-            if meta.get("source_type") == "jspsych_json":
+            if meta.get("source_type") == "jspsych_json" or wiz.get("_jspsych_long_df") is not None:
                 _render_jspsych_pivot_panel(wiz)
 
         st.divider()
         col_left, col_right = st.columns([1, 1])
         with col_left:
-            if st.button("⬅️ 上一步", width="stretch"):
-                wiz.undergrad_step = 1
-                st.rerun()
+            st.button("⬅️ 上一步", width="stretch", on_click=_leave_upload_page, args=(1,))
         with col_right:
-            if st.button("下一步 ➡️", type="primary", width="stretch"):
-                if wiz.df is None:
-                    st.error("请先上传数据文件！")
-                else:
-                    wiz.undergrad_step = 3
-                    st.rerun()
+            if st.button("下一步 ➡️", type="primary", width="stretch",
+                         on_click=_leave_upload_page, args=(3,)) and wiz.df is None:
+                st.error("请先上传数据文件！")
 
     # ================================================================
     # 步骤 3: 查看数据
@@ -2660,20 +2716,17 @@ def render_undergrad_wizard():
             var_data.append({
                 "变量名": col,
                 "类型": VAR_ROLE_LABELS.get(info["type"], info["type"]),
-                "非缺失值": info.get("n_valid", info.get("n", "?")),
+                "非缺失值": len(df) - info.get("n_missing", 0),
                 "缺失值": info.get("n_missing", 0),
                 "唯一值数": info.get("n_unique", "?"),
             })
         st.dataframe(pd.DataFrame(var_data), width="stretch")
 
-        numeric_cols = [c for c, info in inspector.items()
-                       if info.get("type") in ("continuous", "numeric", "float", "int")]
+        numeric_cols, cat_cols = wizard_columns(inspector)
         if numeric_cols:
             with st.expander("📊 描述性统计（数值变量）"):
                 st.dataframe(df[numeric_cols].describe(), width="stretch")
 
-        cat_cols = [c for c, info in inspector.items()
-                    if info.get("type") in ("categorical", "object", "string", "str")]
         if cat_cols:
             with st.expander("📊 分类变量分布"):
                 for col in cat_cols:
@@ -2693,12 +2746,23 @@ def render_undergrad_wizard():
                 "按系统检测到的问题逐项处理，每步可撤销。"
                 "处理日志会自动写入论文方法部分。"
             )
-            cleaned_df, clean_log = render_cleaning_wizard(df, key_prefix="wiz_clean")
-            # 同步清洗结果到向导主 df
-            if clean_log and len(clean_log) > 0:
-                wiz.df = cleaned_df
-                wiz_data["df"] = cleaned_df
-                wiz_data["cleaning_log_md"] = cleaning_log_to_method_paragraph(clean_log)
+            if wiz.get("_wiz_clean_applied") is not df:
+                # 保留进入清洗前的独立来源。切换数据后，旧处理记录不能应用到新表。
+                wiz["_wiz_clean_origin"] = wiz["_wiz_clean_applied"] = wiz["wiz_clean_df"] = df
+                wiz["wiz_clean_log"] = []
+                wiz["_wiz_clean_prior_log"] = wiz_data.get("cleaning_log_md", "")
+            cleaned_df, clean_log = render_cleaning_wizard(wiz["_wiz_clean_origin"], key_prefix="wiz_clean")
+            if cleaned_df is not df:
+                _refresh_wizard_table(wiz, cleaned_df, wiz.meta or {})
+                wiz["_wiz_clean_applied"] = cleaned_df
+                combined_log = "\n".join(filter(None, (
+                    wiz.get("_wiz_clean_prior_log"), cleaning_log_to_method_paragraph(clean_log)
+                )))
+                if combined_log:
+                    wiz_data["cleaning_log_md"] = combined_log
+                else:
+                    wiz_data.pop("cleaning_log_md", None)
+                st.rerun()
 
         st.divider()
         col_left, col_right = st.columns([1, 1])
@@ -2723,10 +2787,7 @@ def render_undergrad_wizard():
 
         st.markdown("#### 🎯 方法选择助手")
 
-        numeric_cols = [c for c, info in inspector.items()
-                       if info.get("type") in ("continuous", "numeric", "float", "int")]
-        cat_cols = [c for c, info in inspector.items()
-                    if info.get("type") in ("categorical", "object", "string", "str")]
+        numeric_cols, cat_cols = wizard_columns(inspector)
 
         col_q1, col_q2 = st.columns(2)
         with col_q1:
@@ -2864,7 +2925,7 @@ def render_undergrad_wizard():
             """)
 
         elif analysis_goal == "检验类别变量关联":
-            recommended = "chi_square"
+            recommended = "chi_square_independence"
             st.success("🎯 **推荐：卡方检验 (χ²)**")
             st.markdown("""
             **适用条件**: 你的自变量和因变量都是类别变量（如：性别 × 是否通过考试）。
@@ -2927,7 +2988,8 @@ def render_undergrad_wizard():
                 wiz.undergrad_step = 3
                 st.rerun()
         with col_right:
-            if st.button("下一步 ➡️", type="primary", width="stretch", key="step4_next"):
+            if st.button("下一步 ➡️", type="primary", width="stretch", key="step4_next",
+                         disabled=not recommended):
                 wiz.undergrad_step = 5
                 st.rerun()
 
@@ -2941,48 +3003,12 @@ def render_undergrad_wizard():
         df = wiz.df
         inspector = wiz.inspector
         recommended = wiz_data.get("recommended_method")
-
-        numeric_cols = [c for c, info in inspector.items()
-                       if info.get("type") in ("continuous", "numeric", "float", "int")]
-        cat_cols = [c for c, info in inspector.items()
-                    if info.get("type") in ("categorical", "object", "string", "str")]
-
-        col_dv, col_iv = st.columns(2)
-        with col_dv:
-            selected_dv = st.selectbox(
-                "选择因变量 (DV) / 分析变量",
-                numeric_cols if numeric_cols else ["（未检测到数值变量）"],
-                key="wiz_dv",
-            )
-        with col_iv:
-            if recommended in ("independent_ttest", "one_way_anova", "mann_whitney", "kruskal_wallis"):
-                selected_iv = st.selectbox(
-                    "选择分组变量 (IV)",
-                    cat_cols if cat_cols else ["（未检测到分类变量）"],
-                    key="wiz_iv",
-                )
-            elif recommended in ("pearson_corr", "partial_corr"):
-                additional_vars = st.multiselect(
-                    "选择要分析的变量（至少2个）",
-                    numeric_cols,
-                    default=numeric_cols[:min(2, len(numeric_cols))] if numeric_cols else [],
-                    key="wiz_corr_vars",
-                )
-
-        with st.expander("⚙ 高级分析选项"):
-            confidence = st.slider("置信水平", 0.80, 0.99, 0.95, 0.01, key="wiz_confidence")
-
-        st.divider()
-        st.markdown("#### 📋 分析配置摘要")
-        config_lines = [f"- **推荐方法**: {get_test_name(recommended)}"]
-        if selected_dv:
-            config_lines.append(f"- **因变量**: {selected_dv}")
-        if recommended in ("independent_ttest", "one_way_anova", "mann_whitney", "kruskal_wallis") and cat_cols:
-            config_lines.append(f"- **分组变量**: {selected_iv}")
-        if recommended in ("pearson_corr", "partial_corr") and "additional_vars" in dir():
-            config_lines.append(f"- **分析变量**: {', '.join(additional_vars) if additional_vars else '（未选择）'}")
-        config_lines.append(f"- **置信水平**: {confidence:.0%}")
-        st.markdown("\n".join(config_lines))
+        previous = last_wizard_plan(wiz_data) or wiz.get("plan")
+        plan = render_plan_settings(recommended, inspector, previous)
+        if isinstance(df, pd.DataFrame):
+            from src.analysis.data_quality import plan_columns
+            selected = plan_columns(plan) if plan else None
+            render_missingness_preflight(df, selected)
 
         st.divider()
         col_left, col_mid, col_right = st.columns([1, 1, 1])
@@ -2991,60 +3017,51 @@ def render_undergrad_wizard():
                 wiz.undergrad_step = 4
                 st.rerun()
         with col_mid:
-            run_btn = st.button("🔍 运行分析", type="primary", width="stretch", key="step5_run")
+            run_btn = st.button("🔍 运行分析", type="primary", width="stretch", key="step5_run",
+                                disabled=plan is None)
 
-        if run_btn:
-            if not selected_dv or selected_dv == "（未检测到数值变量）":
-                st.error("请选择因变量！")
-            elif (recommended in ("independent_ttest", "one_way_anova", "mann_whitney", "kruskal_wallis")
-                  and (not cat_cols or selected_iv == "（未检测到分类变量）")):
-                st.error("请选择分组变量！")
-            else:
-                spinner_messages = {
-                    "mediation": "运行 5000 次 Bootstrap 模拟检验间接效应，约 10–30 秒...",
-                    "efa": "进行平行分析与因子提取，可能需要数十秒...",
-                    "cfa": "拟合 CFA 模型并估计参数，请稍候...",
-                    "moderation": "拟合调节模型并计算简单斜率...",
-                    "hierarchical_regression": "依次拟合层次回归模型...",
-                }
-                spinner_text = spinner_messages.get(recommended, "正在分析...")
-                with st.spinner(spinner_text):
-                    if recommended in ("independent_ttest", "one_way_anova", "mann_whitney", "kruskal_wallis"):
-                        request_text = f"比较 {selected_iv} 各组在 {selected_dv} 上的差异"
-                    elif recommended == "pearson_corr":
-                        corr_vars = additional_vars if "additional_vars" in dir() else numeric_cols[:2]
-                        request_text = f"分析 {'、'.join(corr_vars)} 之间的相关性"
-                    elif recommended == "paired_ttest":
-                        request_text = f"比较 {selected_dv} 的前后测差异"
-                    else:
-                        request_text = f"对 {selected_dv} 进行 {recommended}"
+        if run_btn and plan is not None:
+            spinner_messages = {
+                "mediation": "正在执行 Bootstrap 重采样，完成后可核对区间和有效次数…",
+                "efa": "进行平行分析与因子提取，可能需要数十秒...",
+                "moderation": "拟合调节模型并计算简单斜率...",
+            }
+            with st.spinner(spinner_messages.get(plan.test_type, "正在分析...")):
+                from src.questionnaire.import_cleaning import bridge_item_ranges_to_plan
+                from src.ui.questionnaire_import_panel import _CLEANED_KEY
+                bridge_item_ranges_to_plan(plan, st.session_state.get(_CLEANED_KEY), df)
+                output = run_analysis(df, plan)
 
-                    plan = resolve_intent(df, request_text, col_info=inspector)
-                    # s1025-03 工单-1：问卷清洗带域时随数据附挂（键⊆列才挂，防错域传播）
-                    from src.questionnaire.import_cleaning import bridge_item_ranges_to_plan
-                    from src.ui.questionnaire_import_panel import _CLEANED_KEY
-                    bridge_item_ranges_to_plan(plan, st.session_state.get(_CLEANED_KEY), df)
-                    wiz.plan = plan
-                    output = run_analysis(df, plan)
-                    wiz.analysis_output = output
-                    # 保存分析上下文，供第7步论文生成使用
-                    wiz_data["wizard_results_context"] = {
-                        "test_type": output.get("test_type", recommended),
-                        "test_name_zh": output.get("test_name_zh", get_test_name(recommended)),
-                        "sample_size": len(df),
-                        "dv": selected_dv,
-                        "iv": selected_iv if recommended in ("independent_ttest", "one_way_anova", "mann_whitney", "kruskal_wallis") else None,
-                        "variables": list(df.columns),
-                    }
-                    wiz.undergrad_step = 6
-                    # v3.0: 分析完成后触发 autosave（节流 30s）
-                    try:
-                        from src.utils.autosave import trigger_autosave
-                        from src.utils.workspace import build_workspace_snapshot
-                        trigger_autosave(st.session_state, build_workspace_snapshot)
-                    except Exception:
-                        pass
-                    st.rerun()
+            failures = [e for e in output.get("errors", []) if e.get("severity") == "error"]
+            if failures:
+                for error in failures:
+                    st.error(error["message"])
+                st.info("本次未完成，原来的分析结果和下载仍然保留。请核对本次设置。")
+                return
+            if output.get("test_type") != plan.test_type or output.get("result") is None:
+                st.error("指定方法未产生检验结果，请核对设置。原结果已保留。")
+                return
+            wiz.plan, wiz.analysis_output = plan, output
+            wiz_data.pop("last_wizard_settings", None)
+            wiz_data.pop("review_required", None)
+            wiz_data.update(df=df, inspector=wiz.inspector, plan=plan, analysis_output=output)
+            for key in ("_analysis_cache_key", "_confirmed_multi_run", "_ws_export_json", "_ws_export_ts"):
+                wiz.pop(key, None)
+            bind_output(wiz, output)
+            dependent, independent = plan.dependent_vars, plan.independent_vars
+            wiz_data["wizard_results_context"] = {
+                "test_type": plan.test_type,
+                "test_name_zh": output.get("test_name_zh", get_test_name(plan.test_type)),
+                "sample_size": getattr(output["result"], "n_used", (output.get("missing_meta") or {}).get("n_after")),
+                "dv": dependent[0] if dependent else independent[-1],
+                "iv": independent[0] if independent else None,
+                "variables": list(df.columns),
+            }
+            wiz.undergrad_step = 6
+            from src.utils.autosave import trigger_autosave
+            from src.utils.workspace import build_workspace_snapshot
+            trigger_autosave(wiz, build_workspace_snapshot, force=True)
+            st.rerun()
 
     # ================================================================
     # 步骤 6: 查看结果与导出
@@ -3068,17 +3085,31 @@ def render_undergrad_wizard():
             test_name = get_test_name(plan.test_type)
             st.markdown(f"""
             <div class="info-box">
-            <strong>🔬 分析方法：{test_name}</strong><br>
-            识别关键词：{'、'.join(plan.parsed_keywords) if plan.parsed_keywords else '用户指定'}
+            <strong>🔬 分析方法：{html.escape(test_name)}</strong><br>
+            识别关键词：{html.escape('、'.join(map(str, plan.parsed_keywords))) if plan.parsed_keywords else '用户指定'}
             </div>
             """, unsafe_allow_html=True)
 
         for err in output.get("errors", []):
             if err["severity"] == "error":
-                st.markdown(f'<div class="error-box">❌ {err["message"]}</div>', unsafe_allow_html=True)
+                st.error(err["message"])
             else:
-                st.markdown(f'<div class="warning-box">⚠ {err["message"]}</div>', unsafe_allow_html=True)
+                st.warning(err["message"])
+        if any(err.get("severity") == "error" for err in output.get("errors", [])):
+            if st.button("返回第 5 步修改设置", key="failed_step6_back"):
+                wiz.undergrad_step = 5
+                st.rerun()
+            st.stop()
 
+        from src.ui.renderers import render_preprocessing_record
+        render_preprocessing_record(output)
+        if output.get("_workspace_summary"):
+            from src.ui.renderers import render_saved_analysis
+            render_saved_analysis(output)
+            if st.button("返回第 5 步重新分析", key="restored_step6_back"):
+                wiz.undergrad_step = 5
+                st.rerun()
+            return
         render_assumption_failure_guidance(output, plan, df)
 
         desc = output.get("descriptive")
@@ -3101,7 +3132,8 @@ def render_undergrad_wizard():
             st.subheader(f"📈 {output.get('test_name_zh', '分析结果')}")
             summary = format_result_summary(output)
             if summary:
-                st.markdown(f'<div class="info-box">{summary}</div>', unsafe_allow_html=True)
+                with st.container(border=True):
+                    st.text(summary)
             render_result_table(result)
 
             # Phase 1.3: 假设违反路由建议横幅 + 事后样本量建议
@@ -3126,18 +3158,20 @@ def render_undergrad_wizard():
             &nbsp;&nbsp; 📏 <strong>η² (eta-squared)</strong>: 0.01=小, 0.06=中, 0.14=大<br>
             &nbsp;&nbsp; 📏 <strong>r (相关系数)</strong>: 0.1=弱, 0.3=中, 0.5=强</p>
 
-            <p><strong>置信区间 (CI)</strong>：真实效应量可能落在的范围。<br>
-            &nbsp;&nbsp; 95% CI 表示：如果重复研究100次，约有95次的真实值落在这个区间内。</p>
+            <p><strong>置信区间 (CI)</strong>：请核对结果表中的置信水平、差值顺序和所用样本。</p>
             </div>
             """, unsafe_allow_html=True)
 
         charts_data = output.get("charts_data", {})
         if charts_data:
             st.subheader("📉 可视化图表")
-            render_charts(
-                charts_data, df,
-                ctx=wiz_data.get("wizard_results_context", {}),
-            )
+            plotted = prepare_chart_frame(df, output)
+            if plotted is not None:
+                render_charts(
+                    charts_data, plotted,
+                    ctx={**(wiz_data.get("wizard_results_context") or {}),
+                         "snapshot_id": output.get("snapshot_id")},
+                )
 
             # v3.0: 第 6 步加 AI 助教，方便看完结果直接问
             _render_ai_tutor(
@@ -3150,11 +3184,11 @@ def render_undergrad_wizard():
                 st.markdown("""
                 <div style="font-size:0.9em; line-height:1.8;">
                 <p><strong>📊 柱状图/箱线图</strong>：<br>
-                - 柱子的高度代表均值，误差线代表95%置信区间<br>
+                - 柱子的高度代表均值，误差线表示均值的标准误（SEM）<br>
                 - 箱线图中的横线是中位数，盒子是中间50%数据范围</p>
 
                 <p><strong>📈 散点图</strong>：<br>
-                - 每个点代表一个被试<br>
+                - 每个点代表参与绘制的一个有效观测<br>
                 - 点的分布趋势显示了两个变量的关系方向和强度<br>
                 - 如果点从坐下到右上分布，表明正相关</p>
                 </div>
@@ -3283,13 +3317,14 @@ def render_undergrad_wizard():
             # s1007-04：静默点补观测（s1002-19 同款）——仍吞异常，仅留痕
             logger.warning("向导亮点提示渲染失败（已跳过，不影响渲染）: %s", exc)
 
+        output = wiz.analysis_output
+        bind_output(st.session_state, output)
         # v2.9: 未完成事项提醒（在交付包卡片之前）
         _render_unfinished_reminders()
 
-        # v2.9: 论文交付包顶部卡片
-        _render_delivery_package_top_card()
+        # 在 Word 和手册控件计算完成后再填充，避免打包时还拿到上一轮的文件。
+        delivery_card = st.container()
 
-        output = wiz.analysis_output
         plan = wiz.plan
         ctx = wiz_data.get("wizard_results_context", {})
 
@@ -3300,111 +3335,55 @@ def render_undergrad_wizard():
                 st.rerun()
             st.stop()
 
-        test_type = ctx.get("test_type", output.get("test_type", "unknown"))
+        if output.get("_workspace_summary"):
+            st.info("本项目保存了结果汇总。请先回到分析结果查看表格，重新运行后再生成新草稿。")
+            if st.button("查看已存结果", key="restored_step7_back"):
+                wiz.undergrad_step = 6
+                st.rerun()
+            return
+        test_type = output.get("test_type") or ctx.get("test_type", "unknown")
         test_name = ctx.get("test_name_zh", output.get("test_name_zh", "未知"))
-        sample_n = ctx.get("sample_size", "?")
         dv_name = ctx.get("dv", "因变量")
         iv_name = ctx.get("iv", "分组变量")
+        from src.output.wizard_draft import result_paragraph, sample_note
+        from src.version import APP_VERSION_LABEL
 
-        # ── 提取统计量 ──
-        result = output.get("result")
-        stat_info = {}
-        if test_type in ("independent_ttest", "paired_ttest"):
-            if hasattr(result, "t_statistic"):
-                stat_info["t"] = result.t_statistic
-                stat_info["df"] = getattr(result, "df", sample_n - 2)
-        elif test_type == "one_way_anova":
-            if hasattr(result, "table") and result.table is not None:
-                table = result.table
-                if "F" in table.columns:
-                    stat_info["F"] = table["F"].iloc[0] if len(table) > 0 else None
-                    stat_info["df1"] = table.get("df", [None])[0] if "df" in table.columns else None
-        elif test_type in ("pearson_corr", "spearman_corr", "partial_corr"):
-            if hasattr(result, "corr_matrix") and result.corr_matrix is not None:
-                cm = result.corr_matrix
-                if hasattr(cm, "iloc"):
-                    stat_info["r"] = cm.iloc[0, 1] if cm.shape[0] > 1 and cm.shape[1] > 1 else None
-
-        p_value = output.get("p_value", getattr(result, "p_value", None) if result else None)
-        effect_size = output.get("effect_size", getattr(result, "effect_size", None) if result else None)
-        ci_lower = output.get("ci_lower", None)
-        ci_upper = output.get("ci_upper", None)
-
-        # ── 方法描述模板选择 ──
-        method_templates = {
-            "independent_ttest": "独立样本t检验",
-            "paired_ttest": "配对样本t检验",
-            "one_way_anova": "单因素方差分析 (One-Way ANOVA)",
-            "pearson_corr": "Pearson相关分析",
-            "spearman_corr": "Spearman秩相关分析",
-            "partial_corr": "偏相关分析",
-            "mann_whitney": "Mann-Whitney U检验",
-            "kruskal_wallis": "Kruskal-Wallis H检验",
-            "mediation": "Bootstrap中介效应分析",
-            "moderation": "调节效应分析",
-            "cronbach_alpha": "Cronbach's α信度分析",
-            "efa": "探索性因素分析 (EFA)",
-            "chi_square": "卡方检验 (χ²)",
-        }
-
-        st.markdown("#### 🔧 调整方法描述")
-        selected_method_label = st.selectbox(
-            "分析方法描述模板",
-            list(method_templates.values()),
-            index=list(method_templates.keys()).index(test_type) if test_type in method_templates else 0,
-            key="paper_method_select",
-        )
+        # 方法标签始终跟随已经完成的检验，避免换了模板却沿用旧统计量。
+        selected_method_label = output.get("test_name_zh") or test_name
+        st.markdown("#### 调整方法描述")
+        st.caption(f"当前分析方法为{selected_method_label}。如需变更方法，请回到第 5 步重新运行。")
 
         # ── 补充研究信息 ──
         with st.expander("📝 补充研究背景信息（可选）"):
-            paper_alpha = st.text_input(
-                "显著性水平", value=".05",
-                help="通常设为 .05",
-            )
-            paper_tail = st.selectbox(
-                "检验方向", ["双侧检验", "单侧检验"],
-                help="如无特殊理由，选双侧检验",
-            )
             software_name = st.text_input(
                 "统计软件名称与版本",
-                value="SPSS 26.0",
-                help="如实填写你计划使用的统计软件",
+                value=f"心理学研究工具 {APP_VERSION_LABEL}",
+                help="请根据实际分析环境核对软件及版本。",
             )
             sample_desc = st.text_area(
-                "被试描述",
-                value=f"本研究共招募 {sample_n} 名被试。",
-                height=60,
+                "样本与数据说明",
+                value=sample_note(output),
+                height=90,
+                help="输入数据行数可能不同于实际招募人数。请按研究记录补充招募和排除情况。",
             )
 
         # ── 生成论文片段 ──
         st.divider()
         st.markdown("#### 📄 生成结果")
 
-        tab_method, tab_result, tab_combined = st.tabs(["方法部分", "结果部分", "完整草稿"])
+        # 完整草稿为默认页。首次引导提示消失时，即便旧版 Streamlit 重置页签，
+        # 调整导出参数后仍能在原处找到生成和下载按钮。
+        tab_combined, tab_method, tab_result = st.tabs(["完整草稿与下载", "方法部分", "结果部分"])
 
         with tab_method:
             # 构建方法段落
-            tail_label = "双侧" if "双侧" in paper_tail else "单侧"
             cleaning_paragraph = wiz_data.get("cleaning_log_md", "")
             cleaning_text = f"\n\n{cleaning_paragraph}" if cleaning_paragraph else ""
-            method_text = f"""### 数据分析方法
-
-{sample_desc}所有数据分析使用 {software_name} 完成。{cleaning_text}
-
-本研究采用{selected_method_label}，显著性水平设为 α = {paper_alpha}（{tail_label}）。在分析前，对数据进行了正态性检验和方差齐性检验（如适用）。效应量及其95%置信区间依据APA第7版标准报告。"""
-
-            if test_type == "independent_ttest":
-                method_text += f"""
-
-以{iv_name}为自变量（分组变量），以{dv_name}为因变量，进行{selected_method_label}。"""
-            elif test_type == "one_way_anova":
-                method_text += f"""
-
-以{iv_name}为自变量，以{dv_name}为因变量，进行{selected_method_label}。若方差分析显著，进一步采用Tukey HSD法进行事后多重比较。"""
-            elif test_type in ("pearson_corr", "partial_corr"):
-                method_text += f"""
-
-对{dv_name}等变量进行{selected_method_label}，以检验变量间的关联程度。"""
+            method_text = f"### 数据分析方法\n\n{sample_desc}本次分析使用 {software_name} 完成。{cleaning_text}"
+            if test_type in ("independent_ttest", "one_way_anova"):
+                method_text += f"\n\n以{iv_name}为分组变量，以{dv_name}为因变量，进行{selected_method_label}。"
+            else:
+                method_text += f"\n\n本次采用{selected_method_label}。"
 
             # 追加问卷/实验设计详情（若存在完整回流数据）
             q_design_full = wiz_data.get("questionnaire_design_full")
@@ -3444,73 +3423,44 @@ def render_undergrad_wizard():
             st.caption("💡 可复制上述文本到论文的「方法 → 数据分析策略」部分，根据实际情况修改。")
 
         with tab_result:
-            # 构建结果段落
-            result_text = f"### 结果\n\n"
-            desc = output.get("descriptive")
-
-            # 描述统计
-            if desc is not None and not desc.empty:
-                result_text += f"描述性统计结果见表1。\n\n"
-
-            # 推断统计
-            if stat_info.get("t") is not None:
-                t_str = f"*t*({stat_info['df']}) = {stat_info['t']:.2f}"
-                p_str = f"*p* = {p_value:.3f}" if p_value is not None else "*p* = ?"
-                result_text += f"{selected_method_label}结果显示，{t_str}，{p_str}"
-            elif stat_info.get("F") is not None:
-                f_str = f"*F*({stat_info['df1']}, {sample_n}) = {stat_info['F']:.2f}"
-                p_str = f"*p* = {p_value:.3f}" if p_value is not None else "*p* = ?"
-                result_text += f"{selected_method_label}结果显示，{f_str}，{p_str}"
-            elif stat_info.get("r") is not None:
-                r_str = f"*r* = {stat_info['r']:.3f}"
-                p_str = f"*p* = {p_value:.3f}" if p_value is not None else "*p* = ?"
-                result_text += f"{selected_method_label}结果显示，{r_str}，{p_str}"
-            else:
-                p_str = f"*p* = {p_value:.3f}" if p_value is not None else "*p* = ?"
-                result_text += f"{selected_method_label}结果显示，{p_str}"
-
-            if effect_size is not None:
-                es_str = f"{effect_size:.3f}" if isinstance(effect_size, (int, float)) else str(effect_size)
-                result_text += f"，效应量 = {es_str}"
-
-            if ci_lower is not None and ci_upper is not None:
-                result_text += f"，95% CI [{ci_lower:.3f}, {ci_upper:.3f}]"
-
-            result_text += "。\n"
+            result_text = "### 结果\n\n" + result_paragraph(output)
             st.markdown(result_text, unsafe_allow_html=False)
             st.caption("💡 可复制上述文本到论文的「结果」部分。请根据实际统计量进行校对。")
 
         with tab_combined:
             full_draft = method_text + "\n\n---\n\n" + result_text
             st.markdown(full_draft)
-            st.success("✅ 以上为完整的「方法 + 结果」初稿草稿，可直接复制到论文中。")
+            st.caption("生成的文字为初稿。请核对样本量、方法和结果后再使用。")
 
             # v3.9 O2: 持久化 method/result 文本到 wiz_data，让 paper-aware QA 能读到
             wiz_data["method_text"] = method_text
             wiz_data["result_text"] = result_text
+            bind_inputs(st.session_state, "_wizard_draft_inputs", PAPER_KEYS, method_text, result_text)
 
             # ── v4.7: AI 增强论文生成（通过 workflow_service）──
             _render_ai_paper_generation(
                 output=output, ctx=ctx, wiz_data=wiz_data,
             )
 
-            # ── Word 一键导出 ──
-            _render_docx_download(
-                method_md=st.session_state.get("_ai_method_md", method_text),
-                result_md=st.session_state.get("_ai_result_md", result_text),
-                output=output,
-                ctx=ctx,
-                wiz_data=wiz_data,
-            )
+            # 保持 Word 在页面原位置，待下方答辩附录及手册刷新后使用本轮内容。
+            word_card = st.container()
 
             # ── 图表批量 ZIP 导出（v2.8）──
             _render_figures_zip_download(output=output, ctx=ctx, wiz_data=wiz_data)
 
             # ── 图表收藏夹管理（v2.9）──
-            _render_collection_manager()
+            _render_collection_manager(output.get("snapshot_id"))
 
             # ── 答辩问题模拟器 ──
             _render_defense_qa_section(plan=plan, output=output, ctx=ctx)
+            with word_card:
+                _render_docx_download(
+                    method_md=st.session_state.get("_ai_method_md", method_text),
+                    result_md=st.session_state.get("_ai_result_md", result_text),
+                    output=output,
+                    ctx=ctx,
+                    wiz_data=wiz_data,
+                )
 
             # ── v3.9 O3: AI 痕迹检测（交稿前自检）──
             _render_ai_trace_check_section(default_draft=full_draft)
@@ -3582,6 +3532,9 @@ def render_undergrad_wizard():
                         if st.button("🔄 恢复原始版本", key="reset_polish"):
                             st.session_state.polished_draft = None
                             st.rerun()
+
+        with delivery_card:
+            _render_delivery_package_top_card(output.get("snapshot_id"))
 
         # ── 跳转到完整论文写作 ──
         st.divider()

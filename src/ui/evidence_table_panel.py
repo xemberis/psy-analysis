@@ -176,15 +176,24 @@ def _render_import_export(store: EvidenceStore, session_state: dict):
     )
     if st.button("📤 导入"):
         if uploaded.strip():
-            entries = parse_bibtex(uploaded) if import_format == "BibTeX" else parse_ris(uploaded)
+            try:
+                entries = parse_bibtex(uploaded) if import_format == "BibTeX" else parse_ris(uploaded)
+            except ValueError:
+                st.error("条目格式有误，未导入。请核对括号、引号及字段分隔符。")
+                entries = []
+            else:
+                if not entries:
+                    st.warning("未识别到文献条目，请核对所选格式。")
             for e in entries:
+                key = e.citation_key or (e.author.split(",")[0] + e.year if e.author else f"entry_{len(store.records)}")
                 store.add(EvidenceRecord(
-                    literature_id=f"imported_{e.citation_key}",
-                    citation_key=e.citation_key or e.author.split(",")[0] + e.year if e.author else f"entry_{len(store.records)}",
+                    literature_id=f"imported_{key}",
+                    citation_key=key,
                     claim=e.title,
                     section_target="introduction",
                 ))
-            st.success(f"导入 {len(entries)} 条文献")
+            if entries:
+                st.success(f"导入 {len(entries)} 条文献")
         else:
             st.warning("请粘贴内容")
 

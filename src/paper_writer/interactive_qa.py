@@ -126,8 +126,9 @@ QUESTION_TEMPLATES = {
 class InteractiveQA:
     """交互问答管理器"""
 
-    def __init__(self, paper_context: dict):
-        self.context = paper_context
+    def __init__(self, paper_context):
+        # PaperEngine 传入 PaperContext，独立调用也可传字典。无需复制数据表。
+        self.context = paper_context if isinstance(paper_context, dict) else vars(paper_context)
         self.questions: List[Question] = []
         self.question_index = 0
 
@@ -174,16 +175,7 @@ class InteractiveQA:
                 return f"探讨{'、'.join(ivs)}对{'、'.join(dvs)}的影响机制"
 
         if category == "method" and "伦理" in template:
-            return "本研究已获得伦理审批（待补充具体信息）。"
-
-        if category == "results" and "共同方法" in template:
-            return "采用Harman单因素检验进行了共同方法偏差检验（待填入具体结果）。"
-
-        if category == "discussion" and "不足" in template:
-            return "需讨论横断设计的局限性，以及自评问卷可能存在的偏差。"
-
-        if category == "literature" and "希望引用" in template:
-            return "暂无特别指定的文献，可依赖系统自动推荐。"
+            return ctx.get("ethics") or ""
 
         return ""
 

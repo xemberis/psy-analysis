@@ -69,6 +69,32 @@ class TestDetectPIIColumns:
 
 
 class TestStorageRedaction:
+    def test_repeated_answers_and_categories_are_counted_per_occurrence(self, monkeypatch):
+        from src.utils import privacy_ethics
+
+        sample = "请联系13800138000 或 13900139000"
+        table = pd.DataFrame({
+            "备注": pd.Categorical([sample, None, sample], categories=[sample, "unobserved"]),
+            "意见": [sample, sample, sample],
+        })
+        before = table.copy()
+        calls = []
+        original = privacy_ethics.redact_sensitive_text
+
+        def tracking(value):
+            calls.append(value)
+            return original(value)
+
+        monkeypatch.setattr(privacy_ethics, "redact_sensitive_text", tracking)
+        for _ in range(2):
+            redacted, report = redact_dataframe_for_storage(table)
+            assert report["redacted_content_matches"] == {"备注:phone": 4, "意见:phone": 6}
+            assert pd.isna(redacted.loc[1, "备注"])
+            assert "13800138000" not in redacted.to_csv()
+            assert redacted.loc[2, "备注"].count("[REDACTED_PHONE]") == 2
+        assert calls == [sample] * 4
+        pd.testing.assert_frame_equal(before, table)
+
     def test_high_risk_columns_are_dropped_and_identifiers_are_hashed(self):
         df = pd.DataFrame({
             "手机号": ["13800138000", "13900139000"],

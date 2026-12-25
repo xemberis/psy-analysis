@@ -1,12 +1,13 @@
 """Streamlit 渲染辅助函数 — 结果表、图表、导出"""
-import base64
-import io
-
 import logging
 import streamlit as st
 import pandas as pd
 
+from src.analysis.group_sample import group_p_text, group_number, group_interval
 from src.analysis.ttest import TTestResult
+from src.analysis.regression import RegressionResult
+from src.analysis.advanced import AdvancedResult
+from src.analysis.data_quality import LISTWISE_NOTE, imputation_audit, listwise_audit, preview_listwise_missing
 from src.analysis.anova import ANOVAResult
 from src.analysis.correlation import CorrResult
 from src.analysis.chi_square import ChiSquareResult
@@ -14,19 +15,72 @@ from src.analysis.reliability import ReliabilityResult
 from src.analysis.cfa import CFAResult
 from src.analysis.validity import ValidityResult
 from src.questionnaire.ai_content_review import AIItemReviewResult
-from src.visualization.charts import (
-    bar_with_error, box_plot, scatter_with_regression,
-    correlation_heatmap, distribution_plot, interaction_plot,
-    scree_plot, qq_plot, forest_plot, mediation_diagram,
-    contingency_heatmap,
-)
+from src.visualization.charts import build_result_charts
 from src.visualization.paper_export import (
     to_paper_png, KaleidoMissingError, get_palette_label,
 )
 from src.utils.friendly_errors import render_friendly_error
-from src.output.interpretation import generate_interpretation
+from src.ui.wizard_artifacts import collection_changed
+from src.output.html_report import build_analysis_html
+from src.output.correlation_audit import correlation_audit_rows, correlation_display_matrix
+from src.output.result_tables import analysis_tables, csv_tables, excel_tables
+from src.utils.export_naming import export_filename
 
 logger = logging.getLogger(__name__)
+
+
+def render_missingness_preflight(df: pd.DataFrame, selected_columns: list | None):
+    if not df.columns.is_unique:
+        st.warning("存在重名列，请先将列名改为唯一名称。")
+        return
+    preview = preview_listwise_missing(df, selected_columns)
+    st.markdown("#### 运行前：检查缺失数据")
+    cols = st.columns(3)
+    cols[0].metric("当前数据行数", preview.input_rows)
+    cols[1].metric("预处理排除", preview.input_rows - preview.retained_rows)
+    cols[2].metric("预处理后保留", preview.retained_rows)
+    st.caption(
+        "默认：任一数值列有缺失，就在计算前排除该行。"
+        "这是预处理后的行数，不是检验最终的 N；例如，缺少分组的行还可能在检验时排除。"
+    )
+    if preview.input_rows and preview.retained_rows == 0:
+        st.warning("默认规则会排除所有行。请检查原始表中的缺失数据。")
+    if preview.excluded_only_outside_selection:
+        st.warning(
+            f"其中 {preview.excluded_only_outside_selection} 行仅因未选中的数值列有缺失而被排除。"
+            "请核对这些列是否应该参与预处理。"
+        )
+    if preview.missing_by_column:
+        with st.expander("查看哪些数值列有缺失"):
+            missing = sorted(preview.audit["columns"], key=lambda r: -r["missing"])
+            st.dataframe([{"输入表列号": r["position"], "数值列": df.columns[r["position"] - 1],
+                           "缺失行数": r["missing"], "仅此列缺失": r["alone"]} for r in missing],
+                         width="stretch", hide_index=True)
+            st.caption("同一行可能有多列缺失，表内计数不能相加。")
+
+
+def render_preprocessing_record(output: dict):
+    """只显示分析时的处理记录，防止当前工作区换表后混入新数据。"""
+    meta = output.get("missing_meta") or {}
+    if not isinstance(meta, dict) or meta.get("failed") or not meta.get("description_zh"):
+        return
+    exclusions = listwise_audit(meta)
+    if exclusions and meta["listwise_audit"].get("outside_only"):
+        count = meta["listwise_audit"]["outside_only"]
+        st.info(f"预处理排除的 {meta['rows_removed']} 行中，有 {count} 行只在计划未列出的数值列中出现缺失。"
+                "下方记录可按输入表列号核对。")
+    with st.expander("缺失值处理记录", expanded=bool(meta.get("unfilled_cells"))):
+        st.text(meta["description_zh"])
+        for title, table in exclusions.items():
+            st.text(title)
+            st.dataframe(table, hide_index=True, width="stretch")
+        if exclusions:
+            st.caption(LISTWISE_NOTE)
+        audit = imputation_audit(meta)
+        if not audit.empty:
+            st.dataframe(audit, hide_index=True, width="stretch")
+            st.caption("按单元格计数。越界值先转缺失，再参与待填充计数。")
+        st.caption("预处理后保留的行数可能与检验最终使用的样本量不同。")
 
 
 def render_assumption(r, label: str):
@@ -115,65 +169,116 @@ def render_post_hoc_power(output: dict):
             st.caption(ph.get("footnote", ""))
 
 
+def _render_correlation_result(result: CorrResult):
+    has_holm = result.uses_holm
+    star_p = "Holm 校正后的 p" if has_holm else "未校正的 p"
+    st.caption(f"显著性星号按{star_p}标记：\\* < .05，\\*\\* < .01，\\*\\*\\* < .001。")
+    display = correlation_display_matrix(result.corr_matrix, result.sig_mask)
+    st.dataframe(display, width="stretch")
+
+    audit = correlation_audit_rows(result)
+    if audit.empty:
+        return
+    n_min, n_max = audit["使用 N"].min(), audit["使用 N"].max()
+    if n_min == n_max:
+        st.caption(f"各变量对使用的样本量：N = {n_min}。")
+    else:
+        st.caption(f"各变量对使用的样本量不同：N = {n_min}–{n_max}。")
+    with st.expander("逐对核对：样本量、p 值与置信区间"):
+        st.caption(
+            "N 是参与该变量对计算的行数，按缺失值处理后的数据计。"
+            "原始 p 未校正；区间为 Fisher-z 近似，空白表示无法估计。"
+        )
+        st.dataframe(
+            audit, hide_index=True, width="stretch",
+            column_config={
+                name: st.column_config.NumberColumn(format="%.3f")
+                for name in ("相关系数", "95% CI 下限", "95% CI 上限") if name in audit
+            },
+        )
+        st.download_button(
+            "下载逐对明细 CSV", csv_tables({"逐对相关结果": audit}, sections=False),
+            file_name=export_filename("相关分析核查", "csv", title="导出"), mime="text/csv", on_click="ignore",
+        )
+
+
 def render_result_table(result):
     if isinstance(result, TTestResult):
+        if record := result.sample_record():
+            unit = "对完整测量" if result.test_type == "paired" else "行"
+            st.caption(f"进入检验 {record['进入检验']} 行，实际使用 {record['实际使用']} {unit}。"
+                       f"其中缺少分组 {record['缺少分组']} 行，测量缺失或非数值 {record['测量缺失或非数值']} 行。")
         if result.group_stats is not None:
             st.dataframe(result.group_stats, width="stretch")
         r_cols = st.columns(5)
         r_cols[0].metric("t", f"{result.t_statistic:.3f}")
         r_cols[1].metric("df", f"{result.df:.2f}")
-        r_cols[2].metric("p", f"{result.p_value:.4f}")
-        r_cols[3].metric("均值差", f"{result.mean_diff:.3f}")
+        r_cols[2].metric("p", group_p_text(result.p_value, 4).removeprefix("p ").removeprefix("= "))
+        r_cols[3].metric("均值差", group_number(result.mean_diff))
         r_cols[4].metric(result.effect_size_name, f"{result.effect_size:.3f}")
+        st.text(f"均值差（{result.comparison or '按结果表顺序'}）的 {result.confidence_label} 置信区间 "
+                f"{group_interval(result.ci_lower, result.ci_upper)}")
         if result.is_welch:
-            st.caption("⚠ 已使用Welch校正（方差不齐）")
+            st.caption("Welch 检验的区间对应均值差，合并标准差的 Cohen's d 仅报告点估计。")
+        if result.is_welch and not result.assumption_equal_var:
+            st.caption("无法计算 Levene 方差齐性检验，已采用 Welch t 检验。")
         if result.assumption_equal_var:
             eq = result.assumption_equal_var
             if not eq.get("passed", True):
                 st.warning(f"Levene：F={eq['statistic']}, p={eq['p_value']} — 方差不齐，已使用Welch校正。")
 
+    elif isinstance(result, RegressionResult):
+        st.caption("回归系数（含截距及所有预测变量）")
+        _regression_table(result.coef_table)
+        if result.block_tests is not None:
+            st.caption("各变量块的模型变化")
+            _regression_table(result.block_tests)
+        if result.vif_table is not None:
+            st.caption("方差膨胀因子")
+            _regression_table(result.vif_table)
+        if result.warning:
+            st.warning(result.warning)
+
     elif isinstance(result, ANOVAResult):
-        st.dataframe(result.table, width="stretch")
+        if result.test_type == "one_way":
+            method = "Welch 单因素方差分析" if result.is_welch else "单因素方差分析"
+            st.caption(f"{method}，{group_p_text(float(result.table.iloc[0]['p']), 4)}（α = .05）")
+        table = result.table
+        if result.test_type == "one_way":
+            table = table.copy()
+            for field in ("SS", "MS"):
+                if field in table:
+                    table[field] = table[field].map(group_number)
+        st.dataframe(table, width="stretch")
         st.metric(result.effect_size_name, f"{result.effect_size:.4f}")
         if result.post_hoc is not None and not result.post_hoc.empty:
-            st.caption("事后多重比较 (Tukey HSD):")
+            if result.test_type == "one_way":
+                method = "Games-Howell" if result.is_welch else "Tukey HSD"
+                st.caption(f"事后多重比较（{method}）")
+            else:
+                st.caption("事后多重比较")
             st.dataframe(result.post_hoc, width="stretch")
-        if result.assumption_homogeneity and not result.assumption_homogeneity.get("passed", True):
+        if result.is_welch:
+            st.caption("已采用 Welch 方差分析。η² 按原始平方和计算，仅报告点估计。")
+        elif result.assumption_homogeneity and not result.assumption_homogeneity.get("passed", True):
             st.warning("⚠ 方差齐性假设未满足。建议 Welch ANOVA 或 Kruskal-Wallis。")
 
     elif isinstance(result, CorrResult):
-        st.caption("显著性标记：\\*p<.05, \\*\\*p<.01, \\*\\*\\*p<.001")
-        display = pd.DataFrame(index=result.corr_matrix.index, columns=result.corr_matrix.columns)
-        for i in display.index:
-            for j in display.columns:
-                rv = result.corr_matrix.loc[i, j]
-                sig = result.sig_mask.loc[i, j]
-                if pd.notna(rv):
-                    display.loc[i, j] = f"{rv:.3f}{sig}"
-                else:
-                    display.loc[i, j] = "-"
-        st.dataframe(display, width="stretch")
-        # Phase 1.3：显示 Fisher-z 95% CI 矩阵（仅在有 CI 时）
-        ci_low = getattr(result, "ci_low_matrix", None)
-        ci_high = getattr(result, "ci_high_matrix", None)
-        if ci_low is not None and ci_high is not None:
-            with st.expander("95% 置信区间（Fisher-z 变换）"):
-                ci_display = pd.DataFrame(
-                    index=result.corr_matrix.index,
-                    columns=result.corr_matrix.columns,
-                )
-                for i in ci_display.index:
-                    for j in ci_display.columns:
-                        if i == j:
-                            ci_display.loc[i, j] = "—"
-                            continue
-                        lo = ci_low.loc[i, j]
-                        hi = ci_high.loc[i, j]
-                        if pd.notna(lo) and pd.notna(hi):
-                            ci_display.loc[i, j] = f"[{lo:.3f}, {hi:.3f}]"
-                        else:
-                            ci_display.loc[i, j] = "-"
-                st.dataframe(ci_display, width="stretch")
+        _render_correlation_result(result)
+
+    elif isinstance(result, AdvancedResult) and result.test_type == "mediation":
+        from src.output.mediation_summary import interval_table
+
+        if result.missing_warning:
+            st.warning(result.missing_warning)
+        intervals = interval_table(result)
+        if intervals is not None:
+            st.caption("间接效应与偏差校正区间。含「尝试次数」的表中，Bootstrap n 为有效次数。")
+            st.dataframe(intervals, width="stretch", hide_index=True)
+        with st.expander("路径系数和模型摘要"):
+            for table in (result.coef_table, result.model_summary):
+                # 回归系数表含不适用的横线，Arrow 不支持同一列混用文本与数值。
+                st.dataframe(table.astype("string").fillna(""), width="stretch", hide_index=True)
 
     elif isinstance(result, ChiSquareResult):
         st.dataframe(result.contingency_table, width="stretch")
@@ -206,24 +311,39 @@ def render_result_table(result):
         _render_ai_item_review(result)
 
 
+def _regression_table(table: pd.DataFrame):
+    # 列配置仅影响显示，保留数值列的排序与导出精度。
+    config = {
+        name: st.column_config.NumberColumn(format="%.6g")
+        for name in table.select_dtypes(include="float").columns
+    }
+    st.dataframe(table, column_config=config, width="stretch", hide_index=True)
+
+
 def _render_reliability(r: ReliabilityResult):
     """渲染信度结果：主指标 + CI + 题目/因子明细表"""
     sym_map = {
         "cronbach_alpha": "α",
         "split_half": "SB-r",
         "mcdonald_omega": "ω",
-        "composite_reliability": "CR",
+        "composite_reliability": "各因子 CR 均值",
         "icc": f"ICC ({r.icc_type})" if r.icc_type else "ICC",
         "test_retest": "r",
         "cohens_kappa": "κ",
         "fleiss_kappa": "Fleiss' κ",
     }
     sym = sym_map.get(r.test_type, "值")
-    cols = st.columns(4)
+    if not r.is_estimable:
+        st.warning(f"{sym} 无法估计，请核对有效作答和测量变异。")
+        return
+    cols = st.columns(4 if r.has_interval else 2)
     cols[0].metric(sym, f"{r.alpha:.3f}")
-    cols[1].metric("95% CI 下限", f"{r.ci_lower:.3f}")
-    cols[2].metric("95% CI 上限", f"{r.ci_upper:.3f}")
-    cols[3].metric("样本量", str(r.n_cases))
+    if r.has_interval:
+        cols[1].metric("95% CI 下限", f"{r.ci_lower:.3f}")
+        cols[2].metric("95% CI 上限", f"{r.ci_upper:.3f}")
+    else:
+        st.caption("本次分析未估计置信区间。")
+    cols[-1].metric("样本量", str(r.n_cases))
 
     if r.test_type == "composite_reliability" and r.cr_per_factor:
         st.caption("**各因子组合信度：**")
@@ -450,7 +570,7 @@ def _render_ai_item_review(r: AIItemReviewResult):
         st.download_button(
             "📥 下载预审报告（Markdown）",
             data=r.summary_markdown.encode("utf-8"),
-            file_name=__import__('src.utils.export_naming', fromlist=['export_filename']).export_filename("AI预审", "md", title=fname_safe),
+            file_name=export_filename("AI预审", "md", title=fname_safe),
             mime="text/markdown",
         )
 
@@ -461,89 +581,25 @@ def _render_ai_item_review(r: AIItemReviewResult):
                 st.warning(w)
 
 
+def prepare_chart_frame(df, output):
+    from src.analysis.runner import chart_frame
+
+    frame = chart_frame(df, output)
+    if frame is None:
+        st.warning("无法根据当前输入表核对绘图样本，已跳过图表。请用当前数据重新分析。")
+    return frame
+
+
 def render_charts(charts_data: dict, df: pd.DataFrame, ctx: dict = None):
     """渲染分析产生的图表，每张图下方提供论文版导出 + 加入收藏夹按钮。
 
     Args:
         charts_data: 来自 output["charts_data"] 的字典
-        df: 原始数据
+        df: 与本次分析对应的预处理后数据
         ctx: 可选元信息（test_type, test_name_zh），用于收藏夹元数据
     """
     ctx = ctx or {}
-    charts: list = []  # list of (fig, chart_type_zh, variables)
-    skipped: list = []  # (chart_type_zh, reason) — 单图失败不阻断整页
-
-    def _safe(chart_type_zh: str, variables: list, factory):
-        """v5.9：单张图构建失败只跳过该图，绝不让整页结果白屏。"""
-        try:
-            fig = factory()
-            charts.append((fig, chart_type_zh, variables))
-        except Exception as exc:  # noqa: BLE001
-            skipped.append((chart_type_zh, f"{type(exc).__name__}: {exc}"))
-
-    if "box_data" in charts_data:
-        bd = charts_data["box_data"]
-        _safe("箱线图", [bd["dv"], bd["iv"]],
-              lambda: box_plot(df, bd["dv"], bd["iv"], title=f"{bd['dv']} 分组箱线图"))
-    if "corr_matrix" in charts_data:
-        cm = charts_data["corr_matrix"]
-        _safe("相关热力图", list(cm.columns) if hasattr(cm, "columns") else [],
-              lambda: correlation_heatmap(cm))
-    if "contingency" in charts_data:
-        ct = charts_data["contingency"]
-        if isinstance(ct, pd.DataFrame):
-            _safe("列联表热力图", [], lambda: contingency_heatmap(ct))
-    if "scatter_cols" in charts_data:
-        cols = charts_data["scatter_cols"]
-        if len(cols) >= 2:
-            _safe("散点图", cols[:2],
-                  lambda: scatter_with_regression(df, cols[0], cols[1], title=f"{cols[0]} vs {cols[1]}"))
-    if "bar_data" in charts_data:
-        bd = charts_data["bar_data"]
-        if isinstance(bd, pd.DataFrame) and len(bd.columns) >= 2:
-            dv_name = charts_data.get("box_data", {}).get("dv", "因变量")
-            iv_name = charts_data.get("box_data", {}).get("iv", "分组")
-            _safe("柱状图", [dv_name, iv_name],
-                  lambda: bar_with_error(bd, dv_name, iv_name))
-    if "anova_result" in charts_data and "box_data" in charts_data:
-        bd = charts_data["box_data"]
-        _safe("ANOVA箱线图", [bd["dv"], bd["iv"]],
-              lambda: box_plot(df, bd["dv"], bd["iv"], title=f"{bd['dv']} 各组箱线图（ANOVA）"))
-    if "interaction_data" in charts_data:
-        id_ = charts_data["interaction_data"]
-        _safe("交互图", [id_["dv"], id_["iv1"], id_["iv2"]],
-              lambda: interaction_plot(df, id_["dv"], id_["iv1"], id_["iv2"]))
-    if "histogram_cols" in charts_data:
-        for col in charts_data["histogram_cols"][:3]:
-            if col in df.columns:
-                _safe("分布图", [col],
-                      lambda c=col: distribution_plot(df, c, title=f"{c} 分布图"))
-    if "scree_data" in charts_data:
-        eigen = charts_data["scree_data"]
-        if isinstance(eigen, pd.DataFrame):
-            _safe("碎石图", [], lambda: scree_plot(eigen, title="因素分析碎石图"))
-    if "qq_col" in charts_data:
-        col = charts_data["qq_col"]
-        if col in df.columns:
-            _safe("QQ图", [col], lambda c=col: qq_plot(df, c, title=f"{c} Q-Q 图"))
-    if "forest_data" in charts_data:
-        fd = charts_data["forest_data"]
-        if isinstance(fd, pd.DataFrame):
-            _safe("森林图", [], lambda: forest_plot(fd, title="回归系数森林图"))
-    if "mediation_data" in charts_data:
-        md = charts_data["mediation_data"]
-        if isinstance(md, dict):
-            coef = md.get("coef_table")
-            ci = md.get("bootstrap_ci")
-            if isinstance(coef, pd.DataFrame):
-                _safe("中介路径图", [],
-                      lambda: mediation_diagram(coef, ci, title="中介效应路径图"))
-    if "paired_cols" in charts_data:
-        cols = charts_data["paired_cols"]
-        if isinstance(cols, (list, tuple)) and len(cols) >= 2:
-            _safe("配对箱线图", list(cols[:2]),
-                  lambda: box_plot(df, list(cols[:2]), None,
-                                   title=f"{cols[0]} 与 {cols[1]} 箱线图对比"))
+    charts, skipped = build_result_charts(charts_data, df)
 
     if skipped:
         with st.expander("⚠️ 部分图表未能生成", expanded=False):
@@ -556,7 +612,8 @@ def render_charts(charts_data: dict, df: pd.DataFrame, ctx: dict = None):
         for i, (fig, chart_type, variables) in enumerate(charts):
             try:
                 st.plotly_chart(fig, width="stretch", config=plotly_config, key=f"chart_{i}")
-                _render_paper_export_button(fig, idx=i)
+                _render_paper_export_button(fig, idx=i, snapshot_id=ctx.get("snapshot_id"),
+                                            chart_key=(chart_type, tuple(map(str, variables))))
                 _render_add_to_collection_button(
                     fig, idx=i, chart_type=chart_type, variables=variables, ctx=ctx,
                 )
@@ -572,15 +629,16 @@ def _render_add_to_collection_button(fig, idx: int, chart_type: str,
     from src.utils.figure_collection import get_collection_from_session
 
     coll = get_collection_from_session(st.session_state)
-    test_type = ctx.get("test_type", "unknown")
-    test_name = ctx.get("test_name_zh", "分析")
+    test_type = ctx.get("test_type") or "unknown"
+    test_name = ctx.get("test_name_zh") or "分析"
+    snapshot_id = ctx.get("snapshot_id") or ""
     default_title = f"{test_name} - {chart_type}"
     if variables:
         default_title += f"（{', '.join(str(v) for v in variables[:2])}）"
 
     # 检查是否已收藏
     existing = coll.find_duplicate(
-        test_type=test_type, variables=variables, chart_type=chart_type,
+        test_type=test_type, variables=variables, chart_type=chart_type, snapshot_id=snapshot_id,
     )
 
     with st.expander(
@@ -592,24 +650,29 @@ def _render_add_to_collection_button(fig, idx: int, chart_type: str,
             st.caption(f"加入时间：{existing.created_at}")
             new_note = st.text_area(
                 "修改备注", value=existing.note,
-                key=f"coll_note_edit_{idx}", height=80,
+                key=f"coll_note_edit_{existing.figure_id}", height=80,
             )
             cols = st.columns(2)
             if cols[0].button("💾 保存备注", key=f"coll_save_note_{idx}"):
                 coll.update_note(existing.figure_id, new_note)
-                st.success("备注已更新")
+                collection_changed(st.session_state)
+                st.rerun()
             if cols[1].button("🗑️ 从收藏夹移除", key=f"coll_remove_{idx}"):
                 coll.remove(existing.figure_id)
+                collection_changed(st.session_state)
                 st.rerun()
         else:
+            if coll.find_duplicate(test_type=test_type, variables=variables, chart_type=chart_type):
+                st.caption("收藏夹中已有相似图表。此次分析可另存一张，保留先前的图表和备注。")
+            suffix = f"{snapshot_id}_{idx}"
             title = st.text_input(
                 "图表标题（可编辑）",
                 value=default_title,
-                key=f"coll_title_{idx}",
+                key=f"coll_title_{suffix}",
             )
             note = st.text_area(
                 "备注（论文中如何使用、要点等）",
-                value="", key=f"coll_note_{idx}", height=80,
+                value="", key=f"coll_note_{suffix}", height=80,
                 placeholder="例：用于展示实验组与控制组焦虑得分的差异分布",
             )
             if st.button("📌 加入论文图表集", type="primary",
@@ -621,19 +684,14 @@ def _render_add_to_collection_button(fig, idx: int, chart_type: str,
                     fig_object=fig,
                     note=note,
                     chart_type=chart_type,
+                    snapshot_id=snapshot_id,
                 )
-                # v3.0: 收藏后触发 autosave
-                try:
-                    from src.utils.autosave import trigger_autosave
-                    from src.utils.workspace import build_workspace_snapshot
-                    trigger_autosave(st.session_state, build_workspace_snapshot)
-                except Exception as exc:
-                    logger.debug("_render_add_to_collection_button: 静默回退 %s", exc)
+                collection_changed(st.session_state)
                 st.rerun()
             st.caption(f"💡 当前收藏夹共 {len(coll)} 张图。")
 
 
-def _render_paper_export_button(fig, idx: int):
+def _render_paper_export_button(fig, idx: int, *, snapshot_id=None, chart_key=None):
     """在每个图表下方渲染论文版 PNG 下载控件（含配色选择）。"""
     with st.expander("💾 下载论文版图表（PNG 300dpi）", expanded=False):
         cols = st.columns([2, 1])
@@ -656,107 +714,188 @@ def _render_paper_export_button(fig, idx: int):
         }
         width_px, height_px = size_map[size_label]
 
+        # 仅保留最近一张图，不持有额外的原表或 Figure 对象。
+        identity = (snapshot_id, idx, chart_key, palette, width_px, height_px)
+        cached = st.session_state.get("_paper_png")
+        if cached and (cached[0][0] != snapshot_id or (cached[0][1] == idx and cached[0] != identity)):
+            st.session_state.pop("_paper_png", None)
+            cached = None
+        png_bytes = cached[1] if cached and cached[0] == identity else None
         if st.button("生成 PNG", key=f"paper_gen_{idx}"):
+            st.session_state.pop("_paper_png", None)
+            png_bytes = None
             try:
                 png_bytes = to_paper_png(
                     fig, palette=palette,
                     width_px=width_px, height_px=height_px,
                 )
-                st.download_button(
-                    "⬇ 下载 PNG",
-                    data=png_bytes,
-                    file_name=f"figure_{idx + 1}_{palette}.png",
-                    mime="image/png",
-                    key=f"paper_dl_{idx}",
-                )
-                st.caption(f"已生成 {width_px}×{height_px} px PNG，可直接拖入 Word。")
+                if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                    png_bytes = None
+                    raise ValueError("无效图片")
+                if snapshot_id:
+                    st.session_state["_paper_png"] = (identity, png_bytes)
             except KaleidoMissingError as e:
                 st.error(str(e))
-            except Exception as e:
-                st.warning(f"导出失败：{e}")
+            except Exception:
+                png_bytes = None
+                st.warning("图片未生成，请检查图表内容和本机渲染组件。")
+        if png_bytes:
+            st.download_button(
+                "⬇ 下载 PNG", data=png_bytes,
+                file_name=f"figure_{idx + 1}_{palette}.png", mime="image/png",
+                key=f"paper_dl_{idx}", on_click="ignore",
+            )
+            st.caption(f"已生成 {width_px}×{height_px} px PNG，可直接拖入 Word。")
 
 
 def export_html(output: dict, df: pd.DataFrame):
-    html_parts = [
-        "<html><head><meta charset='utf-8'>",
-        "<style>",
-        "body { font-family: 'Microsoft YaHei', sans-serif; max-width: 900px; margin: 0 auto; padding: 2rem; }",
-        "h1 { color: #2c3e50; } h2 { color: #2980b9; margin-top: 2rem; }",
-        "table { border-collapse: collapse; width: 100%; }",
-        "th, td { border: 1px solid #ddd; padding: 8px; } th { background: #f2f2f2; }",
-        "</style></head><body>",
-        f"<h1>心理学数据分析报告</h1>",
-        f"<p>数据文件：{st.session_state.file_name}</p>",
-        f"<p>分析需求：{output.get('plan', None).raw_request if output.get('plan') else ''}</p>",
-    ]
-    desc = output.get("descriptive")
-    if desc is not None and not desc.empty:
-        html_parts.append("<h2>描述性统计</h2>")
-        html_parts.append(desc.to_html(index=False))
-    interpretation = generate_interpretation(output)
-    html_parts.append(f"<h2>结果解读</h2><p>{interpretation}</p>")
-    html_parts.append("</body></html>")
-    full_html = "\n".join(html_parts)
-    b64 = base64.b64encode(full_html.encode("utf-8")).decode()
-    href = f'<a href="data:text/html;base64,{b64}" download="分析报告.html">点击下载 HTML 报告</a>'
-    st.markdown(href, unsafe_allow_html=True)
+    # Use only the saved result for analysis details; df may have changed since the run.
+    report = build_analysis_html(output)
+    st.download_button(
+        "下载 HTML 报告", data=report.encode("utf-8"), file_name=export_filename("分析报告", "html", title="导出"),
+        mime="text/html; charset=utf-8", on_click="ignore",
+    )
+
+
+def _download_tables(output, *, excel):
+    try:
+        tables = analysis_tables(output)
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    if "导出范围" in tables["分析记录"]:
+        st.warning(tables["分析记录"]["导出范围"].iloc[0])
+    if excel:
+        payload = excel_tables(tables)
+        filename = export_filename("分析结果", "xlsx", title="导出")
+        mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    else:
+        payload = csv_tables(tables)
+        filename = export_filename("分析结果", "csv", title="导出")
+        mime = "text/csv"
+    st.download_button(
+        "下载 Excel 工作簿" if excel else "下载汇总 CSV",
+        data=payload, file_name=filename, mime=mime, on_click="ignore",
+    )
 
 
 def export_csv(output: dict):
-    """导出分析结果的核心数据为 CSV 文件"""
-    desc = output.get("descriptive")
-    result = output.get("result")
+    _download_tables(output, excel=False)
 
-    if desc is None and result is None:
-        st.warning("没有可导出的数据。")
+
+def export_excel(output: dict):
+    _download_tables(output, excel=True)
+
+
+def render_archived_comparison(rows, selection):
+    """对已遮盖的归档字段作最终 CSV 预检。检查不通过时不展示表格或下载。"""
+    import pandas as pd
+    from src.output.result_tables import csv_tables
+    from src.utils.privacy_ethics import export_pre_check
+
+    table = pd.DataFrame(rows, columns=["项目", "档案一", "档案二"])
+    payload = csv_tables({"对照": table}, sections=False)
+    if not export_pre_check(payload.decode("utf-8-sig"), source="分析档案对照")["safe"]:
+        st.warning("档案设置中仍含敏感信息，请在本地核对原档后再导出。")
         return
+    st.dataframe(table, hide_index=True, width="stretch")
+    st.caption("按选择顺序排列。预处理保留行数与检验实际使用数可能不同。这里只核对保存的设置，未读取两份原始数据。")
+    st.download_button("下载设置对照 CSV", data=payload,
+                       file_name=f"档案对照_{selection[0][:8]}_{selection[1][:8]}.csv",
+                       mime="text/csv", key="archive_comparison_csv", on_click="ignore")
 
-    buf = io.StringIO()
 
-    if desc is not None and not desc.empty:
-        buf.write("# 描述性统计\n")
-        buf.write(desc.to_csv(index=False))
-        buf.write("\n")
+def render_archived_report(report, archive_id):
+    """历史报告仅显示纯文本，旧档案同样执行脱敏和导出预检。"""
+    from src.utils.privacy_ethics import export_pre_check, redact_sensitive_text
 
-    if result is not None:
-        if isinstance(result, TTestResult):
-            buf.write("\n# t检验结果\n")
-            buf.write("t,df,p,均值差,效应量,效应量名称\n")
-            buf.write(f"{result.t_statistic},{result.df},{result.p_value},{result.mean_diff},{result.effect_size},{result.effect_size_name}\n")
-            if result.group_stats is not None:
-                buf.write("\n# 分组描述\n")
-                buf.write(result.group_stats.to_csv(index=False))
-                buf.write("\n")
+    cleaned, counts = redact_sensitive_text(report)
+    if not export_pre_check(cleaned, source="历史分析报告")["safe"]:
+        st.warning("该报告仍含敏感信息，请在本地核对原档后再导出。")
+        return
+    if counts:
+        st.caption("预览及下载已遮盖识别到的敏感文本，原档案未修改。")
+    st.text(cleaned)
+    st.download_button("下载此份归档报告", cleaned.encode("utf-8"),
+                       file_name=f"report_{archive_id}.md", mime="text/markdown",
+                       key=f"archive_report_{archive_id}", on_click="ignore")
 
-        elif isinstance(result, ANOVAResult):
-            buf.write("\n# 方差分析表\n")
-            buf.write(result.table.to_csv(index=False))
-            buf.write("\n")
-            buf.write(f"\n# 效应量,{result.effect_size_name},{result.effect_size}\n")
-            if result.post_hoc is not None and not result.post_hoc.empty:
-                buf.write("\n# 事后多重比较\n")
-                buf.write(result.post_hoc.to_csv(index=False))
-                buf.write("\n")
 
-        elif isinstance(result, CorrResult):
-            buf.write("\n# 相关矩阵 (r)\n")
-            buf.write(result.corr_matrix.to_csv())
-            buf.write("\n# 显著性矩阵 (p)\n")
-            buf.write(result.p_matrix.to_csv())
-            buf.write("\n# 显著性标记\n")
-            buf.write(result.sig_mask.to_csv())
-            buf.write("\n# 注: 星号阈值为 0.001/0.01/0.05, 基于矩阵内 Holm 校正后 p (s1008-01/S2)\n")
+def render_saved_analysis(output):
+    """展示归档汇总。这里没有现场检验对象，不启动假设检查、复跑或归档。"""
+    st.subheader("已保存的分析结果")
+    st.info("这些汇总表来自项目快照。查看完整检验、图表和解读，请重新开始分析。")
+    if output.get("_input_verified"):
+        st.caption("已核对快照编号中的数据与分析设置。")
+    else:
+        st.warning("无法确认保存时的数据和设置与当前项目一致。以下记录只供核对历史结果。")
+    if output.get("snapshot_id"):
+        st.text(f"分析快照编号 {output['snapshot_id']}")
+    try:
+        tables = analysis_tables(output)
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    if "导出范围" in tables["分析记录"]:
+        st.warning("快照仅保留了描述统计，检验结果需重新分析。")
+    for title, table in tables.items():
+        if title in ("分析记录", "逐列插补记录"):
+            continue
+        with st.expander(title, expanded=title not in (
+            "描述性统计", "相关矩阵 (r)", "原始 p 矩阵（未校正）", "逐对样本量",
+        ) or output.get("test_type") == "descriptive"):
+            st.dataframe(table, width="stretch", hide_index=isinstance(table.index, pd.RangeIndex))
+    csv_column, excel_column = st.columns(2)
+    if csv_column.button("导出已存汇总 CSV", width="stretch"):
+        export_csv(output)
+    if excel_column.button("导出已存 Excel 工作簿", width="stretch"):
+        export_excel(output)
 
-        elif isinstance(result, ChiSquareResult):
-            buf.write("\n# 卡方检验结果\n")
-            buf.write("χ²,df,p,效应量,效应量名称\n")
-            buf.write(f"{result.chi_sq},{result.df},{result.p_value},{result.effect_size},{result.effect_size_name}\n")
-            buf.write("\n# 列联表\n")
-            buf.write(result.contingency_table.to_csv())
-            buf.write("\n")
 
-    csv_content = buf.getvalue()
-    b64 = base64.b64encode(csv_content.encode("utf-8-sig")).decode()
-    href = f'<a href="data:text/csv;charset=utf-8;base64,{b64}" download="分析结果.csv">点击下载 CSV 数据</a>'
-    st.markdown(href, unsafe_allow_html=True)
-    st.success("✅ CSV 数据已生成，可用 Excel 打开。")
+def render_recipe_download(plans):
+    """跨项目交换只导出经过字段校验的分析配置，个人备份另设入口。"""
+    from src.utils.pipeline_recipe import encode_recipe
+
+    try:
+        recipe = encode_recipe(plans)
+    except ValueError as exc:
+        st.caption(f"无法导出可交换方案：{exc}")
+        return
+    st.download_button(
+        "📤 下载可交换方案", data=recipe.encode("utf-8"),
+        file_name=export_filename("可交换方案", "json", title="导出"),
+        mime="application/json", width="stretch", key="pipe_export", on_click="ignore",
+    )
+
+
+def render_private_pipeline_backup(backup):
+    st.caption("旧版导出用于自己归档，可能包含原始分析描述，不宜直接分享。")
+    st.download_button(
+        "旧版导出（个人归档）", data=backup.encode("utf-8"),
+        file_name=export_filename("分析流程", "json", title="个人归档"), mime="application/json", on_click="ignore",
+    )
+
+
+def render_pipeline_workbook(results, summary, existing=None):
+    """每一步单独编号，失败步骤只记录状态，保留其余步骤结果。"""
+    if existing is None:
+        tables = {"复跑汇总": summary.copy()}
+        sections = []
+        for row in results:
+            if not row["success"]:
+                sections.append("未完成")
+                continue
+            step_tables = row["tables"]
+            if not step_tables:
+                sections.append("无可导出的汇总表")
+                continue
+            prefix = f"{row['step']:02d} "
+            sections.append(f"共 {len(step_tables)} 张表")
+            tables.update({prefix + title: table for title, table in step_tables.items()})
+        tables["复跑汇总"]["导出范围"] = sections
+        existing = excel_tables(tables)
+    st.download_button(
+        "下载复跑工作簿", data=existing, file_name=export_filename("复跑结果", "xlsx", title="导出"),
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", on_click="ignore",
+    )
+    return existing

@@ -3,7 +3,7 @@
 
 红线编号与问题定义见 docs/optimization/2026-09-04/02-psy-analysis-优化方案.md 第 6 节：
   ◆1 independent_ttest 等方差分支的 CI 口径
-  ◆2 Cohen's d 的 CI 混合渐近口径（_cohens_d_ci：se_d 近似 + 非中心 t 反解混用）
+  ◆2 Cohen's d 的 CI 非中心 t 反解口径
   ◆6 chi_square_v_ci 的 NCP 边界截断（下界截 0；极小 χ² 时上界亦为 0）
   ◆7 CI 下界 falsy 语义（0.0 与 None 的边界契约）
 
@@ -39,23 +39,23 @@ class TestRedline1EqualVarCI:
         assert r.df == 62.0
         assert r.t_statistic == pytest.approx(-1.013, abs=1e-3)
         assert r.p_value == pytest.approx(0.315, abs=1e-3)
-        # 红线 ◆1：合并方差口径的均值差 CI（修复若改为独立方差口径，此值会变）
-        assert r.ci_lower == pytest.approx(-7.526, abs=1e-3)
-        assert r.ci_upper == pytest.approx(2.423, abs=1e-3)
+        # 红线 ◆1：与 SciPy ttest_ind(equal_var=True) 的均值差 CI 一致。
+        assert r.ci_lower == pytest.approx(-7.586, abs=1e-3)
+        assert r.ci_upper == pytest.approx(2.484, abs=1e-3)
 
     def test_equal_var_effect_size_ci_pinned(self, ttest_df):
-        """◆2 一并覆盖：effect_size CI 由 _cohens_d_ci（混合渐近）产生。"""
+        """◆2 一并覆盖：effect_size CI 由 _cohens_d_ci（合并标准差）产生。"""
         r = independent_ttest(ttest_df, "dv", "iv")
         assert r.effect_size == pytest.approx(-0.254, abs=1e-3)
-        assert r.effect_size_ci_lower == pytest.approx(-0.745, abs=1e-3)
-        assert r.effect_size_ci_upper == pytest.approx(0.241, abs=1e-3)
+        assert r.effect_size_ci_lower == pytest.approx(-0.746, abs=1e-6)
+        assert r.effect_size_ci_upper == pytest.approx(0.240, abs=1e-6)
 
 
 class TestRedline2CohensDCI:
-    """◆2 _cohens_d_ci：se_d 用 Hedges-Olkin 近似、搜索轴却用 nct 反解 ncp 的混合口径。"""
+    """◆2 _cohens_d_ci：按 MBESS::ci.smd 将合并标准差 d 转为观测 t，反解非中心参数。"""
 
-    def test_mixed_asymptotic_pinned(self):
-        assert _cohens_d_ci(0.35, 30, 34) == (-0.149, 0.841)
+    def test_noncentral_t_pinned(self):
+        assert _cohens_d_ci(0.35, 30, 34) == (-0.146, 0.843)
 
     def test_zero_effect_contract(self):
         """◆7 相关契约：零效应时下界非 None 而是 -0.491（0.0 下界不视为缺失）。"""

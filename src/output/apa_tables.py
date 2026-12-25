@@ -11,6 +11,8 @@ from typing import Optional, List
 import numpy as np
 import pandas as pd
 
+from src.analysis.group_sample import group_p_text, group_number, group_interval
+
 
 @dataclass
 class APATable:
@@ -23,6 +25,10 @@ class APATable:
     apa_number: Optional[int] = None
     source_result_card_id: Optional[str] = None
     warnings: list[str] = field(default_factory=list)
+
+
+def _group_p(p: float) -> str:
+    return group_p_text(p).removeprefix("p ").removeprefix("= ").lstrip("0")
 
 
 def _fmt_p(p: float) -> str:
@@ -131,31 +137,43 @@ def ttest_result_table(
 ) -> APATable:
     """从 t 检验结果生成 APA 表格。"""
     rows = []
+    effect = getattr(result, "effect_size_name", None) or "Cohen's d"
+    test_type = getattr(result, "test_type", "independent")
+    title = {
+        "paired": "Paired Samples t-test Results",
+        "one_sample": "One-Sample t-test Results",
+    }.get(test_type, "Independent Samples t-test Results")
+    label = getattr(result, "confidence_label", "95%")
+    interval = f"均值差 {label} CI"
 
     if hasattr(result, "group_stats") and result.group_stats is not None:
         for _, row in result.group_stats.iterrows():
+            n = row.get("N", row.get("n"))
+            sd = row.get("标准差", row.get("SD", row.get("Std")))
             rows.append({
                 "组别": str(row.iloc[0]),
-                "N": int(row.get("N", row.get("n", 0))),
-                "M": _fmt_num(row.get("均值", row.get("M", row.get("Mean", 0)))),
-                "SD": _fmt_num(row.get("标准差", row.get("SD", row.get("Std", 0)))),
+                "N": "-" if pd.isna(n) or n == "-" else int(n),
+                "M": group_number(row.get("均值", row.get("M", row.get("Mean"))), 2),
+                "SD": group_number(sd, 2),
             })
 
     stat_row = {
         "t": _fmt_num(result.t_statistic if hasattr(result, "t_statistic") else result.statistic, 3),
-        "df": str(int(result.df)) if hasattr(result, "df") else "-",
-        "p": _fmt_p(result.p_value),
-        "Cohen's d": _fmt_num(result.effect_size, 2),
+        "df": f"{result.df:g}" if hasattr(result, "df") else "-",
+        "p": _group_p(result.p_value),
+        effect: _fmt_num(result.effect_size, 2),
+        interval: group_interval(getattr(result, "ci_lower", None), getattr(result, "ci_upper", None)),
     }
     rows.append(stat_row)
 
-    columns = ["组别", "N", "M", "SD", "t", "df", "p", "Cohen's d"]
+    columns = ["组别", "N", "M", "SD", "t", "df", "p", effect, interval]
 
     return APATable(
         table_id=table_id,
         method_id="ttest",
-        title="Independent Samples t-test Results",
-        note="Cohen's d effect size interpretation: small (0.2), medium (0.5), large (0.8).",
+        title=title,
+        note=("Welch 校正，合并标准差的 d 仅报告点估计。" if getattr(result, "is_welch", False) else "")
+             + (f"均值差按 {result.comparison} 计算。" if getattr(result, "comparison", "") else ""),
         columns=columns,
         rows=rows,
     )
@@ -169,6 +187,8 @@ def anova_result_table(
     rows = []
 
     table = result.table
+    one_way = getattr(result, "test_type", "") == "one_way"
+    welch = getattr(result, "is_welch", False)
     if table is not None:
         source_col = "来源" if "来源" in table.columns else table.columns[0]
         for _, row in table.iterrows():
@@ -178,10 +198,12 @@ def anova_result_table(
                     val = row[col]
                     if val == "-" or val == "" or (isinstance(val, float) and np.isnan(val)):
                         apa_row[col] = "-"
+                    elif one_way and col in ("SS", "MS"):
+                        apa_row[col] = group_number(float(val))
                     elif col == "p":
-                        apa_row[col] = _fmt_p(float(val))
+                        apa_row[col] = _group_p(float(val)) if one_way else _fmt_p(float(val))
                     elif col in ("df", "df1", "df2"):
-                        apa_row[col] = str(int(float(val)))
+                        apa_row[col] = f"{float(val):g}" if welch else str(int(float(val)))
                     else:
                         apa_row[col] = _fmt_num(float(val), 3)
             rows.append(apa_row)
@@ -200,8 +222,9 @@ def anova_result_table(
     return APATable(
         table_id=table_id,
         method_id=test_type,
-        title=title_map.get(test_type, "ANOVA Results"),
-        note="ηp² = partial eta-squared. Interpretation: small (.01), medium (.06), large (.14).",
+        title=("Welch " if welch else "") + title_map.get(test_type, "ANOVA Results"),
+        note=(f"η² = {result.effect_size:.4f}." if one_way else
+              "ηp² = partial eta-squared. Interpretation: small (.01), medium (.06), large (.14)."),
         columns=columns,
         rows=rows,
     )
@@ -219,12 +242,17 @@ def regression_result_table(
             apa_row = {}
             for col in row.index:
                 val = row[col]
-                if col == "p":
-                    apa_row[col] = _fmt_p(float(val)) if pd.notna(val) else "-"
-                elif col == "变量":
+                if col == "变量":
                     apa_row[col] = str(val)
+                elif pd.isna(val):
+                    apa_row[col] = "-"
+                elif col == "p":
+                    p = float(val)
+                    apa_row[col] = f"{p:.5g}".lstrip("0") if 0 < abs(p - .05) < .0005 else _fmt_p(p)
+                elif 0 < abs(float(val)) < .0005 or abs(float(val)) >= 1e6:
+                    apa_row[col] = f"{float(val):.4g}"
                 else:
-                    apa_row[col] = _fmt_num(float(val), 3) if pd.notna(val) else "-"
+                    apa_row[col] = _fmt_num(float(val), 3)
             rows.append(apa_row)
 
     columns = list(result.coef_table.columns) if hasattr(result, "coef_table") and result.coef_table is not None else []
@@ -255,10 +283,15 @@ def reliability_table(
     table_id: str = "rel",
 ) -> APATable:
     """从信度结果生成 APA 表格。"""
+    is_alpha = result.test_type == "cronbach_alpha"
+    omega_no_ci = result.test_type in ("mcdonald_omega", "mcdonalds_omega") and (
+        result.ci_lower is None or result.ci_upper is None or not result.ci_lower < result.ci_upper
+    )
+    fmt = group_number if is_alpha else _fmt_num
     rows = [{
-        "指标": result.test_type.replace("_", " ").title(),
-        "值": _fmt_num(result.alpha if hasattr(result, "alpha") else result.omega_value, 3),
-        "95% CI": f"[{_fmt_num(result.ci_lower, 3)}, {_fmt_num(result.ci_upper, 3)}]",
+        "指标": "Cronbach's α" if is_alpha else result.test_type.replace("_", " ").title(),
+        "值": fmt(result.alpha if hasattr(result, "alpha") else result.omega_value, 3),
+        "95% CI": "-" if omega_no_ci else f"[{fmt(result.ci_lower, 3)}, {fmt(result.ci_upper, 3)}]",
         "题目数": str(result.n_items),
         "样本量": str(result.n_cases),
     }]
@@ -267,7 +300,7 @@ def reliability_table(
         for _, item_row in result.item_stats.iterrows():
             rows.append({
                 "指标": f"  删除 {item_row.get('题目', item_row.iloc[0])}",
-                "值": _fmt_num(item_row.get("删除后α", item_row.get("alpha_if_deleted", 0)), 3),
+                "值": fmt(item_row.get("删除后α", item_row.get("alpha_if_deleted", None if is_alpha else 0)), 3),
                 "95% CI": "",
                 "题目数": "",
                 "样本量": "",
@@ -277,7 +310,8 @@ def reliability_table(
         table_id=table_id,
         method_id=result.test_type,
         title="Reliability Analysis Results",
-        note="CI = confidence interval (bootstrap).",
+        note=("95% CI 采用 Feldt 法。删除题项后的 α 使用同一批完整作答，- 表示无法估计。"
+              if is_alpha else "未估计置信区间。" if omega_no_ci else "CI = confidence interval (bootstrap)."),
         columns=["指标", "值", "95% CI", "题目数", "样本量"],
         rows=rows,
     )
@@ -544,12 +578,12 @@ def nonparametric_result_table(
                     r[col] = str(val)
             rows.append(r)
 
-    stat_name = {"mann_whitney": "U", "wilcoxon": "W", "kruskal_wallis": "H"}.get(
+    stat_name = {"mann_whitney": "U", "wilcoxon": "W", "kruskal_wallis": "H", "friedman": "χ²"}.get(
         result.test_type, "Statistic"
     )
     stat_row = {
         stat_name: _fmt_num(result.statistic, 2),
-        "p": _fmt_p(result.p_value),
+        "p": _group_p(result.p_value),
         result.effect_size_name: _fmt_num(result.effect_size, 3),
     }
     rows.append(stat_row)
@@ -558,10 +592,12 @@ def nonparametric_result_table(
         "mann_whitney": "Mann-Whitney U Test Results",
         "wilcoxon": "Wilcoxon Signed-Rank Test Results",
         "kruskal_wallis": "Kruskal-Wallis H Test Results",
+        "friedman": "Friedman Test Results",
     }
     note_map = {
-        "mann_whitney": "r = rank-biserial correlation. Interpretation: small (.1), medium (.3), large (.5).",
-        "wilcoxon": "r = effect size (Z/√N). Interpretation: small (.1), medium (.3), large (.5).",
+        "mann_whitney": "r = |Z|/√N using the tie-corrected variance of U.",
+        "wilcoxon": "r = matched-pairs rank-biserial correlation, excluding zero differences.",
+        "friedman": "Kendall’s W = coefficient of concordance.",
         "kruskal_wallis": "η²H = eta-squared. Interpretation: small (.01), medium (.06), large (.14).",
     }
 
@@ -570,7 +606,7 @@ def nonparametric_result_table(
         method_id=result.test_type,
         title=title_map.get(result.test_type, "Nonparametric Test Results"),
         note=note_map.get(result.test_type, ""),
-        columns=list(rows[0].keys()) if rows else [],
+        columns=list(dict.fromkeys(key for row in rows for key in row)),
         rows=rows,
     )
 
@@ -615,6 +651,8 @@ def mediation_result_table(
     table_id: str = "mediation",
 ) -> List[APATable]:
     """从中介分析结果生成 APA 表格（路径系数表 + Bootstrap CI 表）。"""
+    from src.output.mediation_summary import bootstrap_count, interval_table
+
     tables = []
 
     if hasattr(result, "coef_table") and result.coef_table is not None:
@@ -640,24 +678,30 @@ def mediation_result_table(
             rows=rows,
         ))
 
-    if hasattr(result, "bootstrap_ci") and result.bootstrap_ci is not None:
+    intervals = interval_table(result)
+    if intervals is not None:
         ci_rows = []
-        for _, row in result.bootstrap_ci.iterrows():
+        for _, row in intervals.iterrows():
             r = {}
-            for col in result.bootstrap_ci.columns:
+            for col in intervals.columns:
                 val = row[col]
-                if isinstance(val, float):
+                if pd.isna(val):
+                    r[col] = "—"
+                elif col in ("CI下限", "CI上限") and isinstance(val, float) and 0 < abs(val) < .0005:
+                    r[col] = f"{val:.3g}"
+                elif isinstance(val, float):
                     r[col] = _fmt_num(val, 3)
                 else:
                     r[col] = str(val)
             ci_rows.append(r)
 
+        count = bootstrap_count(result, en=True)
         tables.append(APATable(
             table_id=f"{table_id}_ci",
             method_id="mediation",
             title="Bootstrap Confidence Intervals for Indirect Effects",
-            note="5000 bootstrap samples. Bias-corrected percentile method. CI excluding 0 indicates significance.",
-            columns=list(result.bootstrap_ci.columns),
+            note=(count + ". " if count else "") + "Bias-corrected percentile method.",
+            columns=list(intervals.columns),
             rows=ci_rows,
         ))
 
@@ -796,7 +840,7 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
             table = ttest_result_table(result, table_id=f"tbl_{method}_1")
             tables.append(table)
 
-    elif method in ("mann_whitney", "wilcoxon", "kruskal_wallis"):
+    elif method in ("mann_whitney", "wilcoxon", "kruskal_wallis", "friedman"):
         result = card.get("result")
         if result is not None:
             table = nonparametric_result_table(result, table_id=f"tbl_{method}_1")
@@ -808,7 +852,7 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
             table = chi_square_result_table(result, table_id=f"tbl_{method}_1")
             tables.append(table)
 
-    elif method in ("one_way_anova", "two_way_anova", "repeated_measures_anova", "mixed_anova"):
+    elif method in ("one_way_anova", "welch_anova", "two_way_anova", "repeated_measures_anova", "mixed_anova"):
         result = card.get("result")
         if result is not None:
             table = anova_result_table(result, table_id=f"tbl_{method}_1")

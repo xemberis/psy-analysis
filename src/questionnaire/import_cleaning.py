@@ -50,6 +50,16 @@ class CleaningLogEntry:
 
 
 @dataclass
+class DimensionCoverage:
+    """Valid answered items after row cleaning; expected includes absent configured columns."""
+
+    name: str
+    expected_items: int
+    missing_columns: list[str]
+    answered_count: pd.Series
+
+
+@dataclass
 class CleaningResult:
     """清洗结果。"""
     df_cleaned: pd.DataFrame
@@ -59,6 +69,7 @@ class CleaningResult:
     summary: dict = field(default_factory=dict)
     # s1025-03 工单-1：域声明随清洗结果出门（r5 B1 已现取的 item_ranges，原为局部变量）
     item_ranges: Optional[dict] = None
+    dimension_coverage: list[DimensionCoverage] = field(default_factory=list)
 
 
 def classify_columns(df: pd.DataFrame) -> ColumnClassification:
@@ -117,8 +128,10 @@ def compute_dimension_scores(
     df: pd.DataFrame,
     dimensions: list[ScaleDimension],
     out_of_range_counts: Optional[dict] = None,
+    *,
+    coverage: Optional[list[DimensionCoverage]] = None,
 ) -> pd.DataFrame:
-    """计算各维度得分（均分）。
+    """计算已答题的均分及总分；无可计分的作答时，两者都留空。
 
     案 a（决议#17，2026-10-09 用户裁决「非法输入直接报错不静默」；c47f 案 a 原文
     「reverse_score 前按字典量尺做越界校验并抛错」）：越界值在计分前**直接抛
@@ -131,7 +144,8 @@ def compute_dimension_scores(
     scored = pd.DataFrame(index=df.index)
     for dim in dimensions:
         dim_df = pd.DataFrame(index=df.index)
-        for item in dim.items:
+        configured_items = list(dict.fromkeys(dim.items))
+        for item in configured_items:
             if item not in df.columns:
                 continue
             col_data = pd.to_numeric(df[item], errors="coerce")
@@ -151,7 +165,14 @@ def compute_dimension_scores(
             dim_df[item] = col_data
         if not dim_df.empty:
             scored[f"{dim.name}_mean"] = dim_df.mean(axis=1)
-            scored[f"{dim.name}_sum"] = dim_df.sum(axis=1)
+            scored[f"{dim.name}_sum"] = dim_df.sum(axis=1, min_count=1)
+        if coverage is not None and configured_items:
+            coverage.append(DimensionCoverage(
+                name=dim.name,
+                expected_items=len(configured_items),
+                missing_columns=[item for item in configured_items if item not in df.columns],
+                answered_count=dim_df.notna().sum(axis=1).astype("int64"),
+            ))
     return scored
 
 
@@ -289,14 +310,19 @@ def run_questionnaire_cleaning(
     ))
 
     df_scored = None
+    dimension_coverage: list[DimensionCoverage] = []
     out_of_range_counts: dict = {}
     if dimensions:
         df_scored = compute_dimension_scores(
-            df_cleaned, dimensions, out_of_range_counts=out_of_range_counts)
+            df_cleaned, dimensions, out_of_range_counts=out_of_range_counts,
+            coverage=dimension_coverage,
+        )
+        dimensions_with_answers = sum(c.answered_count.gt(0).any() for c in dimension_coverage)
         log.append(CleaningLogEntry(
             step="量表计分",
-            action=f"计算 {len(dimensions)} 个维度得分",
-            affected_cols=len(dimensions) * 2,
+            action=f"按已答题计算维度得分：{dimensions_with_answers} 个维度有可计分作答",
+            affected_cols=len(df_scored.columns),
+            detail="没有有效作答时不计分；部分作答只按已答题计算，不折算为完整量表得分。",
         ))
         if out_of_range_counts:
             total_out = sum(out_of_range_counts.values())
@@ -329,6 +355,7 @@ def run_questionnaire_cleaning(
         log=log,
         summary=summary,
         item_ranges=dict(item_ranges) if item_ranges else None,
+        dimension_coverage=dimension_coverage,
     )
 
 

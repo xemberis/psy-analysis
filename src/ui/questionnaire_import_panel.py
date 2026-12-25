@@ -183,6 +183,31 @@ def _render_results(session_state: dict):
         st.markdown("### 维度得分预览")
         st.dataframe(result.df_scored.head(10))
 
+    coverage = getattr(result, "dimension_coverage", [])
+    if coverage:
+        st.markdown("### 维度作答覆盖")
+        st.markdown(
+            "以下均以清洗后保留的样本计算。没答任何有效题时，均分和总分留空；"
+            "部分作答只按已答题计分，总分不是完整量表总分。"
+        )
+        summary_rows, by_row = [], {}
+        for i, dimension in enumerate(coverage, 1):
+            answered = dimension.answered_count
+            expected = dimension.expected_items
+            label = f"{i}. {dimension.name}"
+            summary_rows.append({
+                "维度": label,
+                "应答题数": expected,
+                "文件缺列": "、".join(dimension.missing_columns) or "—",
+                "答全样本": int(answered.eq(expected).sum()),
+                "部分作答样本": int((answered.gt(0) & answered.lt(expected)).sum()),
+                "无有效作答样本": int(answered.eq(0).sum()),
+            })
+            by_row[label] = answered.astype(str) + f" / {expected}"
+        st.dataframe(pd.DataFrame(summary_rows), hide_index=True)
+        st.markdown("#### 逐行有效题数（已答 / 应答）")
+        st.dataframe(pd.DataFrame(by_row))
+
     st.markdown("### 清洗日志")
     for entry in result.log:
         st.markdown(f"- **{entry.step}**: {entry.action}")
