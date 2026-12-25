@@ -67,6 +67,10 @@ TEST_NAMES_ZH = {
     "serial_mediation": "链式中介效应分析（Model 6）",
     "moderated_mediation": "有调节的中介分析（PROCESS）",
     "measurement_invariance": "多组 CFA 测量不变性检验",
+    # v6.0 Batch 5：元分析与纵向追踪模型
+    "meta_analysis": "元分析（Meta-Analysis）",
+    "clpm": "交叉滞后面板模型（CLPM / RI-CLPM）",
+    "lgcm": "潜增长曲线模型（LGCM）",
 }
 
 

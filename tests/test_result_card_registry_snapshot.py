@@ -34,18 +34,18 @@ from src.analysis.result_card import (
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 KNOWN_ISSUES_PATH = REPO_ROOT / "KNOWN_ISSUES.md"
 
-# ---- 实测基线（判据 2，v6 Batch 4 补齐 MANOVA/ICC/Friedman/CMV/Serial/ModMed/Invariance 7 张专用卡）----
-BASELINE_REGISTRY_KEY_COUNT = 51
-BASELINE_DISTINCT_BUILDER_COUNT = 36
+# ---- 实测基线（判据 2，v6 Batch 5 新增 meta_analysis / clpm / lgcm 3 张专用卡）----
+BASELINE_REGISTRY_KEY_COUNT = 54
+BASELINE_DISTINCT_BUILDER_COUNT = 39
 
 BASELINE_REGISTRY_KEYS = [
     "ancova", "ave_cr", "binary_logistic", "cfa", "chi_square", "chi_square_test",
-    "common_method_bias", "confirmatory_factor_analysis", "cronbach_alpha", "descriptive",
+    "clpm", "common_method_bias", "confirmatory_factor_analysis", "cronbach_alpha", "descriptive",
     "discriminant_validity", "efa", "exploratory_factor_analysis", "factorial_anova",
     "friedman", "hierarchical_linear_model", "hierarchical_regression", "hlm", "icc",
-    "independent_ttest", "kruskal_wallis", "logistic_regression", "mann_whitney",
+    "independent_ttest", "kruskal_wallis", "lgcm", "logistic_regression", "mann_whitney",
     "mann_whitney_u", "manova", "mcdonalds_omega", "measurement_invariance", "mediation",
-    "mixed_anova", "mixed_effects", "moderated_mediation", "moderation",
+    "meta_analysis", "mixed_anova", "mixed_effects", "moderated_mediation", "moderation",
     "multiple_regression", "omega", "one_sample_ttest", "one_way_anova", "paired_ttest",
     "partial_corr", "partial_correlation", "pearson_corr", "pearson_correlation",
     "repeated_anova", "repeated_measures_anova", "sem", "serial_mediation", "spearman_corr",
@@ -71,15 +71,15 @@ BASELINE_ALIAS_GROUPS = {
     "_build_wilcoxon": ["wilcoxon", "wilcoxon_signed_rank"],
 }
 
-# 36 个去重后的 builder 函数名
+# 39 个去重后的 builder 函数名
 BASELINE_BUILDER_NAMES = {
     "_build_ancova", "_build_ave_cr", "_build_cfa", "_build_chi_square",
-    "_build_common_method_bias", "_build_cronbach_alpha", "_build_descriptive",
+    "_build_clpm", "_build_common_method_bias", "_build_cronbach_alpha", "_build_descriptive",
     "_build_discriminant_validity", "_build_efa", "_build_friedman",
     "_build_hierarchical_regression", "_build_hlm", "_build_icc",
-    "_build_independent_ttest", "_build_kruskal_wallis", "_build_logistic_regression",
+    "_build_independent_ttest", "_build_kruskal_wallis", "_build_lgcm", "_build_logistic_regression",
     "_build_mann_whitney", "_build_manova", "_build_mcdonalds_omega",
-    "_build_measurement_invariance", "_build_mediation", "_build_mixed_anova",
+    "_build_measurement_invariance", "_build_mediation", "_build_meta_analysis", "_build_mixed_anova",
     "_build_moderated_mediation", "_build_moderation", "_build_multiple_regression",
     "_build_one_sample_ttest", "_build_one_way_anova", "_build_paired_ttest",
     "_build_partial_corr", "_build_pearson_corr", "_build_repeated_anova",

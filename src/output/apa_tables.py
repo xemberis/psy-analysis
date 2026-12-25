@@ -1027,6 +1027,45 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
                 note="Chen (2007) invariance criteria: |ΔCFI| <= .010 and |ΔRMSEA| <= .015.",
             ))
 
+    elif method == "meta_analysis":
+        result = card.get("result")
+        if result is not None:
+            rows = []
+            for i in range(result.k):
+                rows.append({
+                    "Study": str(result.study_labels[i]),
+                    "Effect": _fmt_num(result.study_effects[i], 3),
+                    "95% CI": f"[{_fmt_num(result.study_cis[i][0], 3)}, {_fmt_num(result.study_cis[i][1], 3)}]",
+                    "Weight (%)": _fmt_num(result.study_weights[i], 1),
+                })
+            rows.append({
+                "Study": f"Pooled ({result.model.upper()})",
+                "Effect": _fmt_num(result.pooled_effect, 3),
+                "95% CI": f"[{_fmt_num(result.ci_lower, 3)}, {_fmt_num(result.ci_upper, 3)}]",
+                "Weight (%)": "100.0",
+            })
+            tables.append(APATable(
+                table_id="tbl_meta_analysis_1", method_id="meta_analysis",
+                title="Meta-Analysis Summary Table",
+                note=f"Q({result.q_df}) = {result.q_statistic:.3f}, p = {result.q_p_value:.4f}, I² = {result.i_squared:.1f}%, τ² = {result.tau_squared:.4f}.",
+                columns=["Study", "Effect", "95% CI", "Weight (%)"],
+                rows=rows,
+            ))
+
+    elif method in ("clpm", "lgcm"):
+        result = card.get("result")
+        if result is not None:
+            fit = getattr(result, "fit_indices", None) or {}
+            if fit:
+                tables.append(model_fit_table(fit, model_name=getattr(result, "subtype", method.upper()), table_id=f"tbl_{method}_fit"))
+            pt = getattr(result, "path_table", None)
+            if isinstance(pt, pd.DataFrame) and not pt.empty:
+                tables.append(_df_to_apa_table(
+                    pt, table_id=f"tbl_{method}_paths", method_id=method,
+                    title=f"{getattr(result, 'subtype', method.upper())} Parameter Estimates",
+                    note="Maximum likelihood estimates.",
+                ))
+
     return tables
 
 

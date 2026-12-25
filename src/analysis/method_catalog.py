@@ -94,6 +94,9 @@ METHOD_CATALOG: tuple[MethodDefinition, ...] = (
     _m("moderation", table="moderation", card="moderation", level="advanced"),
     _m("moderated_mediation", table="moderated_mediation", card="moderated_mediation", level="advanced"),
     _m("hlm", aliases=("hierarchical_linear_model", "mixed_effects"), table="hlm", card="hlm", level="advanced"),
+    _m("meta_analysis", aliases=("meta",), table="meta_analysis", card="meta_analysis", level="advanced"),
+    _m("clpm", aliases=("ri_clpm", "cross_lagged"), table="clpm", card="clpm", level="advanced"),
+    _m("lgcm", aliases=("latent_growth",), table="lgcm", card="lgcm", level="advanced"),
     _m("normality_test"),
     _m("levene_test"),
 )

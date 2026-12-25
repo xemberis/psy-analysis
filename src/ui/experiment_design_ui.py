@@ -469,6 +469,52 @@ def render_experiment_design_ui():
                 )
 
     st.divider()
+    with st.expander("⚡ 独立统计检验力与样本量计算器（G*Power 风格）", expanded=False):
+        from src.experiment_design.power_analysis import (
+            calculate_sample_size,
+            estimate_mediation_power_mc,
+            power_sensitivity_curve,
+        )
+        c1, c2, c3, c4 = st.columns(4)
+        gp_test = c1.selectbox(
+            "检验方法",
+            ["independent_t", "paired_t", "oneway_anova", "rm_anova", "correlation", "multiple_regression", "mediation_mc"],
+            format_func={
+                "independent_t": "独立样本 t 检验 (d)",
+                "paired_t": "配对样本 t 检验 (d)",
+                "oneway_anova": "单因素方差分析 (f)",
+                "rm_anova": "重复测量方差分析 (f)",
+                "correlation": "相关分析 (r)",
+                "multiple_regression": "多元线性回归 (f²)",
+                "mediation_mc": "中介效应 Monte Carlo 模拟",
+            }.get,
+            key="gp_test_type",
+        )
+        gp_es = c2.number_input("效应量 (d/f/r/f²)", min_value=0.02, max_value=2.0, value=0.50, step=0.05, key="gp_es")
+        gp_power = c3.slider("目标效力 1-β", 0.50, 0.99, 0.80, 0.05, key="gp_power")
+        gp_alpha = c4.selectbox("显著性 α", [0.05, 0.01, 0.001], key="gp_alpha")
+
+        if gp_test == "mediation_mc":
+            mc1, mc2, mc3 = st.columns(3)
+            mc_a = mc1.number_input("路径 a (标准化)", 0.05, 0.90, 0.30, 0.05, key="gp_mc_a")
+            mc_b = mc2.number_input("路径 b (标准化)", 0.05, 0.90, 0.30, 0.05, key="gp_mc_b")
+            mc_n = mc3.number_input("规划样本量 N", 30, 1000, 150, 10, key="gp_mc_n")
+            if st.button("模拟中介统计检验力", key="gp_mc_run"):
+                mc_res = estimate_mediation_power_mc(mc_a, mc_b, int(mc_n), n_sims=250, n_boot=150, alpha=gp_alpha)
+                st.success(f"N = {mc_res['n']} 时，中介效应 ab = {mc_res['indirect_true']:.3f} 的估计统计检验力 1-β ≈ **{mc_res['power']:.3f}**。")
+        else:
+            extra_kw = {}
+            if gp_test in ("oneway_anova", "rm_anova"):
+                extra_kw["n_groups"] = int(st.number_input("组数/条件数 k", 2, 10, 3, key="gp_k"))
+            elif gp_test == "multiple_regression":
+                extra_kw["df"] = int(st.number_input("预测变量个数", 1, 20, 3, key="gp_preds"))
+            if st.button("计算样本量与敏感度曲线", key="gp_run"):
+                pr = calculate_sample_size(gp_test, effect_size=gp_es, power=gp_power, alpha=gp_alpha, **extra_kw)
+                st.markdown(format_power_report(pr))
+                grid = [round(gp_es * f, 3) for f in (0.5, 0.75, 1.0, 1.25, 1.5) if gp_es * f >= 0.02]
+                curve = power_sensitivity_curve(gp_test, grid, power=gp_power, alpha=gp_alpha, **extra_kw)
+                st.dataframe(curve, width="stretch", hide_index=True)
+
     st.caption("💡 提示：实验方案基于您输入的研究方向自动生成，建议在此基础上根据具体情况进行调整，并在正式实验前进行预实验。")
 
 

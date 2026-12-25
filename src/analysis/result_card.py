@@ -1656,6 +1656,17 @@ def _build_hlm(card: AnalysisResultCard, output: dict):
         fit_parts.append(f"AIC = {aic:.1f}")
     if bic is not None:
         fit_parts.append(f"BIC = {bic:.1f}")
+    r2_m = getattr(result, "r2_marginal", None)
+    r2_c = getattr(result, "r2_conditional", None)
+    if r2_m is not None and r2_c is not None:
+        fit_parts.append(f"R²m = {float(r2_m):.3f}, R²c = {float(r2_c):.3f}")
+        card.effect_sizes.append({"name": "R²m (边际)", "value": float(r2_m)})
+        card.effect_sizes.append({"name": "R²c (条件)", "value": float(r2_c)})
+    lrt_chi2 = getattr(result, "lrt_chi2", None)
+    lrt_df = getattr(result, "lrt_df", None)
+    lrt_p = getattr(result, "lrt_p", None)
+    if lrt_chi2 is not None and lrt_df is not None and lrt_p is not None:
+        fit_parts.append(f"LRT Δχ²({int(lrt_df)}) = {float(lrt_chi2):.3f}, p = {float(lrt_p):.4f}")
     if fit_parts:
         parts.append("模型拟合——" + "，".join(fit_parts))
 
@@ -1909,6 +1920,72 @@ def _build_measurement_invariance(card: AnalysisResultCard, output: dict):
         card.warnings.append(w)
 
 
+def _build_meta_analysis(card: AnalysisResultCard, output: dict):
+    """元分析专用结果卡。"""
+    result = output.get("result")
+    if not result:
+        card.warnings.append("元分析未产生结果")
+        return
+    eff = getattr(result, "pooled_effect", None)
+    lo = getattr(result, "ci_lower", None)
+    hi = getattr(result, "ci_upper", None)
+    p_val = getattr(result, "p_value", None)
+    i2 = getattr(result, "i_squared", None)
+    k = getattr(result, "k", None)
+    if eff is not None and lo is not None and hi is not None:
+        card.apa_text = (
+            f"元分析（{str(getattr(result, 'model', 'random')).upper()} 模型，k = {k}）汇总效应量为 "
+            f"{float(eff):.3f}，95% CI [{float(lo):.3f}, {float(hi):.3f}]，"
+            f"z = {float(getattr(result, 'z_value', 0.0)):.3f}, p = {float(p_val or 0.0):.4f}；"
+            f"异质性检验 Q({getattr(result, 'q_df', 0)}) = {float(getattr(result, 'q_statistic', 0.0)):.3f}, "
+            f"I² = {float(i2 or 0.0):.1f}%。"
+        )
+        card.effect_sizes.append({
+            "name": f"汇总效应 ({getattr(result, 'effect_type', 'd')})",
+            "value": float(eff), "ci_low": float(lo), "ci_high": float(hi),
+        })
+        if i2 is not None:
+            card.effect_sizes.append({"name": "I² (%)", "value": float(i2)})
+        card.plain_language_summary = (
+            f"共合并 {k} 项独立研究，综合效应量为 {float(eff):.3f}（I² = {float(i2 or 0.0):.1f}%）。"
+        )
+        egger = getattr(result, "egger_test", None)
+        if isinstance(egger, dict) and egger.get("bias_detected"):
+            card.warnings.append(f"Egger 检验显著（p = {egger['p']:.4f}），提示可能存在发表偏倚，请核对剪补法结果。")
+    else:
+        card.warnings.append("元分析结果缺少汇总效应量")
+
+
+def _build_clpm(card: AnalysisResultCard, output: dict):
+    """交叉滞后面板模型（CLPM / RI-CLPM）专用结果卡。"""
+    result = output.get("result")
+    if not result:
+        card.warnings.append("交叉滞后模型未产生结果")
+        return
+    card.apa_text = getattr(result, "apa_text_zh", "") or ""
+    fit = getattr(result, "fit_indices", {}) or {}
+    for k in ("CFI", "TLI", "RMSEA", "SRMR"):
+        if k in fit:
+            card.effect_sizes.append({"name": k, "value": float(fit[k])})
+    card.plain_language_summary = f"已完成 {getattr(result, 'subtype', 'CLPM')} 纵向双向预测分析（N = {getattr(result, 'n_obs', 0)}）。"
+    for w in getattr(result, "warnings", []) or []:
+        card.technical_notes.append(w)
+
+
+def _build_lgcm(card: AnalysisResultCard, output: dict):
+    """潜增长曲线模型（LGCM）专用结果卡。"""
+    result = output.get("result")
+    if not result:
+        card.warnings.append("潜增长曲线模型未产生结果")
+        return
+    card.apa_text = getattr(result, "apa_text_zh", "") or ""
+    fit = getattr(result, "fit_indices", {}) or {}
+    for k in ("CFI", "TLI", "RMSEA", "SRMR"):
+        if k in fit:
+            card.effect_sizes.append({"name": k, "value": float(fit[k])})
+    card.plain_language_summary = f"已完成 {getattr(result, 'n_waves', 0)} 波次潜增长曲线分析（N = {getattr(result, 'n_obs', 0)}）。"
+
+
 def _generic_card(card: AnalysisResultCard, output: dict):
     """通用 fallback：从 result 属性中提取基本信息。"""
     result = output.get("result")
@@ -1968,4 +2045,7 @@ _CARD_BUILDERS = {
     "hlm": _build_hlm,
     "hierarchical_linear_model": _build_hlm,
     "mixed_effects": _build_hlm,
+    "meta_analysis": _build_meta_analysis,
+    "clpm": _build_clpm,
+    "lgcm": _build_lgcm,
 }

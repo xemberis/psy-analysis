@@ -65,7 +65,7 @@ CARD_KEYS_AT_IMPORT = frozenset(result_card._CARD_BUILDERS)
 BASELINE_GATE_ERRORS: list = []
 
 # catalog 中声明了 card 目标的定义数 ⇒ 两张空表时第三条判据应逐条报出这么多条
-CARD_TARGET_DECLARATIONS = 42
+CARD_TARGET_DECLARATIONS = 45
 
 # 注册键里属于"别名 id"的那 6 个（能过 gate，因为它们在 _BY_ID 里）
 REGISTRY_ALIAS_KEYS = frozenset({

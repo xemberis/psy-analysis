@@ -797,6 +797,77 @@ def conditional_indirect_plot(
     return fig
 
 
+def meta_forest_plot(result, title: Optional[str] = None) -> go.Figure:
+    """元分析交互式森林图（各研究效应量+95% CI + 底部汇总菱形）。"""
+    labels = list(result.study_labels) + [f"汇总 ({result.model.upper()})"]
+    effs = list(result.study_effects) + [float(result.pooled_effect)]
+    lo = [float(c[0]) for c in result.study_cis] + [float(result.ci_lower)]
+    hi = [float(c[1]) for c in result.study_cis] + [float(result.ci_upper)]
+    y_pos = list(range(len(labels) - 1, -1, -1))
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=effs[:-1], y=y_pos[:-1], mode="markers",
+        marker=dict(size=[max(8, min(18, w * 0.4 + 6)) for w in result.study_weights], color=COLOR_PALETTE[0], symbol="square"),
+        error_x=dict(
+            type="data", symmetric=False,
+            array=[h - e for h, e in zip(hi[:-1], effs[:-1])],
+            arrayminus=[e - l for e, l in zip(effs[:-1], lo[:-1])],
+        ),
+        name="单项研究",
+    ))
+    fig.add_trace(go.Scatter(
+        x=[effs[-1]], y=[y_pos[-1]], mode="markers",
+        marker=dict(size=14, color="#C0392B", symbol="diamond"),
+        error_x=dict(type="data", symmetric=False, array=[hi[-1] - effs[-1]], arrayminus=[effs[-1] - lo[-1]]),
+        name="汇总效应",
+    ))
+    fig.add_vline(x=0, line_dash="dash", line_color="gray", opacity=0.7)
+    fig.update_layout(**_base_layout(
+        title or f"元分析森林图 (k={result.k}, I²={result.i_squared:.1f}%)",
+        xlabel=f"效应量 ({result.effect_type}) 及 95% CI",
+        ylabel="研究",
+    ))
+    fig.update_yaxes(tickvals=y_pos, ticktext=labels)
+    return fig
+
+
+def meta_funnel_plot(result, title: Optional[str] = None) -> go.Figure:
+    """元分析漏斗图（效应量 vs 倒置标准误 + 95% 伪置信边界 + 可选 Trim-and-Fill 补点）。"""
+    effs = np.asarray(result.study_effects, dtype=float)
+    ses = np.asarray(result.study_ses, dtype=float) if getattr(result, "study_ses", None) else np.array([
+        max(1e-4, (c[1] - c[0]) / (2.0 * 1.96)) for c in result.study_cis
+    ])
+    mu = float(result.pooled_effect)
+    max_se = float(np.max(ses)) * 1.15 if len(ses) else 1.0
+    se_grid = np.linspace(0.0, max_se, 40)
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=mu - 1.96 * se_grid, y=se_grid, mode="lines", line=dict(dash="dash", color="gray"), name="95% 下界"))
+    fig.add_trace(go.Scatter(x=mu + 1.96 * se_grid, y=se_grid, mode="lines", line=dict(dash="dash", color="gray"), showlegend=False))
+    fig.add_trace(go.Scatter(
+        x=effs, y=ses, mode="markers",
+        marker=dict(size=9, color=COLOR_PALETTE[0]),
+        text=result.study_labels,
+        name="纳入研究",
+    ))
+    tf = getattr(result, "trim_and_fill", None)
+    if isinstance(tf, dict) and tf.get("imputed_effects"):
+        fig.add_trace(go.Scatter(
+            x=tf["imputed_effects"], y=tf["imputed_ses"], mode="markers",
+            marker=dict(size=9, color="white", line=dict(color="#C0392B", width=2)),
+            name="剪补法插补研究",
+        ))
+    fig.add_vline(x=mu, line_dash="dot", line_color=COLOR_PALETTE[0])
+    fig.update_layout(**_base_layout(
+        title or "元分析漏斗图（发表偏倚诊断）",
+        xlabel=f"效应量 ({result.effect_type})",
+        ylabel="标准误 (SE)",
+    ))
+    fig.update_yaxes(autorange="reversed")
+    return fig
+
+
 def build_result_charts(charts_data: dict, df: pd.DataFrame, *, limit=None):
     """页面与导出共用图表清单、顺序和样本。单张绘制失败不影响其他结果。"""
     charts: list = []  # list of (fig, chart_type_zh, variables)
@@ -904,4 +975,12 @@ def build_result_charts(charts_data: dict, df: pd.DataFrame, *, limit=None):
         if isinstance(ci_d, dict) and isinstance(ci_d.get("table"), pd.DataFrame):
             _safe("条件间接效应图", [ci_d.get("w", "W")],
                   lambda: conditional_indirect_plot(ci_d["table"], ci_d.get("w", "W")))
+    if "meta_forest" in charts_data:
+        mf = charts_data["meta_forest"]
+        if isinstance(mf, dict) and mf.get("result") is not None:
+            _safe("元分析森林图", [], lambda: meta_forest_plot(mf["result"]))
+    if "meta_funnel" in charts_data:
+        fn = charts_data["meta_funnel"]
+        if isinstance(fn, dict) and fn.get("result") is not None:
+            _safe("元分析漏斗图", [], lambda: meta_funnel_plot(fn["result"]))
     return charts, skipped

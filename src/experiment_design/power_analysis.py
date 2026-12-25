@@ -417,6 +417,8 @@ def calculate_sample_size(
         return _solve_n_for_correlation(effect_size, power, alpha)
     elif test_type in ("chisq", "卡方", "卡方检验"):
         return _solve_n_for_chisq(effect_size, df, power, alpha)
+    elif test_type in ("regression", "multiple_regression", "多元回归", "回归"):
+        return solve_n_for_multiple_regression(effect_size, n_predictors=max(1, int(df)), power=power, alpha=alpha)
     else:
         raise ValueError(f"不支持的检验类型: {test_type}")
 
@@ -504,3 +506,143 @@ def quick_sample_size(test_type: str, effect_size: float = 0.5) -> Dict:
         "note": result.note,
         "solved": result.solved,
     }
+
+
+# ===========================================================================
+# v6.0 扩展：多元回归 f²、Monte Carlo 中介效力与敏感度曲线
+# ===========================================================================
+
+def solve_n_for_multiple_regression(
+    f2: float,
+    n_predictors: int = 3,
+    power: float = 0.80,
+    alpha: float = 0.05,
+) -> PowerResult:
+    """求解多元线性回归（Cohen's f² = R² / (1 - R²)）所需最小样本量（精确非中心 F）。"""
+    u = max(1, int(n_predictors))
+    if f2 <= 0:
+        return PowerResult(
+            test_type="multiple_regression", test_name_zh="多元线性回归",
+            power=power, alpha=alpha, effect_size=f2, effect_size_name="Cohen's f²",
+            effect_size_label="极小", solved=False, failure_reason="效应量 f² 必须大于 0",
+        )
+
+    def _power_at_n(n_val: float) -> float:
+        v = max(2.0, n_val - u - 1.0)
+        ncp = f2 * n_val
+        f_crit = float(ncf.ppf(1.0 - alpha, u, v, 0.0))
+        return float(1.0 - ncf.cdf(f_crit, u, v, ncp))
+
+    def _obj(n_val: float) -> float:
+        return _power_at_n(n_val) - power
+
+    n_lo, n_hi = float(u + 3), 5000.0
+    try:
+        n_sol = int(np.ceil(brentq(_obj, n_lo, n_hi, maxiter=100)))
+        solved, reason = True, ""
+        actual = _power_at_n(n_sol)
+    except ValueError as exc:
+        n_sol, solved, reason, actual = 0, False, _solve_failure_reason(_obj, n_lo, n_hi, exc), float("nan")
+
+    return PowerResult(
+        test_type="multiple_regression",
+        test_name_zh="多元线性回归",
+        required_n=n_sol,
+        required_per_group=n_sol,
+        n_groups=1,
+        power=power,
+        alpha=alpha,
+        effect_size=f2,
+        effect_size_name="Cohen's f²",
+        effect_size_label=_label_effect(f2, EFFECT_BENCHMARKS["cohens_f2"]),
+        actual_power=actual,
+        df=(n_sol - u - 1) if solved else 0,
+        note=(f"包含 {u} 个预测变量，建议至少 N = {n_sol}" if solved else "多元回归样本量未在搜索区间内求解"),
+        assumptions=f"Cohen's f²={f2:.3f}, 预测变量数={u}, α={alpha}, 1-β={power}",
+        solved=solved,
+        failure_reason=reason,
+    )
+
+
+def estimate_mediation_power_mc(
+    a: float,
+    b: float,
+    n: int,
+    *,
+    c_prime: float = 0.0,
+    n_sims: int = 400,
+    n_boot: int = 200,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> Dict:
+    """Schoemann 风格 Monte Carlo 简单中介（X→M→Y）统计检验力模拟。"""
+    rng = np.random.default_rng(seed)
+    n_int = max(10, int(n))
+    sd_m = float(np.sqrt(max(1e-4, 1.0 - a ** 2)))
+    sd_y = float(np.sqrt(max(1e-4, 1.0 - (b ** 2 + c_prime ** 2 + 2.0 * a * b * c_prime))))
+    lo_q = alpha / 2.0
+    hi_q = 1.0 - alpha / 2.0
+
+    sig_count = 0
+    for _ in range(int(n_sims)):
+        x = rng.normal(0.0, 1.0, n_int)
+        m = a * x + rng.normal(0.0, sd_m, n_int)
+        y = c_prime * x + b * m + rng.normal(0.0, sd_y, n_int)
+
+        # 向量化 Bootstrap（一次抽 (n_boot, n_int) 索引）
+        idx = rng.integers(0, n_int, size=(int(n_boot), n_int))
+        xb = x[idx]
+        mb = m[idx]
+        yb = y[idx]
+        xc = xb - xb.mean(axis=1, keepdims=True)
+        mc = mb - mb.mean(axis=1, keepdims=True)
+        yc = yb - yb.mean(axis=1, keepdims=True)
+        sxx = np.sum(xc * xc, axis=1)
+        smm = np.sum(mc * mc, axis=1)
+        sxm = np.sum(xc * mc, axis=1)
+        sxy = np.sum(xc * yc, axis=1)
+        smy = np.sum(mc * yc, axis=1)
+        a_hat = np.divide(sxm, sxx, out=np.zeros_like(sxm), where=sxx > 1e-12)
+        denom = sxx * smm - sxm * sxm
+        b_hat = np.divide(sxx * smy - sxm * sxy, denom, out=np.zeros_like(denom), where=denom > 1e-12)
+        ab = a_hat * b_hat
+        lo = np.quantile(ab, lo_q)
+        hi = np.quantile(ab, hi_q)
+        if lo * hi > 0:
+            sig_count += 1
+
+    power_est = sig_count / max(1, int(n_sims))
+    return {
+        "power": round(float(power_est), 4),
+        "n": n_int,
+        "a": float(a),
+        "b": float(b),
+        "indirect_true": round(float(a * b), 4),
+        "n_sims": int(n_sims),
+        "n_boot": int(n_boot),
+        "alpha": float(alpha),
+    }
+
+
+def power_sensitivity_curve(
+    test_type: str,
+    effect_sizes: list,
+    *,
+    power: float = 0.80,
+    alpha: float = 0.05,
+    **kwargs,
+):
+    """生成 G*Power 风格敏感度分析表（不同效应量下所需样本量与实际效力）。"""
+    import pandas as pd
+
+    rows = []
+    for es in effect_sizes:
+        res = calculate_sample_size(test_type, effect_size=float(es), power=power, alpha=alpha, **kwargs)
+        rows.append({
+            "效应量": round(float(es), 3),
+            "效应量等级": res.effect_size_label,
+            "所需总样本量 N": int(res.required_n) if res.solved else None,
+            "实际效力": round(float(res.actual_power), 3) if res.solved else None,
+            "可解": bool(res.solved),
+        })
+    return pd.DataFrame(rows)

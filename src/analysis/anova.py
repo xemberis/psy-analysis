@@ -26,6 +26,93 @@ class ANOVAResult:
     corrected_table: Optional[pd.DataFrame] = None  # GG校正
     is_welch: bool = False
     confidence_level: float = 0.95
+    # v6.0 新增：完整球形检验（W, χ², df, p, ε_GG, ε_HF）与交互显著时的简单效应表
+    sphericity: Optional[dict] = None
+    simple_effects: Optional[pd.DataFrame] = None
+
+
+def _mauchly_sphericity(wide_matrix: np.ndarray) -> Optional[dict]:
+    """精确计算 Mauchly 球形检验（W, χ², df, p）与 Greenhouse-Geisser / Huynh-Feldt ε。"""
+    X = np.asarray(wide_matrix, dtype=float)
+    n, k = X.shape
+    if k < 3 or n <= k:
+        return None
+    S = np.cov(X, rowvar=False, ddof=1)
+    # 构造 (k-1) x k 正交 Helmert 对比矩阵 C（C @ C.T = I）
+    C = np.zeros((k - 1, k), dtype=float)
+    for i in range(k - 1):
+        C[i, : i + 1] = 1.0
+        C[i, i + 1] = -(i + 1)
+        C[i] /= np.linalg.norm(C[i])
+    S_c = C @ S @ C.T
+    p_c = k - 1
+    tr_sc = float(np.trace(S_c))
+    if tr_sc <= 0:
+        return None
+    det_sc = max(0.0, float(np.linalg.det(S_c)))
+    w_stat = float(np.clip(det_sc / ((tr_sc / p_c) ** p_c), 1e-12, 1.0))
+
+    # Mauchly χ² 近似（Box 1954）
+    df_m = int(p_c * (p_c + 1) // 2 - 1)
+    f_corr = (2.0 * (p_c ** 2) + p_c + 2.0) / (6.0 * p_c * (n - 1))
+    chi2_m = float(-(n - 1) * (1.0 - f_corr) * np.log(w_stat))
+    p_m = float(stats.chi2.sf(max(0.0, chi2_m), max(1, df_m)))
+
+    # Greenhouse-Geisser ε & Huynh-Feldt ε
+    tr_sq = float(np.sum(S_c * S_c))
+    eps_gg = float(np.clip((tr_sc ** 2) / (p_c * tr_sq), 1.0 / p_c, 1.0)) if tr_sq > 0 else 1.0
+    num_hf = n * p_c * eps_gg - 2.0
+    den_hf = p_c * ((n - 1) - p_c * eps_gg)
+    eps_hf = float(np.clip(num_hf / den_hf, eps_gg, 1.0)) if den_hf > 0 else 1.0
+
+    return {
+        "passed": bool(p_m > 0.05),
+        "W": round(w_stat, 4),
+        "chi2": round(chi2_m, 3),
+        "df": df_m,
+        "p": round(p_m, 4),
+        "eps_gg": round(eps_gg, 4),
+        "eps_hf": round(eps_hf, 4),
+    }
+
+
+def _compute_two_way_simple_effects(clean: pd.DataFrame, dv: str, iv1: str, iv2: str) -> Optional[pd.DataFrame]:
+    """当双因素交互作用显著时，在 iv2 各水平内计算 iv1 的 Holm-Bonferroni 简单效应检验。"""
+    from itertools import combinations
+
+    rows = []
+    for lvl2, sub in clean.groupby(iv2):
+        lvl1_vals = sorted(sub[iv1].unique().tolist(), key=str)
+        raw_rows = []
+        for a, b in combinations(lvl1_vals, 2):
+            ga = sub[sub[iv1] == a][dv].to_numpy(dtype=float)
+            gb = sub[sub[iv1] == b][dv].to_numpy(dtype=float)
+            if len(ga) < 2 or len(gb) < 2:
+                continue
+            t_v, p_v = stats.ttest_ind(ga, gb, equal_var=False)
+            raw_rows.append({
+                "固定水平": f"{iv2}={lvl2}",
+                "比较": f"{a} vs {b}",
+                "均值差": round(float(ga.mean() - gb.mean()), 3),
+                "t": round(float(t_v), 3),
+                "p": float(p_v),
+            })
+        if raw_rows:
+            # Holm-Bonferroni 校正
+            m = len(raw_rows)
+            order = np.argsort([r["p"] for r in raw_rows])
+            adj = np.zeros(m)
+            prev = 0.0
+            for rank, idx in enumerate(order):
+                val = min(1.0, raw_rows[idx]["p"] * (m - rank))
+                val = max(val, prev)
+                adj[idx] = val
+                prev = val
+            for idx, r in enumerate(raw_rows):
+                r["p (Holm)"] = round(float(adj[idx]), 4)
+                r["p"] = round(r["p"], 4)
+                rows.append(r)
+    return pd.DataFrame(rows) if rows else None
 
 
 def _eta_sq_ci(f_val, df1, df2, eta_sq, confidence=0.95):
@@ -213,6 +300,12 @@ def two_way_anova(
             "p_value": round(float(lev_p), 4),
         }
 
+    simple_effects = None
+    if interact_key in anova_table.index:
+        p_int = anova_table.loc[interact_key, "PR(>F)"]
+        if pd.notna(p_int) and float(p_int) < 0.05:
+            simple_effects = _compute_two_way_simple_effects(clean, dv, iv1, iv2)
+
     return ANOVAResult(
         test_type="two_way",
         table=pd.DataFrame(rows),
@@ -220,6 +313,7 @@ def two_way_anova(
         effect_size_name=es_name,
         effect_size_ci=es_ci,
         assumption_homogeneity=homogeneity,
+        simple_effects=simple_effects,
     )
 
 
@@ -377,23 +471,48 @@ def repeated_measures_anova(
 
     eta_sq_g = ss_time / (ss_time + ss_subject + ss_error) if (ss_time + ss_subject + ss_error) > 0 else 0.0
 
-    # Mauchly 球形检验
+    # Mauchly 球形检验（精确计算 W/χ²/df/p/ε_GG/ε_HF，兼容旧 assumption_sphericity 字段）
+    exact_sph = _mauchly_sphericity(clean[dv_cols].to_numpy(dtype=float))
     sphericity = None
-    try:
-        wide_data = clean[dv_cols]
-        import pingouin as pg
-        spher = pg.sphericity(wide_data)
+    if exact_sph is not None:
         sphericity = {
-            "passed": spher[1] > 0.05,
-            "statistic": round(float(spher[0]), 3),
-            "p_value": round(float(spher[1]), 4),
+            "passed": exact_sph["passed"],
+            "statistic": exact_sph["W"],
+            "p_value": exact_sph["p"],
         }
-    except Exception as exc:
-        logger.debug("repeated_measures_anova: 统计回退 %s", exc)
+    else:
+        try:
+            wide_data = clean[dv_cols]
+            import pingouin as pg
+            spher = pg.sphericity(wide_data)
+            sphericity = {
+                "passed": spher[1] > 0.05,
+                "statistic": round(float(spher[0]), 3),
+                "p_value": round(float(spher[1]), 4),
+            }
+        except Exception as exc:
+            logger.debug("repeated_measures_anova: 统计回退 %s", exc)
 
-    # GG校正
+    # GG & HF 校正表
     corrected_table = None
-    if sphericity and not sphericity["passed"]:
+    if exact_sph is not None:
+        corr_rows = []
+        for cname, eps in (("Greenhouse-Geisser", exact_sph["eps_gg"]), ("Huynh-Feldt", exact_sph["eps_hf"])):
+            df1_c = df_time * eps
+            df2_c = df_error * eps
+            p_c = float(1.0 - stats.f.cdf(f_val, df1_c, df2_c))
+            corr_rows.append({
+                "校正方法": cname,
+                "ε": round(eps, 3),
+                "校正df1": round(df1_c, 2),
+                "校正df2": round(df2_c, 2),
+                "校正p": round(p_c, 4),
+            })
+        exact_sph["p_gg"] = corr_rows[0]["校正p"]
+        exact_sph["p_hf"] = corr_rows[1]["校正p"]
+        if not exact_sph["passed"]:
+            corrected_table = pd.DataFrame(corr_rows)
+    elif sphericity and not sphericity["passed"]:
         try:
             epsilon = max(0.5, min(1.0, 1.0 / (k - 1)))
             df_time_gg = df_time * epsilon
@@ -460,6 +579,7 @@ def repeated_measures_anova(
         effect_size_ci=eta_sq_g_ci,
         assumption_sphericity=sphericity,
         corrected_table=corrected_table,
+        sphericity=exact_sph,
     )
 
 
@@ -688,6 +808,15 @@ def mixed_anova(
     if n_subjects < n_between * n_within * 5:
         warning = f"⚠ 样本量偏小（{n_subjects} 名被试），建议每条件至少 5 名。"
 
+    exact_mixed_sph = None
+    if n_within >= 3:
+        try:
+            piv = clean.pivot_table(index=subject, columns=within, values=dv, aggfunc="mean").dropna()
+            if len(piv) > n_within:
+                exact_mixed_sph = _mauchly_sphericity(piv.to_numpy(dtype=float))
+        except Exception:
+            pass
+
     return ANOVAResult(
         test_type="mixed",
         table=anova_table,
@@ -695,4 +824,6 @@ def mixed_anova(
         effect_size_name="ηp²",
         post_hoc=post_hoc,
         assumption_sphericity=sphericity,
+        sphericity=exact_mixed_sph or sphericity,
+        simple_effects=post_hoc,
     )

@@ -10,7 +10,7 @@ import logging
 import numpy as np
 import pandas as pd
 from scipy import stats as sp_stats
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,14 @@ class HLMResult:
     bic: Optional[float] = None
     warning: str = ""
     is_mixedlm: bool = True  # True=MixedLM, False=近似方法
+    # v6.0 新增：中心化、随机斜率、Nakagawa R² 与 ML LRT
+    centering: str = "none"
+    random_slopes: List[str] = field(default_factory=list)
+    r2_marginal: Optional[float] = None
+    r2_conditional: Optional[float] = None
+    lrt_chi2: Optional[float] = None
+    lrt_df: Optional[int] = None
+    lrt_p: Optional[float] = None
 
 
 def _patsy_col(name: str) -> str:
@@ -67,9 +75,12 @@ def run_hlm(
     group_col: str,
     fixed_effects: List[str],
     use_mixedlm: bool = True,
+    centering: str = "none",
+    random_slopes: Optional[List[str]] = None,
+    cross_level_interactions: Optional[List[Tuple[str, str]]] = None,
 ) -> HLMResult:
     """
-    运行两水平随机截距模型。
+    运行两水平线性混合模型（支持随机截距、随机斜率、组内/总均值中心化、跨层交互、Nakagawa R² 与 ML LRT）。
 
     参数：
         df: 数据框，包含因变量、分组变量和固定效应预测变量
@@ -77,15 +88,39 @@ def run_hlm(
         group_col: 分组列名（如"班级"、"学校"）
         fixed_effects: 固定效应预测变量列表
         use_mixedlm: 是否使用 MixedLM（False 则使用近似方法）
+        centering: 预测变量中心化方式 "none" | "cwc" (组均值中心化) | "cgm" (总均值中心化)
+        random_slopes: 允许斜率跨组随机变化的 Level-1 预测变量列表
+        cross_level_interactions: 跨层交互对列表 [(level1_var, level2_var), ...]
 
     返回：
-        HLMResult 对象，包含固定效应估计、随机效应方差、ICC 等
+        HLMResult 对象，包含固定效应估计、随机效应方差、ICC、Nakagawa R²m/R²c 与 LRT 等
     """
+    extra_cols = []
+    for a, b in (cross_level_interactions or []):
+        for c in (a, b):
+            if c not in fixed_effects and c not in extra_cols:
+                extra_cols.append(c)
+    all_pred_cols = list(dict.fromkeys(list(fixed_effects) + extra_cols))
+
     # 数据清洗
-    df_clean = df[[dv, group_col] + fixed_effects].dropna().copy()
-    for col in [dv] + fixed_effects:
+    df_clean = df[[dv, group_col] + all_pred_cols].dropna().copy()
+    for col in [dv] + all_pred_cols:
         df_clean[col] = pd.to_numeric(df_clean[col], errors="coerce")
     df_clean = df_clean.dropna()
+
+    # 中心化处理
+    cent = (centering or "none").lower().strip()
+    if cent == "cwc":
+        for col in all_pred_cols:
+            # 仅对存在组内变异的 Level-1 变量做组均值中心化，Level-2 组常数变量改做总均值中心化
+            within_sd = float(df_clean.groupby(group_col)[col].std().fillna(0).mean())
+            if within_sd > 1e-8:
+                df_clean[col] = df_clean[col] - df_clean.groupby(group_col)[col].transform("mean")
+            else:
+                df_clean[col] = df_clean[col] - df_clean[col].mean()
+    elif cent == "cgm":
+        for col in all_pred_cols:
+            df_clean[col] = df_clean[col] - df_clean[col].mean()
 
     n_total = len(df_clean)
     groups = df_clean[group_col].unique()
@@ -97,25 +132,44 @@ def run_hlm(
     icc = _compute_icc(df_clean, dv, group_col)
     design_effect = 1 + (avg_cluster_size - 1) * icc
 
+    rs_list = [c for c in (random_slopes or []) if c in all_pred_cols]
+
     if _HAS_MIXEDLM and use_mixedlm:
-        return _run_mixedlm(df_clean, dv, group_col, fixed_effects,
-                            n_groups, n_total, avg_cluster_size, icc, design_effect)
+        return _run_mixedlm(
+            df_clean, dv, group_col, all_pred_cols,
+            n_groups, n_total, avg_cluster_size, icc, design_effect,
+            centering=cent,
+            random_slopes=rs_list,
+            cross_level_interactions=cross_level_interactions,
+        )
     else:
-        return _run_ols_approximation(df_clean, dv, group_col, fixed_effects,
-                                      n_groups, n_total, avg_cluster_size, icc, design_effect)
+        res = _run_ols_approximation(df_clean, dv, group_col, all_pred_cols,
+                                     n_groups, n_total, avg_cluster_size, icc, design_effect)
+        res.centering = cent
+        return res
 
 
 def _run_mixedlm(
     df: pd.DataFrame, dv: str, group_col: str,
     fixed_effects: List[str], n_groups: int, n_total: int,
     avg_cluster_size: float, icc: float, design_effect: float,
+    centering: str = "none",
+    random_slopes: Optional[List[str]] = None,
+    cross_level_interactions: Optional[List[Tuple[str, str]]] = None,
 ) -> HLMResult:
-    """使用 statsmodels MixedLM 拟合两水平随机截距模型"""
+    """使用 statsmodels MixedLM 拟合两水平随机截距/随机斜率模型"""
     import warnings
 
-    display_formula = f"{dv} ~ {' + '.join(fixed_effects)}"
-    patsy_formula = f"{_patsy_col(dv)} ~ {' + '.join(_patsy_col(c) for c in fixed_effects)}"
+    rs_list = list(random_slopes or [])
+    inter_terms = [f"{a}:{b}" for a, b in (cross_level_interactions or [])]
+    patsy_terms = [_patsy_col(c) for c in fixed_effects] + [
+        f"{_patsy_col(a)}:{_patsy_col(b)}" for a, b in (cross_level_interactions or [])
+    ]
+    display_formula = f"{dv} ~ {' + '.join(fixed_effects + inter_terms)}"
+    patsy_formula = f"{_patsy_col(dv)} ~ {' + '.join(patsy_terms)}"
+    re_formula = "1 + " + " + ".join(_patsy_col(c) for c in rs_list) if rs_list else "1"
     warning = ""
+    actual_rs = list(rs_list)
 
     try:
         with warnings.catch_warnings():
@@ -124,9 +178,21 @@ def _run_mixedlm(
 
             model = MixedLM.from_formula(
                 patsy_formula, groups=group_col, data=df,
-                re_formula="1",
+                re_formula=re_formula,
             )
-            result = model.fit(method=["lbfgs", "powell"], maxiter=200)
+            try:
+                result = model.fit(method=["lbfgs", "powell"], maxiter=200)
+            except Exception:
+                if rs_list:
+                    warning = "随机斜率模型未收敛或协方差奇异，已自动退回随机截距模型。"
+                    actual_rs = []
+                    re_formula = "1"
+                    model = MixedLM.from_formula(
+                        patsy_formula, groups=group_col, data=df, re_formula="1",
+                    )
+                    result = model.fit(method=["lbfgs", "powell"], maxiter=200)
+                else:
+                    raise
 
         # 固定效应（按 fe_params 索引对齐，排除 pvalues 末尾的随机效应方差项）
         fe_index = result.fe_params.index
@@ -147,11 +213,48 @@ def _run_mixedlm(
         }).reset_index(drop=True)
 
         # 随机效应方差
-        random_effect_var = (
-            float(result.cov_re.iloc[0, 0])
-            if hasattr(result.cov_re, "iloc")
-            else float(np.asarray(result.cov_re).flat[0])
-        )
+        cov_re_arr = np.asarray(result.cov_re, dtype=float)
+        random_effect_var = float(cov_re_arr.flat[0]) if cov_re_arr.size else 0.0
+        resid_var = float(result.scale)
+
+        # Nakagawa & Schielzeth (2013) R²_marginal & R²_conditional
+        r2_m: Optional[float] = None
+        r2_c: Optional[float] = None
+        try:
+            X_fixed = np.asarray(model.exog, dtype=float)
+            var_f = float(np.var(X_fixed @ fe_vals, ddof=1))
+            if actual_rs and cov_re_arr.shape[0] > 1:
+                Z_mat = np.column_stack([np.ones(len(df))] + [df[c].to_numpy(dtype=float) for c in actual_rs])
+                sigma_z = (Z_mat.T @ Z_mat) / len(df)
+                var_re = float(max(0.0, np.trace(cov_re_arr @ sigma_z)))
+            else:
+                var_re = max(0.0, random_effect_var)
+            denom = var_f + var_re + max(0.0, resid_var)
+            if denom > 0:
+                r2_m = round(var_f / denom, 4)
+                r2_c = round((var_f + var_re) / denom, 4)
+        except Exception as exc:
+            logger.debug("HLM Nakagawa R2 skipped: %s", exc)
+
+        # 精确 ML 似然比检验（Null vs Full，reml=False）
+        lrt_chi2: Optional[float] = None
+        lrt_df: Optional[int] = None
+        lrt_p: Optional[float] = None
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                null_m = MixedLM.from_formula(f"{_patsy_col(dv)} ~ 1", groups=group_col, data=df, re_formula="1")
+                null_fit = null_m.fit(reml=False, method=["lbfgs", "powell"], maxiter=150)
+                full_ml = MixedLM.from_formula(patsy_formula, groups=group_col, data=df, re_formula=re_formula).fit(
+                    reml=False, method=["lbfgs", "powell"], maxiter=150
+                )
+                d_ll = max(0.0, 2.0 * (float(full_ml.llf) - float(null_fit.llf)))
+                d_df = max(1, int(len(full_ml.fe_params) - len(null_fit.fe_params)))
+                lrt_chi2 = round(d_ll, 3)
+                lrt_df = d_df
+                lrt_p = round(float(sp_stats.chi2.sf(d_ll, d_df)), 4)
+        except Exception as exc:
+            logger.debug("HLM ML LRT skipped: %s", exc)
 
         # 随机截距明细：statsmodels MixedLMResults.random_effects 是 dict[group_key, pd.Series]
         re_rows = []
@@ -172,6 +275,7 @@ def _run_mixedlm(
         bic_val = round(float(raw_bic), 2) if raw_bic is not None and np.isfinite(raw_bic) else None
 
         return HLMResult(
+            model_type="two_level_random_slope" if actual_rs else "two_level_random_intercept",
             converged=bool(result.converged),
             log_likelihood=round(float(result.llf), 2),
             icc=round(icc, 3),
@@ -179,7 +283,7 @@ def _run_mixedlm(
             fixed_effects=fe_table,
             random_effects=re_df,
             random_effect_var=round(float(random_effect_var), 4),
-            residual_var=round(float(result.scale), 4),
+            residual_var=round(float(resid_var), 4),
             n_groups=n_groups,
             n_total=n_total,
             avg_cluster_size=round(avg_cluster_size, 2),
@@ -189,6 +293,13 @@ def _run_mixedlm(
             bic=bic_val,
             warning=warning,
             is_mixedlm=True,
+            centering=centering,
+            random_slopes=actual_rs,
+            r2_marginal=r2_m,
+            r2_conditional=r2_c,
+            lrt_chi2=lrt_chi2,
+            lrt_df=lrt_df,
+            lrt_p=lrt_p,
         )
     except Exception as e:
         warning = f"MixedLM 拟合失败（{str(e)[:100]}），已回退到OLS近似方法。"
@@ -382,3 +493,96 @@ def format_hlm_report(result: HLMResult) -> str:
         lines.append(f"\n{result.warning}")
 
     return "\n".join(lines)
+
+
+def compute_aggregation_indices(
+    df: pd.DataFrame,
+    items: List[str],
+    group_col: str,
+    *,
+    scale_points: int = 5,
+) -> dict:
+    """计算多层数据聚合合理性指标：r_wg(j)（组内一致性）、ICC(1) 与 ICC(2)。
+
+    参考文献：
+    - James, Demaree, & Wolf (1984). Estimating within-group interrater reliability with and without response bias. JAP.
+    - Bliese (2000). Within-group agreement, non-independence, and reliability.
+    """
+    if group_col not in df.columns:
+        raise ValueError(f"分组变量「{group_col}」不在数据表中。")
+    avail = [c for c in items if c in df.columns]
+    if not avail:
+        raise ValueError("请提供至少 1 个量表题项列。")
+    if scale_points < 2:
+        raise ValueError("量表等级数 scale_points 必须 ≥ 2。")
+
+    sub = df[[group_col, *avail]].copy()
+    for c in avail:
+        sub[c] = pd.to_numeric(sub[c], errors="coerce")
+    sub = sub.dropna()
+    if len(sub) < 4:
+        raise ValueError("有效样本量不足，无法计算聚合指标。")
+
+    # 均匀分布期望误差方差 σ²_EU = (A² - 1) / 12
+    sigma_eu = (scale_points ** 2 - 1.0) / 12.0
+    j_items = len(avail)
+
+    rwg_per_group = {}
+    for g_name, g_df in sub.groupby(group_col):
+        if len(g_df) < 2:
+            continue
+        item_vars = g_df[avail].var(ddof=1).to_numpy(dtype=float)
+        mean_sx2 = float(np.mean(item_vars))
+        if j_items == 1:
+            rwg = max(0.0, min(1.0, 1.0 - mean_sx2 / sigma_eu))
+        else:
+            ratio = mean_sx2 / sigma_eu
+            denom = j_items * (1.0 - ratio) + ratio
+            rwg = (j_items * (1.0 - ratio)) / denom if denom > 0 else 0.0
+            rwg = float(np.clip(rwg, 0.0, 1.0))
+        rwg_per_group[str(g_name)] = round(rwg, 4)
+
+    rwg_vals = list(rwg_per_group.values())
+    rwg_mean = round(float(np.mean(rwg_vals)), 4) if rwg_vals else 0.0
+    rwg_median = round(float(np.median(rwg_vals)), 4) if rwg_vals else 0.0
+
+    # 合成总分后用单因素随机效应 ANOVA 精确计算 ICC(1) 与 ICC(2)
+    score = sub[avail].mean(axis=1)
+    grp_series = sub[group_col]
+    groups = [score[grp_series == g].to_numpy(dtype=float) for g in grp_series.unique() if (grp_series == g).sum() >= 2]
+    k_g = len(groups)
+    n_tot = sum(len(g) for g in groups)
+    if k_g < 2 or n_tot <= k_g:
+        raise ValueError("至少需要 2 个组（每组 ≥2 人）以计算 ICC(1)/ICC(2)。")
+
+    grand_mean = float(np.concatenate(groups).mean())
+    ssb = sum(len(g) * (float(g.mean()) - grand_mean) ** 2 for g in groups)
+    ssw = sum(float(np.sum((g - g.mean()) ** 2)) for g in groups)
+    msb = ssb / (k_g - 1)
+    msw = ssw / (n_tot - k_g)
+    # 调和组大小 k0（Bliese, 2000）
+    k0 = (n_tot - sum(len(g) ** 2 for g in groups) / n_tot) / (k_g - 1)
+    icc1 = (msb - msw) / (msb + (k0 - 1.0) * msw) if (msb + (k0 - 1.0) * msw) > 0 else 0.0
+    icc2 = (msb - msw) / msb if msb > 0 else 0.0
+    icc1 = round(float(np.clip(icc1, 0.0, 1.0)), 4)
+    icc2 = round(float(np.clip(icc2, 0.0, 1.0)), 4)
+
+    ok = (rwg_mean >= 0.70) and (icc1 >= 0.05) and (icc2 >= 0.50)
+    apa_text = (
+        f"跨「{group_col}」（{k_g} 组，N = {n_tot}）聚合检验结果显示，"
+        f"r_wg(j) 均值 = {rwg_mean:.3f}（中位数 = {rwg_median:.3f}），"
+        f"ICC(1) = {icc1:.3f}，ICC(2) = {icc2:.3f}，"
+        + ("满足将个体数据聚合至群体层面的统计标准（r_wg ≥ .70, ICC(1) ≥ .05, ICC(2) ≥ .50）。"
+           if ok else "部分聚合指标未达常规经验阈值，建议结合理论审慎评估是否聚合。")
+    )
+    return {
+        "rwg_mean": rwg_mean,
+        "rwg_median": rwg_median,
+        "rwg_per_group": rwg_per_group,
+        "icc1": icc1,
+        "icc2": icc2,
+        "n_groups": k_g,
+        "n_total": n_tot,
+        "aggregation_justified": ok,
+        "apa_text_zh": apa_text,
+    }

@@ -418,7 +418,11 @@ def _run_hlm(df, plan, output):
     if group_col not in df.columns:
         output["errors"].append({"severity": "error", "message": f"未找到分组列「{group_col}」。"})
         return
-    result = hlm_mod.run_hlm(df, dv, group_col, ivs)
+    result = hlm_mod.run_hlm(
+        df, dv, group_col, ivs,
+        centering=getattr(plan, "centering", "none") or "none",
+        random_slopes=list(getattr(plan, "random_slopes", None) or []) or None,
+    )
     output["result"] = result
 
 
@@ -1054,6 +1058,75 @@ def _run_measurement_invariance(df, plan, output):
         output["result"] = inv_mod.measurement_invariance(df, factor_structure, group_col)
     except Exception as exc:
         output["errors"].append({"severity": "error", "message": f"测量不变性检验失败：{exc}"})
+
+
+@_register("meta_analysis")
+def _run_meta_analysis(df, plan, output):
+    from . import meta_analysis as meta_mod
+    mc = getattr(plan, "meta_cols", None) or {}
+    effect_col = mc.get("effect_col") or (plan.dependent_vars[0] if plan.dependent_vars else "effect_size")
+    se_col = mc.get("se_col") or (plan.independent_vars[0] if plan.independent_vars else None)
+    label_col = mc.get("label_col") or plan.grouping_var
+    effect_type = mc.get("effect_type", "d")
+    model = mc.get("model", "random")
+    if effect_col not in df.columns:
+        output["errors"].append({"severity": "error", "message": f"元分析未找到效应量列「{effect_col}」。"})
+        return
+    try:
+        res = meta_mod.run_meta_analysis(
+            df,
+            effect_col=effect_col,
+            se_col=se_col,
+            ci_lower_col=mc.get("ci_lower_col"),
+            ci_upper_col=mc.get("ci_upper_col"),
+            label_col=label_col,
+            effect_type=effect_type,
+            model=model,
+            generate_plot=False,
+        )
+        output["result"] = res
+        output.setdefault("charts_data", {})["meta_forest"] = {"result": res}
+        output["charts_data"]["meta_funnel"] = {"result": res}
+    except Exception as exc:
+        output["errors"].append({"severity": "error", "message": f"元分析失败：{exc}"})
+
+
+@_register("clpm")
+def _run_clpm(df, plan, output):
+    from . import longitudinal as long_mod
+    waves = getattr(plan, "longitudinal_waves", None) or []
+    x_waves = list(plan.independent_vars or [])
+    y_waves = list(plan.dependent_vars or [])
+    if len(waves) == 2 and all(isinstance(w, (list, tuple)) for w in waves):
+        x_waves, y_waves = list(waves[0]), list(waves[1])
+    if len(x_waves) < 2 or len(x_waves) != len(y_waves):
+        output["errors"].append({
+            "severity": "error",
+            "message": "CLPM 需要等长的两组波次列（independent_vars=X波次, dependent_vars=Y波次，至少 2 波）。",
+        })
+        return
+    use_ri = bool((getattr(plan, "meta_cols", None) or {}).get("random_intercept", False))
+    try:
+        output["result"] = long_mod.cross_lagged_panel_model(df, x_waves, y_waves, random_intercept=use_ri)
+    except Exception as exc:
+        output["errors"].append({"severity": "error", "message": f"交叉滞后模型失败：{exc}"})
+
+
+@_register("lgcm")
+def _run_lgcm(df, plan, output):
+    from . import longitudinal as long_mod
+    waves = list(getattr(plan, "longitudinal_waves", None) or plan.dependent_vars or [])
+    if len(waves) < 3:
+        output["errors"].append({
+            "severity": "error",
+            "message": "潜增长曲线模型（LGCM）至少需要 3 个波次列。",
+        })
+        return
+    preds = list(plan.covariates or plan.independent_vars or []) or None
+    try:
+        output["result"] = long_mod.latent_growth_curve_model(df, waves, predictors=preds)
+    except Exception as exc:
+        output["errors"].append({"severity": "error", "message": f"潜增长曲线模型失败：{exc}"})
 
 
 # ===========================================================================

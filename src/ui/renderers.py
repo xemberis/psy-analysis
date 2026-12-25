@@ -18,6 +18,8 @@ from src.analysis.sem import SEMResult
 from src.analysis.hlm import HLMResult
 from src.analysis.cmv import CMVResult
 from src.analysis.invariance import InvarianceResult
+from src.analysis.meta_analysis import MetaResult
+from src.analysis.longitudinal import LongitudinalResult
 from src.analysis.thresholds import (
     CFA as _TH_CFA,
     RMSEA as _TH_RMSEA,
@@ -330,6 +332,12 @@ def render_result_table(result):
     elif isinstance(result, InvarianceResult):
         _render_invariance(result)
 
+    elif isinstance(result, MetaResult):
+        _render_meta_analysis(result)
+
+    elif isinstance(result, LongitudinalResult):
+        _render_longitudinal(result)
+
     elif isinstance(result, ValidityResult):
         _render_validity(result)
 
@@ -556,6 +564,46 @@ def _render_invariance(r: InvarianceResult):
         st.dataframe(r.comparison_table.astype("string").fillna(""), width="stretch", hide_index=True)
     for w in r.warnings or []:
         st.warning(w)
+
+
+def _render_meta_analysis(r: MetaResult):
+    """渲染元分析汇总指标、异质性与发表偏倚诊断。"""
+    cols = st.columns(4)
+    cols[0].metric("汇总效应量", f"{r.pooled_effect:.3f}", delta=f"95% CI [{r.ci_lower:.3f}, {r.ci_upper:.3f}]")
+    cols[1].metric("纳入研究数 k", str(r.k))
+    cols[2].metric("异质性 I²", f"{r.i_squared:.1f}%")
+    cols[3].metric("组间方差 τ²", f"{r.tau_squared:.4f}")
+    if r.egger_test:
+        eg = r.egger_test
+        st.caption(f"Egger 回归检验：intercept = {eg['intercept']:.3f}, t({eg['df']}) = {eg['t']:.3f}, p = {eg['p']:.4f}"
+                   + ("（⚠ 存在发表偏倚风险）" if eg["bias_detected"] else "（✅ 未发现显著发表偏倚）"))
+    if r.trim_and_fill:
+        tf = r.trim_and_fill
+        st.caption(f"Trim-and-Fill 剪补法：插补 k0 = {tf['k0']} 篇，校正后效应 = {tf['adjusted_effect']:.3f} [{tf['ci_lower']:.3f}, {tf['ci_upper']:.3f}]")
+    if r.failsafe_n:
+        fs = r.failsafe_n
+        st.caption(f"Rosenthal 失安全数：N_fs = {fs['failsafe_n']}（稳健基准 5k+10 = {fs['threshold_5k_plus_10']}）")
+
+
+def _render_longitudinal(r: LongitudinalResult):
+    """渲染 CLPM / RI-CLPM / LGCM 纵向追踪模型结果。"""
+    fit = r.fit_indices or {}
+    if fit:
+        cols = st.columns(4)
+        cols[0].metric("CFI", f"{fit['CFI']:.3f}" if "CFI" in fit else "—")
+        cols[1].metric("TLI", f"{fit['TLI']:.3f}" if "TLI" in fit else "—")
+        cols[2].metric("RMSEA", f"{fit['RMSEA']:.3f}" if "RMSEA" in fit else "—")
+        cols[3].metric("SRMR", f"{fit['SRMR']:.3f}" if "SRMR" in fit else "—")
+    if r.apa_text_zh:
+        st.info(r.apa_text_zh)
+    if r.growth_params is not None and not r.growth_params.empty:
+        st.caption("**潜增长参数估计：**")
+        st.dataframe(r.growth_params.astype("string").fillna(""), width="stretch", hide_index=True)
+    if r.path_table is not None and not r.path_table.empty:
+        st.caption("**纵向路径系数：**")
+        st.dataframe(r.path_table.astype("string").fillna(""), width="stretch", hide_index=True)
+    for w in r.warnings or []:
+        st.caption(f"ℹ️ {w}")
 
 
 def _render_sem(r: SEMResult):
