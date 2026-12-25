@@ -142,15 +142,11 @@ class TestMigratedOutOfApp:
         assert 'st.header("\U0001f916 LLM 状态")' in text
 
     def test_app_wires_the_panel_at_the_same_place(self):
-        lines = _app_lines()
-        hits = [i for i, ln in enumerate(lines)
-                if ln.strip() == "render_settings_sidebar_panel(st.session_state)"]
-        assert len(hits) == 1, hits
-        branch = [i for i, ln in enumerate(lines)
-                  if ln.startswith('elif mode == "') and "问卷设计" in ln]
-        assert len(branch) == 1
-        assert branch[0] < hits[0] < branch[0] + 40, "接线不在问卷分支头部"
-        assert "\n".join(lines).count("from src.ui.settings_sidebar_panel import") == 1
+        # v6 Batch 2：app.py 已消去 760 行重复问卷页并统一委派至 questionnaire_panel.render_questionnaire_page()
+        qpanel_text = (APP.parent / "src" / "ui" / "questionnaire_panel.py").read_text(encoding="utf-8")
+        assert "render_settings_sidebar_panel(st.session_state)" in qpanel_text
+        assert "from src.ui.settings_sidebar_panel import" in qpanel_text
+        assert "render_questionnaire_page()" in APP.read_text(encoding="utf-8")
 
 
 class TestSessionCaliber:
@@ -168,9 +164,10 @@ class TestSessionCaliber:
         assert "session_state.language" in code
 
     def test_questionnaire_body_key_not_dragged_along(self):
-        """完成标准 3：q_request_input 不得出现在新模块，且必须仍在 app.py 原地。"""
+        """完成标准 3：q_request_input 不得出现在新模块，且位于唯一问卷页模块 questionnaire_panel.py。"""
         assert "q_request_input" not in PANEL.read_text(encoding="utf-8")
-        assert "q_request_input" in APP.read_text(encoding="utf-8"), "问卷主体键被搬丢了"
+        qpanel_text = (APP.parent / "src" / "ui" / "questionnaire_panel.py").read_text(encoding="utf-8")
+        assert "q_request_input" in qpanel_text, "问卷主体键被搬丢了"
 
     def test_module_level_defaults_seed_still_in_app(self):
         """`language` 的初值播种仍在 app.py 的 `_defaults`——本片没动运行期初始化顺序。"""

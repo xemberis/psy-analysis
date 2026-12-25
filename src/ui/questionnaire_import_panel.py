@@ -16,7 +16,9 @@ from src.questionnaire.import_cleaning import (
     classify_columns,
     run_questionnaire_cleaning,
     export_cleaning_log,
+    generate_exclusion_report_zh,
 )
+from src.data.loader import load_data
 
 _CLEANED_KEY = "questionnaire_cleaned_result"
 _DIMENSIONS_KEY = "questionnaire_dimensions"
@@ -43,16 +45,14 @@ def render_questionnaire_import_panel(session_state: dict | None = None):
 
 
 def _render_upload(session_state: dict):
-    """上传数据文件。"""
-    uploaded = st.file_uploader("上传问卷数据", type=["csv", "xlsx", "xls"])
+    """上传数据文件（复用统一 loader.py 编码识别与容错）。"""
+    uploaded = st.file_uploader("上传问卷数据", type=["csv", "tsv", "xlsx", "xls", "sav"])
     if uploaded:
         try:
-            if uploaded.name.endswith(".csv"):
-                df = pd.read_csv(uploaded)
-            else:
-                df = pd.read_excel(uploaded)
+            df, meta = load_data(uploaded, uploaded.name)
             session_state[_RAW_DF_KEY] = df
-            st.success(f"已加载 {len(df)} 行 x {len(df.columns)} 列")
+            session_state["_q_raw_filename"] = uploaded.name
+            st.success(f"已加载 {len(df)} 行 x {len(df.columns)} 列（{meta.get('source_type', '').upper()}）")
             st.dataframe(df.head(5))
         except Exception as e:
             st.error(f"读取失败: {e}")
@@ -138,18 +138,32 @@ def _render_cleaning(session_state: dict):
         return
 
     st.markdown("### 无效样本检测规则")
-    col1, col2 = st.columns(2)
+    col1, col2, col3 = st.columns(3)
     with col1:
         min_duration = st.number_input("最短作答时长（秒）", value=60, min_value=0)
     with col2:
         max_identical = st.slider("同质作答阈值", 0.5, 1.0, 0.9, 0.05)
+    with col3:
+        max_longstring = st.number_input(
+            "最大连续同值题数 (0=关闭)",
+            value=0, min_value=0, max_value=100,
+            help="Longstring 指标：连续选择同一选项超过该题数时判为规律作答",
+        )
 
     duration_col = None
     duration_candidates = [c for c in df.columns if any(k in c.lower() for k in ["时长", "用时", "duration", "time"])]
     if duration_candidates:
-        duration_col = st.selectbox("作答时长列", ["(不使用)"] + duration_candidates)
+        duration_col = st.selectbox("作答时长列（自动兼容“125秒”文本格式）", ["(不使用)"] + duration_candidates)
         if duration_col == "(不使用)":
             duration_col = None
+
+    attention_checks = []
+    with st.expander("🎯 注意力检测题（Attention Check，可选）", expanded=False):
+        ac1, ac2 = st.columns(2)
+        attn_col = ac1.selectbox("注意题列", ["(不使用)"] + list(df.columns), key="_q_attn_col")
+        attn_val = ac2.text_input("期望正确答案（如 `3` 或 `同意`）", value="", key="_q_attn_val")
+        if attn_col != "(不使用)" and attn_val.strip():
+            attention_checks.append((attn_col, attn_val.strip()))
 
     if st.button("执行清洗与计分", type="primary"):
         result = run_questionnaire_cleaning(
@@ -158,6 +172,8 @@ def _render_cleaning(session_state: dict):
             duration_column=duration_col,
             min_duration_seconds=min_duration,
             max_identical_ratio=max_identical,
+            attention_checks=attention_checks or None,
+            max_longstring=int(max_longstring) if max_longstring > 0 else None,
         )
         session_state[_CLEANED_KEY] = result
         st.success(
@@ -208,6 +224,14 @@ def _render_results(session_state: dict):
         st.markdown("#### 逐行有效题数（已答 / 应答）")
         st.dataframe(pd.DataFrame(by_row))
 
+    if result.exclusion_funnel:
+        st.markdown("### 被试筛选漏斗")
+        funnel_lines = ["| 步骤 | 剔除人数 | 剩余人数 |", "|---|---:|---:|"]
+        for row in result.exclusion_funnel:
+            funnel_lines.append(f"| {row['步骤']} | {row['剔除人数']} | {row['剩余人数']} |")
+        st.markdown("\n".join(funnel_lines))
+        st.info(f"📝 论文「被试」段参考表述：{generate_exclusion_report_zh(result)}")
+
     st.markdown("### 清洗日志")
     for entry in result.log:
         st.markdown(f"- **{entry.step}**: {entry.action}")
@@ -217,6 +241,32 @@ def _render_results(session_state: dict):
 
     st.markdown("### 下一步")
     st.info("清洗完成后可进入: 信度分析 / 描述统计 / 方法推荐向导")
+    target_df = result.df_scored if result.df_scored is not None else result.df_cleaned
+    if st.button("🚀 一键送入数据分析工作台", type="primary", key="_q_push_to_analysis", width="stretch"):
+        from src.data.inspector import inspect_dataframe
+        from src.ui.upload_state import commit_loaded_dataset
+
+        base_name = session_state.get("_q_raw_filename") or "questionnaire_cleaned.csv"
+        scored_name = base_name.rsplit(".", 1)[0] + "_scored.csv"
+        inspector = inspect_dataframe(target_df)
+        commit_loaded_dataset(
+            session_state,
+            dataframe=target_df.copy(),
+            meta={
+                "source_type": "问卷清洗计分",
+                "row_count": len(target_df),
+                "col_count": len(target_df.columns),
+                "dimensions_scored": result.summary.get("dimensions_scored", 0),
+            },
+            inspector=inspector,
+            file_name=scored_name,
+            identity=(scored_name, len(target_df), len(target_df.columns)),
+        )
+        if result.item_ranges:
+            session_state["_workspace_item_ranges"] = dict(result.item_ranges)
+        session_state["_pending_app_mode"] = "📈 数据分析"
+        st.success("✅ 已将清洗计分后的数据、维度结构与题项值域送入「📈 数据分析」，正在跳转...")
+        st.rerun()
 
 
 def get_cleaned_result(session_state: dict) -> CleaningResult | None:

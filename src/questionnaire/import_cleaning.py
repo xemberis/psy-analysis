@@ -6,9 +6,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 import io
 import logging
+import re
 
 import numpy as np
 import pandas as pd
@@ -70,6 +71,73 @@ class CleaningResult:
     # s1025-03 工单-1：域声明随清洗结果出门（r5 B1 已现取的 item_ranges，原为局部变量）
     item_ranges: Optional[dict] = None
     dimension_coverage: list[DimensionCoverage] = field(default_factory=list)
+    exclusion_funnel: list[dict] = field(default_factory=list)
+
+
+def parse_duration_series(series: pd.Series) -> pd.Series:
+    """将问卷星/Credamo/腾讯问卷常见时长列统一解析为秒（float）。
+
+    支持纯数字、'125秒'、'2分15秒'、'1小时2分3秒'、'00:02:15' 等格式。
+    """
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce").astype(float)
+
+    def _parse_one(val: Any) -> float:
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            return float("nan")
+        s = str(val).strip()
+        if not s:
+            return float("nan")
+        try:
+            return float(s)
+        except ValueError:
+            pass
+        m_colon = re.fullmatch(r"(\d+):(\d{1,2})(?::(\d{1,2}(?:\.\d+)?))?", s)
+        if m_colon:
+            if m_colon.group(3) is not None:
+                return int(m_colon.group(1)) * 3600 + int(m_colon.group(2)) * 60 + float(m_colon.group(3))
+            return int(m_colon.group(1)) * 60 + float(m_colon.group(2))
+        total = 0.0
+        matched = False
+        for pat, mult in ((r"(\d+(?:\.\d+)?)\s*(?:小时|时|h)", 3600.0),
+                          (r"(\d+(?:\.\d+)?)\s*(?:分钟|分|min|m(?!s))", 60.0),
+                          (r"(\d+(?:\.\d+)?)\s*(?:秒钟|秒|s)", 1.0)):
+            m = re.search(pat, s, re.IGNORECASE)
+            if m:
+                total += float(m.group(1)) * mult
+                matched = True
+        return total if matched else float("nan")
+
+    return series.map(_parse_one).astype(float)
+
+
+def compute_longstring(df: pd.DataFrame, item_columns: list[str]) -> pd.Series:
+    """计算每位被试在题项序列上的最大连续相同作答长度（Longstring 指标）。"""
+    valid_cols = [c for c in item_columns if c in df.columns]
+    if not valid_cols or df.empty:
+        return pd.Series(0, index=df.index, dtype=int)
+
+    vals = df[valid_cols].to_numpy()
+    out = np.zeros(len(df), dtype=int)
+    for i in range(len(df)):
+        row = vals[i]
+        best = 0
+        cur = 0
+        prev = None
+        for v in row:
+            if pd.isna(v):
+                cur = 0
+                prev = None
+                continue
+            if prev is not None and v == prev:
+                cur += 1
+            else:
+                cur = 1
+                prev = v
+            if cur > best:
+                best = cur
+        out[i] = best
+    return pd.Series(out, index=df.index, dtype=int)
 
 
 def classify_columns(df: pd.DataFrame) -> ColumnClassification:
@@ -229,6 +297,8 @@ def run_questionnaire_cleaning(
     duration_column: Optional[str] = None,
     min_duration_seconds: float = 60,
     max_identical_ratio: float = 0.9,
+    attention_checks: Optional[list[tuple[str, Any]]] = None,
+    max_longstring: Optional[int] = None,
 ) -> CleaningResult:
     """完整问卷清洗流程。"""
     log = []
@@ -276,13 +346,77 @@ def run_questionnaire_cleaning(
                 raw_out_of_range[_col] = _n
                 _row_hit = _row_hit | _hit.fillna(False)
         out_of_range_rows = int(_row_hit.sum())
+    # 兼容问卷星/Credamo 中文文本时长
+    work_df = df
+    if duration_column and duration_column in df.columns and not pd.api.types.is_numeric_dtype(df[duration_column]):
+        work_df = df.copy()
+        work_df[duration_column] = parse_duration_series(df[duration_column])
+
     invalid_mask = detect_invalid_responses(
-        df, item_cols,
+        work_df, item_cols,
         min_duration_seconds=min_duration_seconds,
         max_identical_ratio=max_identical_ratio,
         duration_column=duration_column,
         item_ranges=item_ranges or None,
     )
+
+    exclusion_funnel: list[dict] = [{"步骤": "原始回收样本", "剔除人数": 0, "剩余人数": original_n}]
+    surviving = pd.Series(True, index=df.index)
+
+    if duration_column and duration_column in work_df.columns and min_duration_seconds > 0:
+        dur_vals = pd.to_numeric(work_df[duration_column], errors="coerce")
+        dur_bad = surviving & (dur_vals < min_duration_seconds).fillna(False)
+        n_dur = int(dur_bad.sum())
+        surviving = surviving & ~dur_bad
+        exclusion_funnel.append({"步骤": f"作答时长 < {min_duration_seconds:g} 秒", "剔除人数": n_dur, "剩余人数": int(surviving.sum())})
+
+    if attention_checks:
+        attn_bad = pd.Series(False, index=df.index)
+        for col_name, expected_val in attention_checks:
+            if col_name not in df.columns:
+                continue
+            actual_str = df[col_name].astype(str).str.strip()
+            exp_str = str(expected_val).strip()
+            num_eq = pd.Series(False, index=df.index)
+            try:
+                exp_num = float(expected_val)
+                num_eq = (pd.to_numeric(df[col_name], errors="coerce") == exp_num).fillna(False)
+            except (TypeError, ValueError):
+                pass
+            passed = (actual_str == exp_str) | num_eq
+            attn_bad = attn_bad | ~passed
+        attn_hit = surviving & attn_bad
+        n_attn = int(attn_hit.sum())
+        invalid_mask = invalid_mask | attn_bad
+        surviving = surviving & ~attn_hit
+        exclusion_funnel.append({"步骤": "注意力检测题未通过", "剔除人数": n_attn, "剩余人数": int(surviving.sum())})
+        log.append(CleaningLogEntry(
+            step="注意力检测题",
+            action=f"剔除 {n_attn} 个未通过注意力检测的样本",
+            affected_rows=n_attn,
+        ))
+
+    if max_longstring is not None and max_longstring > 0 and item_cols:
+        ls_series = compute_longstring(df, item_cols)
+        ls_bad = (ls_series >= int(max_longstring))
+        ls_hit = surviving & ls_bad
+        n_ls = int(ls_hit.sum())
+        invalid_mask = invalid_mask | ls_bad
+        surviving = surviving & ~ls_hit
+        exclusion_funnel.append({"步骤": f"连续相同作答 ≥ {int(max_longstring)} 题 (Longstring)", "剔除人数": n_ls, "剩余人数": int(surviving.sum())})
+        log.append(CleaningLogEntry(
+            step="规律作答检测 (Longstring)",
+            action=f"剔除 {n_ls} 个连续同值作答 ≥ {int(max_longstring)} 题的样本",
+            affected_rows=n_ls,
+        ))
+
+    other_bad = surviving & invalid_mask
+    if int(other_bad.sum()) > 0:
+        n_other = int(other_bad.sum())
+        surviving = surviving & ~other_bad
+        exclusion_funnel.append({"步骤": "同质作答比例过高或量表越界", "剔除人数": n_other, "剩余人数": int(surviving.sum())})
+
+    exclusion_funnel.append({"步骤": "最终有效样本", "剔除人数": original_n - int((~invalid_mask).sum()), "剩余人数": int((~invalid_mask).sum())})
     n_invalid = invalid_mask.sum()
     log.append(CleaningLogEntry(
         step="无效样本检测",
@@ -356,7 +490,25 @@ def run_questionnaire_cleaning(
         summary=summary,
         item_ranges=dict(item_ranges) if item_ranges else None,
         dimension_coverage=dimension_coverage,
+        exclusion_funnel=exclusion_funnel,
     )
+
+
+def generate_exclusion_report_zh(result: CleaningResult) -> str:
+    """根据清洗结果生成可直接写入论文「被试」段的中文数据筛选描述。"""
+    orig = int(result.summary.get("original_n", 0))
+    valid = int(result.summary.get("valid_n", 0))
+    rate = (valid / orig * 100.0) if orig > 0 else 0.0
+    steps = [
+        f"{row['步骤']}（剔除 {row['剔除人数']} 份）"
+        for row in (result.exclusion_funnel or [])
+        if row.get("步骤") not in ("原始回收样本", "最终有效样本") and int(row.get("剔除人数", 0)) > 0
+    ]
+    if steps:
+        detail = "，依次剔除：" + "、".join(steps)
+    else:
+        detail = "，未检出需要剔除的无效作答"
+    return f"本次共回收原始问卷 {orig} 份{detail}，最终保留有效样本 {valid} 份，有效回收率为 {rate:.1f}%。"
 
 
 def bridge_item_ranges_to_plan(plan, cleaned_result, df) -> None:

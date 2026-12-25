@@ -972,39 +972,45 @@ if mode == "📈 数据分析":
         if level is not None:
             st.session_state["ttest_confidence"] = level
 
-    render_analysis_section("02", "设置分析", "写清想回答的问题，尽量使用数据中实际的列名。")
-    with st.container(border=True, key="psy_analysis_input"):
-        request = st.text_area(
-            "请输入您的分析需求：",
-            placeholder='例如："比较男女生在焦虑量表得分上的差异"\n'
-                        '"分析焦虑得分与抑郁得分的相关性"\n'
-                        '"比较三个年级在学业成绩上是否存在差异"',
-            height=100,
-            key="request_input",
-        )
-        with st.expander("t 检验区间设置"):
-            confidence = st.radio(
-                "t 检验置信水平", _levels, index=_levels.index(_previous_level),
-                format_func=lambda value: f"{value * 100:.10g}%", key="ttest_confidence", horizontal=True,
-                help="用于独立样本、配对和单样本 t 检验的均值差与效应量区间。显著性判定阈值不变。",
+    render_analysis_section("02", "设置分析", "支持「自然语言快查」与「JASP/jamovi 可视化建模」双模态。")
+    from src.ui.analysis_studio import render_structured_modeler, render_analysis_results_tabs
+    _studio_plan = None
+    _tab_nlp, _tab_visual = st.tabs(["💬 自然语言快查", "🧭 可视化建模 (JASP / jamovi)"])
+    with _tab_nlp:
+        with st.container(border=True, key="psy_analysis_input"):
+            request = st.text_area(
+                "请输入您的分析需求：",
+                placeholder='例如："比较男女生在焦虑量表得分上的差异"\n'
+                            '"分析焦虑得分与抑郁得分的相关性"\n'
+                            '"比较三个年级在学业成绩上是否存在差异"',
+                height=100,
+                key="request_input",
             )
-        action_col, preview_col, clear_col = st.columns(3)
-        with action_col:
-            analyze_btn = st.button("🔍 开始分析", type="primary", width="stretch",
-                                    on_click=_invalidate_prepared_snapshot)
-        with preview_col:
-            preview_btn = st.button("预览缺失影响", key="preview_missing_rows", width="stretch")
-        with clear_col:
-            clear_btn = st.button("🗑 清空分析结果", width="stretch", on_click=_invalidate_prepared_snapshot)
-        if preview_btn:
-            preview_columns = None
-            if request.strip():
-                preview_plan = resolve_intent(st.session_state.df, request, col_info=st.session_state.inspector)
-                from src.analysis.data_quality import plan_columns
-                preview_columns = plan_columns(preview_plan)
-                if preview_columns:
-                    st.text("当前识别的变量为 " + "、".join(map(str, preview_columns)))
-            render_missingness_preflight(st.session_state.df, preview_columns)
+            with st.expander("t 检验区间设置"):
+                confidence = st.radio(
+                    "t 检验置信水平", _levels, index=_levels.index(_previous_level),
+                    format_func=lambda value: f"{value * 100:.10g}%", key="ttest_confidence", horizontal=True,
+                    help="用于独立样本、配对和单样本 t 检验的均值差与效应量区间。显著性判定阈值不变。",
+                )
+            action_col, preview_col, clear_col = st.columns(3)
+            with action_col:
+                analyze_btn = st.button("🔍 开始分析", type="primary", width="stretch",
+                                        on_click=_invalidate_prepared_snapshot)
+            with preview_col:
+                preview_btn = st.button("预览缺失影响", key="preview_missing_rows", width="stretch")
+            with clear_col:
+                clear_btn = st.button("🗑 清空分析结果", width="stretch", on_click=_invalidate_prepared_snapshot)
+            if preview_btn:
+                preview_columns = None
+                if request.strip():
+                    preview_plan = resolve_intent(st.session_state.df, request, col_info=st.session_state.inspector)
+                    from src.analysis.data_quality import plan_columns
+                    preview_columns = plan_columns(preview_plan)
+                    if preview_columns:
+                        st.text("当前识别的变量为 " + "、".join(map(str, preview_columns)))
+                render_missingness_preflight(st.session_state.df, preview_columns)
+    with _tab_visual:
+        _studio_plan = render_structured_modeler(st.session_state.df, st.session_state.inspector, session_state=st.session_state)
 
     if clear_btn:
         from src.ui.analysis_state import detach_wizard_output
@@ -1016,14 +1022,22 @@ if mode == "📈 数据分析":
         _autosave_current_workspace(force=True)
         st.rerun()
 
-    # 分析执行（含防呆检查）
+    # 分析执行（含防呆检查；支持自然语言与可视化建模双入口）
     # 嵌套按钮点击时「开始分析」已复位。仅消费一次针对同一数据、需求和历史的确认。
     _confirmed_multi_run = st.session_state.pop("_confirmed_multi_run", None)
-    if (analyze_btn or _confirmed_multi_run) and st.session_state.df is not None and request.strip():
-        with st.spinner("正在解析分析需求..."):
-            plan = resolve_intent(st.session_state.df, request, col_info=st.session_state.inspector)
-            if plan.test_type in _ttest_methods:
-                plan.confidence_level = confidence
+    if (_studio_plan is not None or ((analyze_btn or _confirmed_multi_run) and request.strip())) and st.session_state.df is not None:
+        if _studio_plan is not None:
+            plan = _studio_plan
+        else:
+            with st.spinner("正在解析分析需求..."):
+                plan = resolve_intent(st.session_state.df, request, col_info=st.session_state.inspector)
+                if plan.test_type in _ttest_methods:
+                    plan.confidence_level = confidence
+                stored_ranges = st.session_state.get("_workspace_item_ranges")
+                if isinstance(stored_ranges, dict) and stored_ranges:
+                    valid_ranges = {k: v for k, v in stored_ranges.items() if k in st.session_state.df.columns}
+                    if valid_ranges and not getattr(plan, "item_ranges", None):
+                        plan.item_ranges = valid_ranges
 
         if plan.ambiguity_score > 0.5 and plan.suggested_followups:
             st.warning("⚠ 分析需求不够明确，请确认以下解析结果：")
@@ -1191,15 +1205,6 @@ if mode == "📈 数据分析":
             render_saved_analysis(output)
             st.stop()
 
-        result = output.get("result")
-        if result is not None:
-            with st.container(border=True, key="psy_results_card"):
-                st.subheader(output.get("test_name_zh", "分析结果"))
-                summary = format_result_summary(output)
-                if summary:
-                    st.text(summary)
-                render_result_table(result)
-
         # ── 行为感知：多次t检验检测（非向导模式） ──
         if not st.session_state.undergrad_mode:
             history = st.session_state.analysis_history
@@ -1221,22 +1226,12 @@ if mode == "📈 数据分析":
                     </div>
                     """.format(len(recent_ttests)), unsafe_allow_html=True)
 
-        # ── 本科常见错误预防提示 ──
-        render_common_mistake_warnings(output, df, plan)
-
-        # ── 假设失败替代方法引导 ──
-        render_assumption_failure_guidance(output, plan, df)
-
         # ── 相关分析后续建议 ──
         if plan is not None and plan.test_type in ("pearson_corr", "spearman_corr", "partial_corr"):
             result = output.get("result")
             if result is not None and hasattr(result, "corr_matrix") and result.corr_matrix is not None:
                 cm = result.corr_matrix
-                if hasattr(cm, "values"):
-                    vals = cm.values
-                else:
-                    vals = cm
-                # 主对角线恒为自身相关，不能触发变量间的关联提示。
+                vals = cm.values if hasattr(cm, "values") else cm
                 import numpy as np
                 high_corr = np.any(np.triu(np.abs(vals) > 0.5, k=1))
                 n_vars = cm.shape[0] if hasattr(cm, "shape") else len(vals)
@@ -1247,309 +1242,31 @@ if mode == "📈 数据分析":
                     你的变量间存在 |r| > 0.5 的相关。如果你想进一步探究：<br>
                     🔗 <strong>中介分析</strong>：一个变量是否通过另一个变量影响第三个变量？<br>
                     🔗 <strong>调节分析</strong>：某个变量是否会加强/减弱另两个变量间的关系？<br>
-                    在分析需求框中输入"中介效应"或"调节效应"即可尝试。
+                    可切换到上方「🧭 可视化建模」直接配置 PROCESS 中介或调节模型。
                     </div>
                     """, unsafe_allow_html=True)
 
-        # ── 动态术语展示 ──
-        if plan is not None:
-            term_map = {
-                "independent_ttest": ["p值", "Cohen's d", "95% CI", "效应量", "正态性"],
-                "paired_ttest": ["p值", "Cohen's d", "95% CI", "效应量", "配对设计"],
-                "one_way_anova": ["η²", "事后检验", "主效应", "F检验", "方差齐性"],
-                "pearson_corr": ["r", "p值", "95% CI", "效应量", "散点图"],
-                "partial_corr": ["r", "p值", "偏相关", "控制变量", "净相关"],
-                "mann_whitney": ["p值", "r (效应量)", "中位数", "非参数检验", "秩次"],
-                "kruskal_wallis": ["p值", "η²", "中位数", "非参数检验", "Dunn检验"],
-                "mediation": ["间接效应", "Bootstrap", "a×b", "总效应", "直接效应"],
-                "moderation": ["交互效应", "简单斜率", "调节变量", "主效应", "Johnson-Neyman"],
-                "cronbach_alpha": ["α系数", "内部一致性", "题总相关", "删除后α", "信度"],
-                "efa": ["KMO", "Bartlett检验", "因子载荷", "特征值", "方差解释率"],
-                "chi_square": ["χ²", "Cramér's V", "列联表", "期望频数", "独立性检验"],
-            }
-            related = term_map.get(plan.test_type, ["p值", "效应量", "95% CI", "检验力", "显著性"])
-            # 提取实际变量名用于术语示例
-            dv_name = plan.dependent_vars[0] if hasattr(plan, "dependent_vars") and plan.dependent_vars else "因变量"
-            iv_name = plan.independent_vars[0] if hasattr(plan, "independent_vars") and plan.independent_vars else "自变量"
-            dv_label = dv_name if dv_name and dv_name != "因变量" else "因变量"
-            iv_label = iv_name if iv_name and iv_name != "自变量" else "自变量"
-
-            term_descriptions_enhanced = {
-                "p值": {
-                    "定义": "在零假设为真时，观察到当前或更极端结果的概率。",
-                    "通俗理解": "判断结果是否「巧合」的指标。p<.05 意味着如果零假设成立，出现这种结果的可能性不到5%，所以倾向于认为差异是真实的。",
-                    "本例应用": f"如果 {dv_label} 分析的 p < .05，可以认为差异具有统计显著性；但p值不能说明效应大小。",
-                },
-                "Cohen's d": {
-                    "定义": "两组均值差异的标准化效应量指标。",
-                    "通俗理解": "用来衡量两组之间差异有多大。0.2=小差异（肉眼难辨），0.5=中等差异（可以察觉），0.8=大差异（非常明显）。",
-                    "本例应用": f"如果 {iv_label} 两组间 {dv_label} 的 Cohen's d = 0.6，说明组间差异为中等偏大。建议在论文中报告 Cohen's d 并附置信区间。",
-                },
-                "95% CI": {
-                    "定义": "95%置信区间，表示在重复抽样下，真实参数值有95%的概率落在此区间内。",
-                    "通俗理解": "真实效应可能在这个范围之内。区间越窄，估计越精确；如果区间包含0，说明效应可能不存在。",
-                    "本例应用": f"对于 {dv_label} 的组间差异，如果95% CI为 [2.1, 8.5]，说明真实差异大概率在2.1到8.5之间。",
-                },
-                "效应量": {
-                    "定义": "衡量效应大小的标准化指标，不受样本量影响。",
-                    "通俗理解": "p值只告诉你'有没有差异'，效应量告诉你'差异有多大'。大样本下微小差异也会显著，所以效应量比p值更重要。",
-                    "本例应用": f"论文中除报告p值外，必须报告 {dv_label} 分析的效应量（Cohen's d / η² / r），这是APA7格式的要求。",
-                },
-                "η²": {
-                    "定义": "方差分析效应量，表示自变量可以解释因变量总变异的比例。",
-                    "通俗理解": "这个指标告诉你，你的分组变量能解释结果差异的百分之多少。0.01=解释1%（小），0.06=解释6%（中），0.14=解释14%（大）。",
-                    "本例应用": f"如果 {iv_label} 对 {dv_label} 的 η² = 0.10，说明 {iv_label} 可以解释 {dv_label} 10% 的变异，属于中等偏大效应。",
-                },
-                "r": {
-                    "定义": "皮尔逊积差相关系数，衡量两个连续变量之间线性关系的强度和方向。",
-                    "通俗理解": "数值在-1到+1之间。正数=一个变量大另一个也大，负数=一个变量大另一个就小。绝对值越接近1关系越强。",
-                    "本例应用": f"如果 {dv_label} 与另一个变量的 r = 0.45，说明二者存在中等强度的正相关。注意：相关不代表因果！",
-                },
-                "正态性": {
-                    "定义": "数据分布是否符合正态（钟形）曲线。常用 Shapiro-Wilk 检验或 Q-Q 图判断。",
-                    "通俗理解": "很多统计方法（t检验、ANOVA、Pearson相关）假设数据近似正态。不满足时需要用非参数替代方法。",
-                    "本例应用": f"对 {dv_label} 进行 Shapiro-Wilk 检验，如果 p > .05 则满足正态性假设；若 p < .05 则需考虑非参数检验。",
-                },
-                "方差齐性": {
-                    "定义": "各组内因变量的方差是否相等。常用 Levene 检验判断。",
-                    "通俗理解": "假如实验组和控制组的结果波动程度差别很大，就不满足方差齐性。这时需要调整自由度（Welch校正）或用非参数方法。",
-                    "本例应用": f"对 {iv_label} 各组的 {dv_label} 进行 Levene 检验，p > .05 表示方差齐性成立。",
-                },
-                "事后检验": {
-                    "定义": "ANOVA显著后，进行的两两比较检验，确定具体哪些组之间存在差异。",
-                    "通俗理解": "ANOVA只会告诉你'有差异'，不会告诉你'谁和谁有差异'。事后检验就像是在各组之间一一比较。",
-                    "本例应用": f"若 {iv_label} 的ANOVA显著，使用Tukey HSD（方差齐性时）或Games-Howell（方差不齐时）进行各组 {dv_label} 的两两比较。",
-                },
-                "F检验": {
-                    "定义": "方差分析中的检验统计量，F = 组间变异 / 组内变异。",
-                    "通俗理解": "F值越大，说明组间差异相对于组内随机波动越大，越可能显著。",
-                    "本例应用": f"单因素方差分析中，F值反映了 {iv_label} 各组间 {dv_label} 差异相对于组内个体差异的倍数。",
-                },
-                "非参数检验": {
-                    "定义": "不依赖数据分布假设（如正态性）的统计检验方法。",
-                    "通俗理解": "当数据不符合正态分布时使用的'Plan B'。基于数据的排序（秩次）而非原始数值，更稳健但检验力稍低。",
-                    "本例应用": f"若 {dv_label} 不满足正态性，可选用 Mann-Whitney U 检验（两组）或 Kruskal-Wallis 检验（多组）作为替代。",
-                },
-                "内部一致性": {
-                    "定义": "量表或测验中，各题目测量同一潜在构念的程度。",
-                    "通俗理解": "衡量你的问卷题目是否'一条心'。如果题目真的在测同一个东西，答题结果应该高度一致。",
-                    "本例应用": f"对 {dv_label} 量表进行信度分析，计算 Cronbach's α，若 α > .80 则内部一致性良好，可在论文中报告。",
-                },
-                "KMO": {
-                    "定义": "Kaiser-Meyer-Olkin 取样适切性量数，衡量变量间偏相关大小，判断数据是否适合因素分析。",
-                    "通俗理解": "判断你的数据是否适合做因素分析的指标。值越接近1越好，>0.8为良好，<0.5则不适合。",
-                    "本例应用": f"对 {dv_label} 相关题项计算 KMO 值，若 KMO > 0.7 则适合进行探索性因素分析。",
-                },
-                "间接效应": {
-                    "定义": "中介分析中，自变量X通过中介变量M对因变量Y产生的影响（a×b路径）。",
-                    "通俗理解": "X不是直接导致Y，而是通过一个中间变量M间接影响Y。比如'压力→失眠→成绩下降'，失眠就是中介变量。",
-                    "本例应用": f"使用 Bootstrap 法（5000次）估计 {iv_label} 通过中介变量对 {dv_label} 的间接效应，若95% CI不包含0则中介效应显著。",
-                },
-                "Bootstrap": {
-                    "定义": "从原始样本中有放回地重复抽样以估计统计量抽样分布的方法。",
-                    "通俗理解": "因为只有一份数据，无法知道统计量的真实分布。Bootstrap就是'把这份数据反复洗牌重抽'来模拟可能的变化范围。",
-                    "本例应用": f"中介效应分析中，用Bootstrap（通常5000次）生成间接效应的95%置信区间，比传统Sobel检验更稳健。",
-                },
-                "交互效应": {
-                    "定义": "调节分析中，两个自变量对因变量的联合效应不等于各自主效应之和的部分。",
-                    "通俗理解": "交互效应就是'1+1≠2'的情况。例如：压力对成绩的影响，在高社会支持组和低社会支持组可能不同，这就是交互。",
-                    "本例应用": f"检验 {iv_label} 与调节变量的交互项对 {dv_label} 是否显著，若显著则存在调节效应，需进一步做简单斜率分析。",
-                },
-                "χ²": {
-                    "定义": "卡方统计量，用于检验观察频数与期望频数之间的差异。",
-                    "通俗理解": "用来判断两个类别变量是否有关联。值越大，说明实际分布与'没有关联'的预期差距越大。",
-                    "本例应用": f"对 {iv_label} 和 {dv_label} 的列联表进行卡方独立性检验，同时报告 Cramér's V 作为效应量。",
-                },
-                "α系数": {
-                    "定义": "Cronbach's α，衡量量表内部一致性的最常用指标。",
-                    "通俗理解": "0.7是底线，0.8是良好，0.9是优秀。太低说明题目各测各的，需要删除或修改部分题目。",
-                    "本例应用": f"对 {dv_label} 量表计算 Cronbach's α，报告时需同时给出删除各题后的α值，以评估每题的贡献。",
-                },
-                "配对设计": {
-                    "定义": "同一组被试在不同条件或时间点的测量，控制了个体差异。",
-                    "通俗理解": "每个人和自己比（前后对比），而非和别人比。配对设计比独立组设计检验力更高，因为排除了个体差异的干扰。",
-                    "本例应用": f"本分析采用配对设计，比较同一被试在 {dv_label} 上的前后变化，使用配对t检验或Wilcoxon检验。",
-                },
-                "偏相关": {
-                    "定义": "在控制一个或多个变量的影响后，两个变量之间的净相关。",
-                    "通俗理解": "剥离掉混淆变量的影响后，看X和Y还有没有关系。比如控制'年龄'后看'锻炼'和'健康'的关系。",
-                    "本例应用": f"在控制混淆变量后，检验 {dv_label} 与其他变量的净相关，偏相关系数排除了第三变量的影响。",
-                },
-                "因子载荷": {
-                    "定义": "因素分析中，观测变量与潜在因子之间的相关系数，表示变量在因子上的权重。",
-                    "通俗理解": "衡量每道题目'属于'哪个因素的程度。载荷越高（通常>0.4），题目越能代表该因素。",
-                    "本例应用": f"旋转后各题在 {dv_label} 相关因子上的载荷，>0.4为可接受，>0.6为良好，用于判断因子归属。",
-                },
-                "Cramér's V": {
-                    "定义": "卡方检验的效应量指标，衡量两个类别变量之间的关联强度。",
-                    "通俗理解": "类似相关系数，但专门用于类别变量。0.1=弱关联，0.3=中等关联，0.5=强关联。",
-                    "本例应用": f"除了报告 χ² 和p值外，还需报告 {iv_label} 与 {dv_label} 的 Cramér's V 作为效应量。",
-                },
-                "r (效应量)": {
-                    "定义": "非参数检验中基于Z值的效应量指标，r = Z/√N。",
-                    "通俗理解": "非参数检验中报告p值不够，还需要r来表示效应大小。0.1=小, 0.3=中, 0.5=大。",
-                    "本例应用": f"Mann-Whitney U 检验后计算 r 效应量，r > 0.3 表示 {iv_label} 组间 {dv_label} 差异具有中等以上实际意义。",
-                },
-                "Dunn检验": {
-                    "定义": "Kruskal-Wallis检验显著后的非参数事后两两比较方法。",
-                    "通俗理解": "非参数版的事后检验，使用Bonferroni校正控制整体一类错误率。",
-                    "本例应用": f"Kruskal-Wallis检验显著后，用 Dunn 检验进行 {iv_label} 各组 {dv_label} 的两两比较。",
-                },
-                "特征值": {
-                    "定义": "因素分析中衡量每个因子解释方差量的指标，特征值>1的因子通常保留。",
-                    "通俗理解": "可以理解为每个因素的'重要性得分'。特征值>1意味着该因素解释的信息量比一个原始变量还多。",
-                    "本例应用": f"根据 Kaiser 准则（特征值>1）和碎石图拐点，确定 {dv_label} 相关题项的因子数量。",
-                },
-            }
-            with st.expander("📖 本次分析相关术语（点击展开）"):
-                for term in related:
-                    info = term_descriptions_enhanced.get(term)
-                    if info:
-                        with st.expander(f"**{term}** — {info['通俗理解'][:40]}..."):
-                            st.markdown(f"**📖 定义：** {info['定义']}")
-                            st.markdown(f"**💡 通俗理解：** {info['通俗理解']}")
-                            st.markdown(f"**🔬 本例应用：** {info['本例应用']}")
-                    else:
-                        st.markdown(f"**{term}**")
-
-        desc = output.get("descriptive")
-        if desc is not None and not desc.empty:
-            with st.expander("📊 描述性统计", expanded=True):
-                st.dataframe(desc, width="stretch")
-
-        assumptions = output.get("assumptions", {})
-        if assumptions:
-            with st.expander("🔬 假设检验"):
-                for category, results in assumptions.items():
-                    if isinstance(results, dict):
-                        for name, r in results.items():
-                            render_assumption(r, f"{category}: {name}")
-                    else:
-                        render_assumption(results, category)
-
-        reasoning = output.get("reasoning")
-        if reasoning is not None:
-            with st.expander("💭 分析思路", expanded=False):
-                st.markdown(f"### 为什么选择{reasoning.test_name_zh}？")
-                st.markdown(reasoning.why_this_test)
-                if reasoning.data_requirements:
-                    st.markdown("### 数据前提条件")
-                    for req in reasoning.data_requirements:
-                        icon = "✅" if req.passed else "⚠"
-                        detail = f" — {req.detail}" if req.detail else ""
-                        st.markdown(f"{icon} **{req.name}**: {req.result}{detail}")
-                if reasoning.assumption_checks:
-                    st.markdown("### 假设检验结果")
-                    for check in reasoning.assumption_checks:
-                        icon = "✅" if check.passed else "⚠"
-                        detail = f" ({check.detail})" if check.detail else ""
-                        st.markdown(f"{icon} **{check.name}**: {check.result}{detail}")
-                if reasoning.analysis_steps:
-                    st.markdown("### 分析步骤")
-                    for step in reasoning.analysis_steps:
-                        st.markdown(f"- {step}")
-                if reasoning.interpretation_guide:
-                    st.markdown("### 结果解读指南")
-                    st.info(reasoning.interpretation_guide)
-                if reasoning.alternatives:
-                    st.markdown("### ⚠ 替代方案")
-                    for alt in reasoning.alternatives:
-                        st.markdown(f"- {alt}")
-
-        charts_data = output.get("charts_data", {})
-        if charts_data:
-            st.subheader("📉 可视化图表")
-            plotted = prepare_chart_frame(df, output)
-            if plotted is not None:
-                render_charts(charts_data, plotted, ctx={
-                    key: output.get(key) for key in ("snapshot_id", "test_type", "test_name_zh")
-                })
-
-        # v4.8.1: 统计结果卡（APA 文本 + 效应量 + 通俗解释）
-        try:
-            from src.ui.result_card_panel import render_result_card
-            render_result_card(output)
-        except Exception:
-            pass
-
-        st.subheader("💡 结果解读")
-        interpretation = generate_interpretation(output)
-        st.markdown(interpretation)
-
-        # ── 档案标签输入 ──
-        st.divider()
-        st.subheader("📁 研究归档")
-        st.caption("本次分析已按运行时的标签尝试归档。在这里修改的标签用于后续分析。")
-        col_tag1, col_tag2 = st.columns([3, 1])
-        with col_tag1:
-            tag_input = st.text_input(
-                "标签/课程名（如：社会心理学作业）",
-                value=st.session_state.get("archive_tag", ""),
-                key="archive_tag_input",
-                placeholder="为该分析标注课程名或项目名",
-            )
-            st.session_state.archive_tag = tag_input
-
-        st.divider()
-        col_exp1, col_exp2, col_excel, col_exp3, col_exp4 = st.columns(5)
-        with col_exp1:
-            if st.button("📥 导出报告 (HTML)", width="stretch"):
-                # 效应量检查
-                es_ok, es_msg = check_effect_size_required(output)
-                if not es_ok:
-                    st.error(es_msg)
-                else:
-                    export_html(output, df)
-        with col_exp2:
-            if st.button("📄 导出数据 (CSV)", width="stretch"):
-                export_csv(output)
-        with col_excel:
-            if st.button("导出 Excel 工作簿", width="stretch"):
-                export_excel(output)
-        with col_exp3:
-            if st.button("💾 保存快照", width="stretch"):
-                try:
-                    from src.analysis.runner import export_snapshot
-                    snap_path = export_snapshot(output)
-                    snap_id = output.get("snapshot_id", "unknown")
-                    st.success(f"✅ 分析快照已保存\n`{snap_id}`")
-                    st.caption(f"路径：{snap_path}")
-                except Exception as e:
-                    st.error(f"快照保存失败：{e}")
-        with col_exp4:
-            if st.button("📦 导出作业包", type="primary", width="stretch"):
-                # 效应量检查
-                es_ok, es_msg = check_effect_size_required(output)
-                if not es_ok:
-                    st.error(es_msg)
-                else:
-                    _build_homework_package(output, df, st.session_state.get("archive_tag", ""))
-
-        # ── 学术诚信声明（分析结果底部） ──
-        with st.expander("⚠️ 学术诚信与辅助工具声明"):
-            from src.version import APP_VERSION_LABEL
-            st.markdown(f"""
-            <div style="font-size:0.9em;">
-            <h4>📝 研究诚信提醒</h4>
-            <ol>
-                <li><strong>理解分析，合理使用</strong>：确保你理解所用统计方法的基本原理。如有疑问，请查阅教材或咨询导师。</li>
-                <li><strong>完整报告结果</strong>：APA 第7版要求报告确切的 p 值（非仅 p < .05）、效应量及其 95% 置信区间。</li>
-                <li><strong>避免 p-hacking</strong>：不要在数据查看后选择性地调整假设或分析策略。</li>
-                <li><strong>区分探索性与验证性分析</strong>：预先注册的研究假设应优先报告，探索性分析应明确标注。</li>
-            </ol>
-            <h4>📄 辅助工具声明模板</h4>
-            <p>如你的论文使用了本工具辅助分析，建议在方法部分添加以下声明：</p>
-            <pre style="background:#f0f0f0; padding:8px; border-radius:4px; font-size:0.85em;">
-本研究使用心理学研究工具 {APP_VERSION_LABEL} 进行数据整理和描述性统计分析。
-所有推断统计分析使用 [软件名称与版本] 完成，显著性水平设定为 α = .05（双侧）。
-            </pre>
-            <p><em>注：请在 [软件名称与版本] 中填写你实际使用的统计软件
-            （如 SPSS 26.0、JASP 0.18、jamovi 2.5 或 R 4.3 等）。</em></p>
-            </div>
-            """, unsafe_allow_html=True)
+        render_analysis_results_tabs(
+            output, df, plan,
+            format_result_summary=format_result_summary,
+            render_result_table=render_result_table,
+            render_assumption=render_assumption,
+            render_preprocessing_record=render_preprocessing_record,
+            render_common_mistake_warnings=render_common_mistake_warnings,
+            render_assumption_failure_guidance=render_assumption_failure_guidance,
+            prepare_chart_frame=prepare_chart_frame,
+            render_charts=render_charts,
+            generate_interpretation=generate_interpretation,
+            check_effect_size_required=check_effect_size_required,
+            export_html=export_html,
+            export_csv=export_csv,
+            export_excel=export_excel,
+            build_homework_package=_build_homework_package,
+            file_name=st.session_state.get("file_name") or "data.csv",
+        )
 
     st.divider()
-    st.caption("💡 提示：如果分析结果与预期不符，请尝试调整需求描述的措辞，使其更加具体明确。")
+    st.caption("💡 提示：支持自然语言快查与 JASP/jamovi 风格可视化建模，并自动同步生成 R / Python 复现代码。")
 
 
 # ============================================================
@@ -1563,761 +1280,8 @@ elif mode == "🧪 实验设计":
 # 模式2: 问卷设计
 # ============================================================
 elif mode == "📋 问卷设计":
-    from src.questionnaire.design_engine import design_questionnaire
-    from src.questionnaire.llm_engine import (
-        design_questionnaire_llm_async,
-        cancel_design_request,
-        CancelledLLMError,
-    )
-    from src.questionnaire.report_generator import (
-        generate_design_report, generate_design_summary,
-    )
-    st.title("📋 问卷设计工具")
-    st.caption("输入研究问题 → 智能识别构念 → 生成信效度优秀的问卷 → 完整设计报告")
-
-    # v4.1: 子工作流——AI 反向生成 vs 上传现有题目 vs 导入清洗
-    from src.ui.questionnaire_panel import classify_questionnaire_sub_mode
-    _q_sub_mode = st.radio(
-        "选择工作流",
-        ["🆕 AI 设计新问卷", "📤 上传现有题目（预审 + 排版导出）", "📊 问卷数据导入与清洗"],
-        horizontal=True,
-        key="_q_sub_mode_radio",
-    )
-    _q_sub_class = classify_questionnaire_sub_mode(_q_sub_mode)
-    if _q_sub_class == "upload_items":
-        from src.ui.items_upload_panel import render_items_upload_panel
-        render_items_upload_panel()
-        st.stop()
-    elif _q_sub_class == "import_clean":
-        from src.ui.questionnaire_import_panel import render_questionnaire_import_panel
-        render_questionnaire_import_panel(st.session_state)
-        st.stop()
-
-    # 侧边栏：LLM状态 + 快速指南（s922-102 迁出至 src/ui/settings_sidebar_panel.py）
-    from src.ui.settings_sidebar_panel import render_settings_sidebar_panel
-    render_settings_sidebar_panel(st.session_state)
-
-    # 快速模板
-    st.markdown("**快速模板** — 一键填入常用问卷类型：")
-    _tpl_cols = st.columns(4)
-    _templates = {
-        "📏 Likert-5 满意度": "设计一份员工工作满意度问卷，使用5点Likert量表（非常不同意~非常同意），包含工作内容、薪酬福利、发展机会、人际关系4个维度",
-        "📐 Likert-7 心理资本": "设计一份心理资本问卷，使用7点Likert量表，包含自我效能感、希望、韧性、乐观4个维度，每维度4-5题",
-        "👤 人口学变量": "设计人口学信息收集部分：性别、年龄、学历、工作年限、职位层级、所在行业、月收入区间，每题给出合理选项",
-        "💼 组织承诺": "设计一份组织承诺量表，包含情感承诺、持续承诺、规范承诺3个维度，使用5点Likert量表，参考Allen和Meyer经典框架",
-    }
-    for i, (label, prompt) in enumerate(_templates.items()):
-        with _tpl_cols[i]:
-            if st.button(label, key=f"_qtpl_{i}", width="stretch"):
-                st.session_state["q_request_input"] = prompt
-                st.rerun()
-
-    # 主区域
-    col_q1, col_q2 = st.columns([3, 1])
-    with col_q1:
-        q_request = st.text_area(
-            "请输入您想测量的心理学构念或研究问题：",
-            placeholder='例如：\n'
-                        '"调查大学生的社交焦虑水平及其影响因素"\n'
-                        '"测量企业员工的工作满意度"\n'
-                        '"设计一份中学生自尊量表"\n'
-                        '"我想研究青少年抑郁症状"',
-            height=100,
-            key="q_request_input",
-        )
-    with col_q2:
-        st.markdown("<br>", unsafe_allow_html=True)
-        # v3.7: ⭐ 高质量模式开关
-        premium_mode = st.toggle(
-            "⭐ 高质量模式",
-            value=st.session_state.get("_q_premium_mode", False),
-            key="_q_premium_mode",
-            help=(
-                "开启后走多步并行生成 + 质检自动重写：\n"
-                "• 速度：~30-40 秒（vs 普通 30-90 秒）\n"
-                "• 成本：~6-10 次 LLM 调用（vs 普通 1 次）\n"
-                "• 质量：明显提升（行为锚定+真反向题+质检循环）\n"
-                "• 推荐用 deepseek-chat / gpt-4o / claude-sonnet 等强模型"
-            ),
-        )
-        design_btn = st.button(
-            "🔍 开始设计" if not premium_mode else "⭐ 开始高质量设计",
-            type="primary", width="stretch",
-        )
-        q_clear_btn = st.button("🗑 清空", width="stretch")
-
-    if q_clear_btn:
-        st.session_state.questionnaire_design = None
-        st.rerun()
-
-    # ── 取消进行中设计（v3.7 加进度反馈） ──
-    pending = st.session_state.get("_q_design_pending")
-    if pending is not None:
-        # v3.7 计算已等待时间
-        import time as _t
-        started_at = pending.get("started_at") or _t.time()
-        elapsed = int(_t.time() - started_at)
-        from_cache = pending.get("from_cache", False)
-        is_premium = pending.get("premium", False)
-
-        if from_cache:
-            st.success("⚡ 命中缓存，正在加载...")
-        elif is_premium:
-            # ⭐ Premium 模式：显示分步进度
-            progress = pending.get("progress") or {}
-            with progress.get("lock", threading.Lock()) if progress else _DummyContext():
-                p_msg = progress.get("msg", "排队中...") if progress else "..."
-                p_pct = float(progress.get("pct", 0.0)) if progress else 0.0
-            st.markdown(f"### ⭐ 高质量模式生成中（已 {elapsed}s）")
-            st.progress(min(1.0, p_pct), text=p_msg)
-            st.caption("流程：①骨架 → ②并行生成各维度题目 → ③元数据 → ④质检 → ⑤弱题重写")
-            if elapsed > 90:
-                st.warning(f"⏳ 已超过 {elapsed}s。Premium 模式正常 30-40s，超 90s 可能模型偏慢，建议取消换更快模型。")
-        elif elapsed < 30:
-            st.info(f"⏳ LLM 正在生成问卷（已 {elapsed}s，通常 30-90s 完成）...")
-        elif elapsed < 90:
-            st.info(f"⏳ 仍在生成中（已 {elapsed}s）。结构化问卷生成 60-120s 内属正常。")
-        elif elapsed < 120:
-            st.warning(
-                f"⏳ 已超过 {elapsed}s 仍未完成。如继续无响应，建议点「取消」并切换更快的模型。"
-            )
-        else:
-            st.error(
-                f"❌ 已等待 {elapsed}s 超过预设超时（120s）。LLM 可能已卡死或失败，"
-                "请点「取消」后切换模型重试。"
-            )
-
-        col_cancel, _ = st.columns([1, 3])
-        with col_cancel:
-            if st.button("❌ 取消生成", width="stretch", key="cancel_q_design"):
-                cancel_design_request(pending["cancel_id"])
-                try:
-                    pending["future"].cancel()
-                except Exception:
-                    pass
-                st.session_state.pop("_q_design_pending", None)
-                st.warning("已取消问卷生成。")
-                st.rerun()
-
-        # 检查是否完成
-        future = pending["future"]
-        if future.done():
-            st.session_state.pop("_q_design_pending", None)
-            try:
-                design = future.result()
-                design["llm_used"] = True
-                st.session_state.questionnaire_design = design
-                cache_label = "（命中缓存）" if from_cache else f"（耗时 {elapsed}s）"
-                st.success(f"问卷设计完成！{cache_label}")
-            except CancelledLLMError:
-                st.warning("问卷生成已被取消。")
-            except Exception as e:
-                err_msg = str(e)
-                err_type = type(e).__name__
-                is_premium_failed = pending.get("premium", False)
-                # v3.7 错误分类（并显示完整异常信息）
-                if "400" in err_msg or "Bad Request" in err_msg:
-                    from src.llm_gateway.active_config import get_active_llm_config as _gac
-                    _ac = _gac() or {}
-                    st.error(
-                        f"❌ LLM 返回 400 错误：{e}\n\n"
-                        f"**最可能的原因**：当前模型 `{_ac.get('model', '?')}` "
-                        f"被你设置的 `BASE_URL` API 拒绝（模型 ID 不对 / 渠道不支持）。\n\n"
-                        f"**修复步骤**：\n"
-                        r"1. 打开 `D:\code\.env.local`（模板见 `D:\code\.env.local.example`）"
-                        f"\n"
-                        f"2. 检查对应预设的 `*_MODEL` 写法（要和你的中转站文档一致）\n"
-                        f"3. 重启 app 后重新点「开始设计」\n\n"
-                        f"已自动回退到关键词匹配引擎。"
-                    )
-                elif "JSON 解析失败" in err_msg or "JSONDecodeError" in err_msg or "Expecting" in err_msg:
-                    st.error(
-                        f"❌ LLM 输出 JSON 解析失败：{e}\n\n"
-                        f"**最可能的原因**：LLM 输出在中途被截断（max_tokens 不够）"
-                        f"或返回了非 JSON 格式（如带说明文字）。\n\n"
-                        f"**修复步骤**：\n"
-                        f"1. **直接重试**——LLM 输出不稳定，重试一次大概率能成功\n"
-                        f"2. 如果仍失败，**改短你的研究问题**（输入越短，LLM 输出 JSON 越紧凑）\n"
-                        f"3. 或切换更稳的模型（如 `deepseek-chat` / `gpt-4o`）\n\n"
-                        f"已自动回退到关键词匹配引擎。"
-                    )
-                elif "Timeout" in err_msg or "timeout" in err_msg or "超时" in err_msg:
-                    st.error(
-                        f"❌ LLM 请求超时：{e}\n\n"
-                        f"**修复步骤**：\n"
-                        f"1. 检查网络（VPN 是否稳定）\n"
-                        f"2. 换更快的模型（如 `gpt-4o-mini` / `glm-4-flash`）\n"
-                        f"3. 重试一次\n\n"
-                        f"已自动回退到关键词匹配引擎。"
-                    )
-                elif is_premium_failed:
-                    # v3.7: ⭐ premium 模式失败 — 三级降级：premium → legacy LLM → 关键词
-                    import traceback
-                    tb_short = traceback.format_exc()
-                    st.warning(
-                        f"⚠️ 高质量模式失败（{err_type}）：{e}\n\n"
-                        f"**正在尝试普通 LLM 模式作为降级**（不是直接跳关键词路径）..."
-                    )
-                    with st.expander("🔧 高质量模式失败的完整 traceback", expanded=False):
-                        st.code(tb_short, language="text")
-
-                    # 尝试 legacy LLM 路径（同步调用）
-                    legacy_design = None
-                    try:
-                        from src.llm_gateway.active_config import get_active_llm_config as _gac
-                        _legacy_cfg = _gac()
-                        if not _legacy_cfg:
-                            raise RuntimeError("未激活快速模型，无法降级到 legacy LLM")
-                        legacy_design = design_questionnaire(
-                            q_request.strip(),
-                            llm_config={
-                                "api_key": _legacy_cfg["api_key"],
-                                "base_url": _legacy_cfg["base_url"],
-                                "model": _legacy_cfg["model"],
-                                "temperature": _legacy_cfg["temperature"],
-                            },
-                        )
-                        if legacy_design and legacy_design.get("llm_used"):
-                            st.success("✅ 已通过普通 LLM 模式生成（高质量模式不可用，降级使用）")
-                            st.session_state.questionnaire_design = legacy_design
-                            design = legacy_design
-                        else:
-                            raise RuntimeError("legacy LLM 也未成功")
-                    except Exception as legacy_e:
-                        st.error(
-                            f"❌ 普通 LLM 模式也失败（{type(legacy_e).__name__}）：{legacy_e}\n\n"
-                            f"**自查**：\n"
-                            f"1. 侧栏「⚙️ 设置 · 状态 → LLM 调用统计」看哪步失败\n"
-                            r"2. 检查 `D:\code\.env.local` 三件套是否完整 / Key 是否过期"
-                            f"\n"
-                            f"3. JSON 不稳 → 换更通顺的模型预设（侧栏顶部「🤖 AI 模型」）\n\n"
-                            f"最终回退到关键词匹配（题目质量大幅下降）。"
-                        )
-                        design = design_questionnaire(q_request.strip(), llm_config=None)
-                        st.session_state.questionnaire_design = design
-                else:
-                    st.error(
-                        f"❌ LLM 生成失败（{err_type}）：{e}\n\n已自动回退到关键词匹配引擎。"
-                    )
-                    design = design_questionnaire(q_request.strip(), llm_config=None)
-                    st.session_state.questionnaire_design = design
-            st.rerun()
-        else:
-            # v3.7: 未完成时自动 rerun 让进度文字实时更新（每 2 秒）
-            import time as _t_sleep
-            _t_sleep.sleep(2)
-            st.rerun()
-
-    # 问卷设计执行
-    if design_btn and q_request.strip():
-        # v4.6: 单轨化 — 从 active_config 读
-        from src.llm_gateway.active_config import get_active_llm_config as _gac_main
-        _active = _gac_main()
-        llm_cfg = None
-        if _active:
-            base_url = _active["base_url"]
-            model = _active["model"]
-            llm_cfg = {
-                "api_key": _active["api_key"],
-                "base_url": base_url,
-                "model": model,
-                "temperature": _active["temperature"],
-                "max_tokens": 4096,
-                "timeout": 180,
-            }
-            # 模型不适配警告：reasoner 类模型不适合长结构化生成
-            if "reasoner" in (model or "").lower() or "r1" in (model or "").lower():
-                st.warning(
-                    f"⚠️ 你当前选的是「{model}」（推理模型）。"
-                    "推理模型生成 2000+ token 的结构化问卷会非常慢（5-10 分钟），且容易超时。"
-                    "**建议切换到 chat 类模型（如 deepseek-chat / gpt-4o-mini / glm-4-flash）后再试**。"
-                )
-
-        if llm_cfg:
-            import time as _t
-            # v3.7: ⭐ premium 模式分支
-            if st.session_state.get("_q_premium_mode", False):
-                from src.questionnaire.llm_engine_premium import (
-                    design_questionnaire_premium_async,
-                )
-                async_result = design_questionnaire_premium_async(
-                    q_request.strip(),
-                    api_key=llm_cfg["api_key"],
-                    base_url=llm_cfg["base_url"],
-                    model=llm_cfg["model"],
-                    temperature=llm_cfg["temperature"],
-                    max_tokens=llm_cfg["max_tokens"],
-                    timeout=llm_cfg["timeout"],
-                )
-                st.session_state._q_design_pending = {
-                    "future": async_result["future"],
-                    "cancel_id": async_result["cancel_id"],
-                    "progress": async_result.get("progress"),    # 实时进度
-                    "started_at": _t.time(),
-                    "from_cache": False,
-                    "premium": True,
-                }
-            else:
-                # 普通快速模式（v3.4 路径）
-                async_result = design_questionnaire_llm_async(
-                    q_request.strip(),
-                    api_key=llm_cfg["api_key"],
-                    base_url=llm_cfg["base_url"],
-                    model=llm_cfg["model"],
-                    temperature=llm_cfg["temperature"],
-                    max_tokens=llm_cfg["max_tokens"],
-                    timeout=llm_cfg["timeout"],
-                )
-                st.session_state._q_design_pending = {
-                    "future": async_result["future"],
-                    "cancel_id": async_result["cancel_id"],
-                    "started_at": _t.time(),
-                    "from_cache": async_result.get("from_cache", False),
-                    "premium": False,
-                }
-            st.rerun()
-        else:
-            # 关键词匹配路径：同步执行（很快，不需要异步）
-            with st.spinner("正在分析研究问题，匹配构念知识库..."):
-                design = design_questionnaire(q_request.strip(), llm_config=None)
-                st.session_state.questionnaire_design = design
-    elif design_btn and not q_request.strip():
-        st.error("请输入研究问题！")
-
-    # 设计结果展示
-    if st.session_state.questionnaire_design is not None:
-        design = st.session_state.questionnaire_design
-
-        st.divider()
-
-        # v3.7.5: 显著展示研究理解（让用户看到系统怎么解析的，第一时间发现误解）
-        rp = design.get("research_parse")
-        if rp:
-            with st.container():
-                rt = rp.get("research_type", "construct_measurement")
-                rt_label = {
-                    "construct_measurement": "🧠 构念测量型（测被试个人状态/特质）",
-                    "instrument_evaluation": "🛠 工具/标准评估型（评估某工具的合理性/有效性）",
-                    "process_diagnostic": "🔍 流程诊断型（诊断流程薄弱环节）",
-                    "multi_perspective_audit": "👥 多视角对照型",
-                }.get(rt, rt)
-                _safe_rt_label = html.escape(str(rt_label))
-                _safe_object = html.escape(str(rp.get("research_object", "?")))
-                _safe_population = html.escape(str(rp.get("population", "?")))
-                _safe_role = html.escape(str(rp.get("respondent_role", "?")))
-                _safe_subject = html.escape(str(rp.get("item_subject_template", "?")))
-                _safe_summary = html.escape(str(rp.get("summary", "")))
-                _framework = rp.get("theoretical_framework")
-                _safe_framework_line = (
-                    f"理论框架：<b>{html.escape(str(_framework))}</b><br>"
-                    if _framework else ""
-                )
-                st.markdown(
-                    f"""<div style="background:#f0f7ff;border-left:4px solid #2e86de;
-                    padding:12px 16px;border-radius:6px;margin:8px 0;">
-                    <strong>📋 系统对你研究问题的理解</strong><br>
-                    <span style="font-size:0.9em;">
-                    研究层次：<b>{_safe_rt_label}</b><br>
-                    评估对象：<b>{_safe_object}</b><br>
-                    答题人群：<b>{_safe_population}</b>（角色：{_safe_role}）<br>
-                    题目主语：<b>{_safe_subject}</b><br>
-                    {_safe_framework_line}
-                    研究意图：{_safe_summary}
-                    </span></div>""",
-                    unsafe_allow_html=True,
-                )
-                # v3.7.6: 手动校正表单
-                with st.expander("✏️ 系统理解错了？手动校正后重新生成", expanded=False):
-                    st.caption(
-                        "如果系统对研究层次/答题人群/题目主语等判断错了，"
-                        "在此调整后点「用此理解重新生成」即可，**不重新解析**直接走后续步骤。"
-                    )
-                    rt_options = [
-                        ("construct_measurement", "🧠 构念测量型（让答题者自评心理状态/行为）"),
-                        ("instrument_evaluation", "🛠 工具/标准评估型（让答题者评估某工具/政策）"),
-                        ("process_diagnostic", "🔍 流程诊断型（让答题者评估流程薄弱环节）"),
-                        ("multi_perspective_audit", "👥 多视角对照型"),
-                    ]
-                    rt_keys = [k for k, _ in rt_options]
-                    cur_rt = rp.get("research_type", "construct_measurement")
-                    new_rt = st.selectbox(
-                        "研究层次",
-                        rt_keys,
-                        format_func=lambda k: dict(rt_options)[k],
-                        index=rt_keys.index(cur_rt) if cur_rt in rt_keys else 0,
-                        key="_rp_override_rt",
-                    )
-                    new_population = st.text_input(
-                        "答题人群（具体一点）",
-                        value=rp.get("population", ""),
-                        key="_rp_override_pop",
-                        help="例：「点点互动公司全体员工」「初入职场 3 个月内的新员工」",
-                    )
-                    new_object = st.text_input(
-                        "本问卷主测对象/构念",
-                        value=rp.get("research_object") or rp.get("primary_construct", ""),
-                        key="_rp_override_obj",
-                        help="员工自评匹配感→「员工人岗匹配水平」；评估招聘标准→「公司用人标准」",
-                    )
-                    new_subject = st.text_input(
-                        "题目主语模板",
-                        value=rp.get("item_subject_template", "我..."),
-                        key="_rp_override_subj",
-                        help="自评心理状态→「我...」；评估工具→「我们公司的 X...」",
-                    )
-                    new_role_options = [
-                        ("self", "self（自评）"),
-                        ("supervisor", "supervisor（上级评下属）"),
-                        ("hr_practitioner", "hr_practitioner（HR 评流程/标准）"),
-                        ("recruiter", "recruiter（招聘官）"),
-                        ("mixed", "mixed（多角色）"),
-                    ]
-                    role_keys = [k for k, _ in new_role_options]
-                    cur_role = rp.get("respondent_role", "self")
-                    new_role = st.selectbox(
-                        "答题人角色",
-                        role_keys,
-                        format_func=lambda k: dict(new_role_options)[k],
-                        index=role_keys.index(cur_role) if cur_role in role_keys else 0,
-                        key="_rp_override_role",
-                    )
-                    new_framework = st.text_input(
-                        "理论框架（可选，用作维度组织）",
-                        value=rp.get("theoretical_framework", ""),
-                        key="_rp_override_fw",
-                        help="例：「人岗匹配 D-A&N-S 模型」「Maslach 倦怠三因素」",
-                    )
-                    new_summary = st.text_area(
-                        "研究意图（一两句话）",
-                        value=rp.get("summary", ""),
-                        height=68,
-                        key="_rp_override_sum",
-                    )
-
-                    if st.button("🔄 用此理解重新生成问卷", type="primary",
-                                 key="_btn_regen_with_override"):
-                        # 构造 override 字典
-                        override = dict(rp)
-                        override.update({
-                            "research_type": new_rt,
-                            "population": new_population.strip(),
-                            "research_object": new_object.strip(),
-                            "primary_construct": new_object.strip(),
-                            "item_subject_template": new_subject.strip(),
-                            "respondent_role": new_role,
-                            "theoretical_framework": new_framework.strip(),
-                            "summary": new_summary.strip(),
-                        })
-                        # 触发新的 premium 异步任务
-                        from src.questionnaire.llm_engine_premium import (
-                            design_questionnaire_premium_async,
-                        )
-                        # v4.6: 重建 LLM cfg — 从顶部「🤖 AI 模型」激活的预设读
-                        from src.llm_gateway.active_config import get_active_llm_config as _gac_regen
-                        _regen_cfg = _gac_regen()
-                        if not _regen_cfg:
-                            st.error(
-                                "❌ 当前没有激活的 AI 模型；请先在侧栏顶部「🤖 AI 模型」选一个预设，"
-                                r"或检查 `D:\code\.env.local` 是否配好了对应模型的三件套。"
-                            )
-                            st.stop()
-                        _async = design_questionnaire_premium_async(
-                            design.get("research_question", ""),
-                            api_key=_regen_cfg["api_key"],
-                            base_url=_regen_cfg["base_url"],
-                            model=_regen_cfg["model"],
-                            temperature=_regen_cfg["temperature"],
-                            max_tokens=4096,
-                            timeout=180,
-                            parsed_research_override=override,
-                        )
-                        import time as _t_now
-                        st.session_state._q_design_pending = {
-                            "future": _async["future"],
-                            "cancel_id": _async["cancel_id"],
-                            "progress": _async.get("progress"),
-                            "started_at": _t_now.time(),
-                            "from_cache": False,
-                            "premium": True,
-                        }
-                        st.session_state.questionnaire_design = None
-                        st.rerun()
-
-        # Engine badge
-        if design.get("llm_used"):
-            st.caption("🤖 由大语言模型生成 | 请审阅并调整")
-        else:
-            acad = design.get("academic_enrichment") or {}
-            n_acad = acad.get("academic_source_count", 0)
-            if n_acad > 0:
-                st.caption(f"📚 基于内置知识库 + **{n_acad}** 个真实学术量表来源 | 学术文献增强已启用")
-            else:
-                st.caption("📚 基于内置知识库生成")
-
-        # 构念识别
-        st.subheader("🔍 构念识别")
-        if design.get("llm_used"):
-            st.success(f"LLM 识别构念：**{design['construct_name']}**")
-        elif design["is_exact_match"]:
-            st.success(f"精确匹配到构念：**{design['construct_name']}**")
-        else:
-            st.info(f"未精确匹配，基于关键词推断：**{design['construct_name']}**")
-
-        st.markdown(design["match_reason"])
-
-        # 构念定义 (keyword engine)
-        construct = design.get("matched_construct") or {}
-        if construct.get("definition"):
-            with st.expander("📖 构念定义与理论背景"):
-                st.markdown(construct["definition"])
-                if construct.get("established_scales"):
-                    st.markdown("**已有成熟量表：**")
-                    for s in construct["established_scales"]:
-                        st.markdown(f"- {s}")
-
-        # 构念定义 (LLM engine)
-        if design.get("llm_definition"):
-            with st.expander("📖 构念定义与理论背景"):
-                st.markdown(design["llm_definition"])
-
-        # 设计思路
-        with st.expander("💭 设计思路", expanded=True):
-            sc = design["scale_config"]
-            dims = design["dimensions_used"]
-
-            st.markdown(f"### 维度框架")
-            st.markdown(f"本问卷将 **{design['construct_name']}** 分解为 **{len(dims)}** 个维度：")
-            for i, dim in enumerate(dims):
-                st.markdown(f"**{i+1}. {dim['name']}** — {dim['desc']} （{dim.get('item_count', '?')}题）")
-
-            # v3.7.9: 用 markdown 渲染替代 st.metric——避免 Streamlit 动态 import Metric.js 失败
-            st.markdown(f"### 技术参数")
-            tech_cols = st.columns(5)
-            _tech_cells = [
-                ("题型", design["template_used"]["name"]),
-                ("量表点数", f"{sc['points']}点"),
-                ("总题量", f"{sc['n_items']}题"),
-                ("维度数", str(sc["n_dimensions"])),
-                ("反向题", f"{sc['n_reverse']}题 ({sc['reverse_ratio']})"),
-            ]
-            for col, (label, value) in zip(tech_cols, _tech_cells):
-                _safe_label = html.escape(str(label))
-                _safe_value = html.escape(str(value))
-                col.markdown(
-                    f"<div style='padding:8px 4px;'>"
-                    f"<div style='font-size:0.85em;color:#666;'>{_safe_label}</div>"
-                    f"<div style='font-size:1.5em;font-weight:600;'>{_safe_value}</div>"
-                    f"</div>",
-                    unsafe_allow_html=True,
-                )
-
-            st.markdown("### 设计依据")
-            st.markdown(f"""
-            1. **构念理论**：基于{design['construct_name']}的学术定义和维度理论框架
-            2. **题型选择**：{design['template_used']['name']}适合测量此类心理构念
-            3. **题量确定**：每维度{min(d.get('item_count', 5) for d in dims)}-{max(d.get('item_count', 5) for d in dims)}题，确保信度同时避免被试疲劳
-            4. **反向题策略**：{sc['reverse_ratio']}的题目为反向题，用于控制默认反应偏差
-            5. **评分标定**：{sc['points']}点 Likert 量表，各锚点有明确的语言标签
-            """)
-
-        # 完整问卷
-        with st.expander("📝 完整问卷（含指导语和计分）", expanded=False):
-            st.markdown(f"```\n{design['instructions']}\n```")
-
-            current_dim = None
-            for item in design["items"]:
-                if item["dimension"] != current_dim:
-                    current_dim = item["dimension"]
-                    st.markdown(f"**▎ {current_dim}**")
-                rev_mark = " 🔄" if item["reverse"] else ""
-                st.markdown(f"**Q{item['index']}.** {item['text']}{rev_mark}")
-                st.caption(f"   [1] [2] [3] [4] [5]  {'（反向计分）' if item['reverse'] else ''}")
-
-        # 计分方式
-        with st.expander("🔢 计分方式"):
-            st.markdown(design["scoring"])
-            rev_items = [it for it in design["items"] if it["reverse"]]
-            if rev_items:
-                st.markdown("**需反向计分的题目**：" + ", ".join("Q" + str(it["index"]) for it in rev_items))
-
-        # 信效度保障
-        with st.expander("✅ 信效度保障策略"):
-            psych = design.get("psychometrics") or {}
-            if psych:
-                tabs = st.tabs(list(psych.keys()))
-                for tab, (section, content) in zip(tabs, psych.items()):
-                    with tab:
-                        st.markdown(content)
-            else:
-                st.info(
-                    "ℹ️ 本次未生成信效度策略（LLM 元数据生成步骤可能未返回，或被截断）。"
-                    "建议参考通用方案：内容效度（专家评定 I-CVI ≥ 0.78）、"
-                    "结构效度（EFA + CFA）、内部一致性（Cronbach α ≥ 0.70）、"
-                    "重测信度（间隔 2-4 周 ICC ≥ 0.70）。"
-                )
-
-        # 学术文献增强报告
-        acad_enrich = design.get("academic_enrichment")
-        if acad_enrich and acad_enrich.get("established_scales"):
-            with st.expander("🔬 真实学术文献来源（学术数据库检索）"):
-                scales_list = acad_enrich["established_scales"]
-                norms = acad_enrich.get("scale_reliability_norms", {})
-
-                st.markdown(f"#### 检索到 **{len(scales_list)}** 个已发表的成熟量表：\n")
-                for i, s in enumerate(scales_list, 1):
-                    authors = ", ".join(s.get("authors", [])[:2])
-                    year = s.get("year", "")
-                    name = s.get("name", "未知名量表")
-                    doi = s.get("doi", "")
-                    n_items = s.get("n_items", 0)
-                    alpha = s.get("alpha")
-                    cred = s.get("credibility", 0.5)
-                    cred_label = "高可信度" if cred >= 0.9 else ("中等可信度" if cred >= 0.6 else "低可信度")
-
-                    st.markdown(f"**{i}. {name}**")
-                    st.caption(f"   {authors} ({year}) | {n_items}题 | 可信度：{cred_label}")
-                    if alpha:
-                        st.caption(f"   Cronbach's α = {alpha}")
-                    if doi:
-                        st.caption(f"   DOI: [{doi}](https://doi.org/{doi})")
-
-                if norms.get("mean_alpha"):
-                    st.markdown("#### 信度常模")
-                    nc1, nc2 = st.columns(2)
-                    nc1.metric("平均 α", norms["mean_alpha"])
-                    nc2.metric("α 范围", norms["alpha_range"])
-                    if norms.get("total_sample"):
-                        st.caption(f"汇总样本量：{norms['total_sample']}")
-
-                st.markdown("#### 基于学术文献的建议")
-                st.markdown(f"- 推荐题目数：**{acad_enrich.get('recommended_item_count', 15)}** 题")
-                st.markdown(f"- 预期 Cronbach's α ≥ 0.70")
-
-                refs = acad_enrich.get("academic_references_apa7", [])
-                if refs:
-                    with st.expander("📖 APA7 参考文献（学术数据库来源）"):
-                        for i, ref in enumerate(refs, 1):
-                            st.markdown(f"{i}. {ref}")
-
-        # 已有量表参考 (keyword engine)
-        if construct.get("established_scales"):
-            with st.expander("📚 已有成熟量表（参考）"):
-                for scale in construct["established_scales"]:
-                    st.markdown(f"- {scale}")
-
-        # 已有量表参考 (LLM engine)
-        if design.get("llm_established_scales"):
-            with st.expander("📚 已有成熟量表（参考）"):
-                st.caption("以下为 LLM 生成，请核实。")
-                for scale in design["llm_established_scales"]:
-                    st.markdown(f"- {scale}")
-
-        # 参考文献
-        with st.expander("📖 参考文献"):
-            if construct.get("references"):
-                st.markdown("**构念相关文献：**")
-                for i, ref in enumerate(construct["references"]):
-                    st.markdown(f"{i+1}. {ref}")
-            if design.get("llm_references"):
-                st.markdown("**LLM 生成的参考文献（请务必核实后再引用）：**")
-                for i, ref in enumerate(design["llm_references"]):
-                    st.markdown(f"{i+1}. {ref}")
-            st.markdown("**测量学通用参考：**")
-            general = [
-                "DeVellis, R. F., & Thorpe, C. T. (2021). Scale Development: Theory and Applications (5th ed.). SAGE.",
-                "Nunnally, J. C., & Bernstein, I. H. (1994). Psychometric Theory (3rd ed.). McGraw-Hill.",
-                "Hinkin, T. R. (1998). A brief tutorial on the development of measures for use in survey questionnaires. Organizational Research Methods, 1(1), 104-121.",
-                "Haynes, S. N., Richard, D. C. S., & Kubany, E. S. (1995). Content validity in psychological assessment. Psychological Assessment, 7(3), 238-247.",
-                "Hu, L., & Bentler, P. M. (1999). Cutoff criteria for fit indexes in covariance structure analysis. Structural Equation Modeling, 6(1), 1-55.",
-            ]
-            for i, ref in enumerate(general):
-                st.markdown(f"{i+1}. {ref}")
-
-        # 导出
-        st.divider()
-        st.subheader("📥 导出完整设计报告")
-
-        export_format = st.radio(
-            "选择导出格式",
-            ["📄 Word (.docx) — 可编辑", "📕 PDF (.pdf)", "🌐 HTML (.html)"],
-            horizontal=True,
-            key="export_format",
-        )
-
-        col_exp_q1, _ = st.columns(2)
-        with col_exp_q1:
-            export_clicked = st.button(
-                "📥 下载报告",
-                type="primary",
-                width="stretch",
-                key="export_btn",
-            )
-
-        if export_clicked:
-            try:
-                _construct_name = str(design.get("construct_name") or "问卷")
-                _safe_stem = "".join(
-                    ch for ch in _construct_name
-                    if ch.isalnum() or ch in "._-（）()"
-                )[:60] or "问卷"
-                if export_format.startswith("📄 Word"):
-                    from src.questionnaire.exporters import export_to_docx
-                    docx_bytes = export_to_docx(design)
-                    st.download_button(
-                        "下载 Word 报告 (.docx)",
-                        data=docx_bytes,
-                        file_name=f"{_safe_stem}问卷设计报告.docx",
-                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                        on_click="ignore",
-                    )
-                    st.success("✅ Word 报告已生成，可用 Microsoft Word 或 WPS 打开编辑。")
-
-                elif export_format.startswith("📕 PDF"):
-                    from src.questionnaire.exporters import export_to_pdf
-                    pdf_bytes = export_to_pdf(design)
-                    st.download_button(
-                        "下载 PDF 报告 (.pdf)",
-                        data=pdf_bytes,
-                        file_name=f"{_safe_stem}问卷设计报告.pdf",
-                        mime="application/pdf",
-                        on_click="ignore",
-                    )
-                    st.success("✅ PDF 报告已生成。")
-
-                else:
-                    full_report = generate_design_report(design)
-                    # 下载的 HTML 可能在浏览器本地打开；先转义全部用户/LLM 文本，
-                    # 再只把受控的 Markdown 标题标记转换成固定标签。
-                    from src.ui.html_safety import questionnaire_report_to_html_fragment
-                    _safe_report = questionnaire_report_to_html_fragment(full_report)
-                    html_report = f"""<html><head><meta charset='utf-8'>
-<style>
-body {{ font-family: 'Microsoft YaHei', sans-serif; max-width: 900px; margin: 0 auto; padding: 2rem; line-height: 1.8; }}
-h1 {{ color: #2c3e50; border-bottom: 2px solid #3498db; }}
-h2 {{ color: #2980b9; margin-top: 2rem; }}
-table {{ border-collapse: collapse; width: 100%; }}
-th, td {{ border: 1px solid #ddd; padding: 8px 12px; }}
-th {{ background-color: #f2f2f2; }}
-pre {{ background: #f8f8f8; padding: 1rem; border-radius: 4px; white-space: pre-wrap; }}
-</style></head><body>
-{_safe_report}
-</body></html>"""
-                    st.download_button(
-                        "下载 HTML 报告 (.html)",
-                        data=html_report,
-                        file_name=f"{_safe_stem}问卷设计报告.html",
-                        mime="text/html",
-                        on_click="ignore",
-                    )
-                    st.success("✅ HTML 报告已生成。")
-
-            except Exception as e:
-                st.error(f"❌ 导出失败：{e}")
-
-    st.divider()
-    st.caption("💡 提示：生成的问卷为初稿，建议在此基础上根据具体研究目标和被试群体进行调整，并通过预测试检验题目质量。")
-
-# ============================================================
+    from src.ui.questionnaire_panel import render_questionnaire_page
+    render_questionnaire_page()
 
 # ============================================================
 # 模式4: 论文写作

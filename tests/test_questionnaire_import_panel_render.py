@@ -87,6 +87,9 @@ class FakeSt:
     def download_button(self, *a, **k):
         self.downloads.append(a)
 
+    def button(self, *a, **k):
+        return False
+
     def __getattr__(self, name):
         raise AssertionError(f"未预期调用 st.{name}")
 

@@ -19,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PANEL = ROOT / "src" / "ui" / "questionnaire_panel.py"
-ALLOWED_IMPORTS = {"classify_questionnaire_sub_mode"}
+ALLOWED_IMPORTS = {"classify_questionnaire_sub_mode", "render_questionnaire_page"}
 
 
 def _iter_prod_py():

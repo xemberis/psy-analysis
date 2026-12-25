@@ -110,6 +110,33 @@ def build_deliverable_zip(bundle, mode: str = "standard") -> bytes:
             zf.writestr("evidence/evidence_table.json", evidence_json)
             manifest_entries.append({"path": "evidence/evidence_table.json", "type": "evidence"})
 
+        # reproduce/ (jamovi Syntax Mode R/Python scripts in full mode)
+        if mode == "full" and bundle.analysis_cards:
+            try:
+                from types import SimpleNamespace
+                from src.output.code_exporter import generate_reproducible_code
+
+                first_card = bundle.analysis_cards[0]
+                if isinstance(first_card, dict):
+                    m_id = first_card.get("method_id") or first_card.get("method") or "descriptive"
+                    vars_dict = first_card.get("variables") or {}
+                else:
+                    m_id = getattr(first_card, "method_id", "descriptive")
+                    vars_dict = getattr(first_card, "variables", {}) or {}
+                pseudo_plan = SimpleNamespace(
+                    test_type=m_id,
+                    dependent_vars=list(vars_dict.get("dependent", []) or []),
+                    independent_vars=list(vars_dict.get("independent", []) or []),
+                    covariates=list(vars_dict.get("covariates", []) or []),
+                )
+                code_bundle = generate_reproducible_code(pseudo_plan)
+                zf.writestr("reproduce/analysis.R", code_bundle["r"])
+                zf.writestr("reproduce/analysis.py", code_bundle["python"])
+                manifest_entries.append({"path": "reproduce/analysis.R", "type": "reproducible_code", "format": "r"})
+                manifest_entries.append({"path": "reproduce/analysis.py", "type": "reproducible_code", "format": "python"})
+            except Exception:
+                warnings.append("可复现代码脚本未生成，其余交付件不受影响。")
+
         # figures/
         if bundle.figures:
             for i, fig in enumerate(bundle.figures):
