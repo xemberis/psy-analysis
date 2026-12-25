@@ -9,7 +9,8 @@
 import logging
 import numpy as np
 import pandas as pd
-from typing import List
+from scipy import stats as sp_stats
+from typing import List, Optional
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -38,8 +39,26 @@ class HLMResult:
     n_total: int = 0
     avg_cluster_size: float = 0.0
     formula: str = ""
+    group_var: str = ""
+    aic: Optional[float] = None
+    bic: Optional[float] = None
     warning: str = ""
     is_mixedlm: bool = True  # True=MixedLM, False=近似方法
+
+
+def _patsy_col(name: str) -> str:
+    """将列名安全包裹为 patsy Q(...) 引用，兼容中文、空格与特殊符号。"""
+    return f"Q({name!r})"
+
+
+def _clean_param_name(raw: str) -> str:
+    """将 patsy Q('col') 参数名还原为可读列名。"""
+    text = str(raw)
+    if text.startswith("Q(") and text.endswith(")"):
+        inner = text[2:-1].strip()
+        if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ("'", '"'):
+            return inner[1:-1]
+    return text
 
 
 def run_hlm(
@@ -94,7 +113,8 @@ def _run_mixedlm(
     """使用 statsmodels MixedLM 拟合两水平随机截距模型"""
     import warnings
 
-    formula = f"{dv} ~ {' + '.join(fixed_effects)}"
+    display_formula = f"{dv} ~ {' + '.join(fixed_effects)}"
+    patsy_formula = f"{_patsy_col(dv)} ~ {' + '.join(_patsy_col(c) for c in fixed_effects)}"
     warning = ""
 
     try:
@@ -103,39 +123,70 @@ def _run_mixedlm(
             warnings.simplefilter("ignore", FutureWarning)
 
             model = MixedLM.from_formula(
-                formula, groups=group_col, data=df,
+                patsy_formula, groups=group_col, data=df,
                 re_formula="1",
             )
             result = model.fit(method=["lbfgs", "powell"], maxiter=200)
 
-        # 固定效应
+        # 固定效应（按 fe_params 索引对齐，排除 pvalues 末尾的随机效应方差项）
+        fe_index = result.fe_params.index
+        fe_vals = result.fe_params.values
+        bse_vals = result.bse_fe.reindex(fe_index).values
+        p_vals = result.pvalues.reindex(fe_index).values
+        z_vals = np.divide(
+            fe_vals, bse_vals,
+            out=np.full_like(fe_vals, np.nan, dtype=float),
+            where=bse_vals > 0,
+        )
         fe_table = pd.DataFrame({
-            "参数": result.fe_params.index.tolist(),
-            "系数": result.fe_params.values.round(4),
-            "标准误": result.bse_fe.round(4),
-            "z值": (result.fe_params / result.bse_fe).round(3),
-            "p值": result.pvalues.round(4),
+            "参数": [_clean_param_name(k) for k in fe_index],
+            "系数": np.round(fe_vals, 4),
+            "标准误": np.round(bse_vals, 4),
+            "z值": np.round(z_vals, 3),
+            "p值": np.round(p_vals, 4),
         }).reset_index(drop=True)
 
         # 随机效应方差
-        random_effect_var = result.cov_re.iloc[0, 0] if hasattr(result.cov_re, 'iloc') else float(result.cov_re.values[0])
+        random_effect_var = (
+            float(result.cov_re.iloc[0, 0])
+            if hasattr(result.cov_re, "iloc")
+            else float(np.asarray(result.cov_re).flat[0])
+        )
+
+        # 随机截距明细：statsmodels MixedLMResults.random_effects 是 dict[group_key, pd.Series]
+        re_rows = []
+        re_map = result.random_effects if isinstance(result.random_effects, dict) else {}
+        for grp_key, grp_val in list(re_map.items())[:20]:
+            if hasattr(grp_val, "iloc"):
+                intercept_val = float(grp_val.iloc[0])
+            elif isinstance(grp_val, np.ndarray):
+                intercept_val = float(grp_val.flat[0])
+            else:
+                intercept_val = float(grp_val)
+            re_rows.append({"组别": grp_key, "随机截距": round(intercept_val, 3)})
+        re_df = pd.DataFrame(re_rows)
+
+        raw_aic = getattr(result, "aic", np.nan)
+        raw_bic = getattr(result, "bic", np.nan)
+        aic_val = round(float(raw_aic), 2) if raw_aic is not None and np.isfinite(raw_aic) else None
+        bic_val = round(float(raw_bic), 2) if raw_bic is not None and np.isfinite(raw_bic) else None
 
         return HLMResult(
-            converged=result.converged,
+            converged=bool(result.converged),
             log_likelihood=round(float(result.llf), 2),
             icc=round(icc, 3),
             design_effect=round(design_effect, 3),
             fixed_effects=fe_table,
-            random_effects=pd.DataFrame({
-                "组别": df[group_col].unique()[:20],  # 最多显示20组
-                "随机截距": np.round(result.random_effects.values.flatten()[:20], 3),
-            }),
+            random_effects=re_df,
             random_effect_var=round(float(random_effect_var), 4),
             residual_var=round(float(result.scale), 4),
             n_groups=n_groups,
             n_total=n_total,
             avg_cluster_size=round(avg_cluster_size, 2),
-            formula=formula,
+            formula=display_formula,
+            group_var=group_col,
+            aic=aic_val,
+            bic=bic_val,
             warning=warning,
             is_mixedlm=True,
         )
@@ -187,9 +238,9 @@ def _run_ols_approximation(
             "系数": result.params.values.round(4),
             "标准误†": bse.values.round(4),
             "t值†": (result.params / bse).round(3),
-            "p值†": (2 * (1 - sm.stats.t.sf(
-                np.abs(result.params / bse), n_total - len(predictors) - 1
-            ))).round(4),
+            "p值†": (2 * sp_stats.t.sf(
+                np.abs(result.params / bse), max(1, n_total - len(predictors) - 1)
+            )).round(4),
         }).reset_index(drop=True)
 
         return HLMResult(
@@ -205,10 +256,11 @@ def _run_ols_approximation(
             n_total=n_total,
             avg_cluster_size=round(avg_cluster_size, 2),
             formula=f"{dv} ~ {' + '.join(fixed_effects)}",
+            group_var=group_col,
             warning=warning or (
                 "⚠ 此为OLS近似方法（非严格HLM）。标准误使用设计效应校正。"
                 "正式研究请使用 MixedLM 或专用多层建模软件。"
-                "\n† 标准误和显著性指标已使用设计效应（DEFF={design_effect:.2f}）进行校正。"
+                f"\n† 标准误和显著性指标已使用设计效应（DEFF={design_effect:.2f}）进行校正。"
             ),
             is_mixedlm=False,
         )
@@ -222,6 +274,7 @@ def _run_ols_approximation(
             n_total=n_total,
             avg_cluster_size=round(avg_cluster_size, 2),
             formula=f"{dv} ~ {' + '.join(fixed_effects)}",
+            group_var=group_col,
             warning=f"HLM和OLS近似均失败（{e}）。仅报告ICC={icc:.3f}和设计效应={design_effect:.3f}作为参考。",
             is_mixedlm=False,
         )
@@ -241,11 +294,11 @@ def _compute_icc(df: pd.DataFrame, dv: str, group_col: str) -> float:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             model = MixedLM.from_formula(
-                f"{dv} ~ 1", groups=group_col, data=df,
+                f"{_patsy_col(dv)} ~ 1", groups=group_col, data=df,
                 re_formula="1",
             )
             result = model.fit(method=["lbfgs", "powell"], maxiter=200)
-        var_between = float(result.cov_re.values[0]) if hasattr(result.cov_re, 'values') else float(result.cov_re.iloc[0, 0])
+        var_between = float(result.cov_re.iloc[0, 0]) if hasattr(result.cov_re, "iloc") else float(np.asarray(result.cov_re).flat[0])
         var_within = float(result.scale)
         return var_between / (var_between + var_within) if (var_between + var_within) > 0 else 0.0
     except Exception as exc:

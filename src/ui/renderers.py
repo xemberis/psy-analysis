@@ -1,5 +1,6 @@
 """Streamlit 渲染辅助函数 — 结果表、图表、导出"""
 import logging
+import math
 import streamlit as st
 import pandas as pd
 
@@ -13,6 +14,14 @@ from src.analysis.correlation import CorrResult
 from src.analysis.chi_square import ChiSquareResult
 from src.analysis.reliability import ReliabilityResult
 from src.analysis.cfa import CFAResult
+from src.analysis.sem import SEMResult
+from src.analysis.hlm import HLMResult
+from src.analysis.thresholds import (
+    CFA as _TH_CFA,
+    RMSEA as _TH_RMSEA,
+    SRMR as _TH_SRMR,
+    TLI as _TH_TLI,
+)
 from src.analysis.validity import ValidityResult
 from src.questionnaire.ai_content_review import AIItemReviewResult
 from src.visualization.charts import build_result_charts
@@ -304,6 +313,12 @@ def render_result_table(result):
     elif isinstance(result, CFAResult):
         _render_cfa(result)
 
+    elif isinstance(result, SEMResult):
+        _render_sem(result)
+
+    elif isinstance(result, HLMResult):
+        _render_hlm(result)
+
     elif isinstance(result, ValidityResult):
         _render_validity(result)
 
@@ -371,23 +386,38 @@ def _render_cfa(r: CFAResult):
             st.dataframe(r.loadings, width="stretch")
         return
 
-    # 拟合指标卡片
+    # 拟合指标卡片（阈值统一引自 src.analysis.thresholds 单源）
     fit_cols = st.columns(4)
-    fit_cols[0].metric("CFI", f"{r.cfi:.3f}",
-                       delta="≥.95 良好" if r.cfi >= 0.95 else ("≥.90 可接受" if r.cfi >= 0.90 else "偏低"))
-    fit_cols[1].metric("TLI", f"{r.tli:.3f}",
-                       delta="≥.95 良好" if r.tli >= 0.95 else ("≥.90 可接受" if r.tli >= 0.90 else "偏低"))
-    fit_cols[2].metric("RMSEA", f"{r.rmsea:.3f}",
-                       delta="≤.05 良好" if r.rmsea <= 0.05 else ("≤.08 可接受" if r.rmsea <= 0.08 else "偏高"),
-                       delta_color="inverse")
-    fit_cols[3].metric("SRMR", f"{r.srmr:.3f}",
-                       delta="≤.05 良好" if r.srmr <= 0.05 else ("≤.08 可接受" if r.srmr <= 0.08 else "偏高"),
-                       delta_color="inverse")
+    fit_cols[0].metric(
+        "CFI", f"{r.cfi:.3f}",
+        delta="≥.95 良好" if r.cfi >= _TH_CFA.good else ("≥.90 可接受" if r.cfi >= _TH_CFA.acceptable else "偏低"),
+    )
+    fit_cols[1].metric(
+        "TLI", f"{r.tli:.3f}",
+        delta="≥.95 良好" if r.tli >= _TH_TLI.good else ("≥.90 可接受" if r.tli >= _TH_TLI.acceptable else "偏低"),
+    )
+    fit_cols[2].metric(
+        "RMSEA", f"{r.rmsea:.3f}",
+        delta="≤.05 良好" if r.rmsea <= _TH_RMSEA.good else ("≤.08 可接受" if r.rmsea <= _TH_RMSEA.acceptable else "偏高"),
+        delta_color="inverse",
+    )
+    if r.srmr is not None and math.isfinite(float(r.srmr)):
+        srmr_cut = f"{_TH_SRMR.good:.2f}".lstrip("0")
+        fit_cols[3].metric(
+            "SRMR", f"{r.srmr:.3f}",
+            delta=f"≤{srmr_cut} 良好" if r.srmr <= _TH_SRMR.good else "偏高",
+            delta_color="inverse",
+        )
+    else:
+        fit_cols[3].metric("SRMR", "—", delta="不可用", delta_color="off")
 
-    sub_cols = st.columns(3)
+    has_rmsea_ci = (r.rmsea_ci_upper > 0 or r.rmsea_ci_lower > 0)
+    sub_cols = st.columns(4 if has_rmsea_ci else 3)
     sub_cols[0].metric("χ²", f"{r.chi2:.3f}")
     sub_cols[1].metric("df", str(r.chi2_df))
     sub_cols[2].metric("p", f"{r.chi2_p:.4f}")
+    if has_rmsea_ci:
+        sub_cols[3].metric("RMSEA 90% CI", f"[{r.rmsea_ci_lower:.3f}, {r.rmsea_ci_upper:.3f}]")
 
     if r.fit_summary_zh:
         if r.fit_good:
@@ -442,6 +472,89 @@ def _render_cfa(r: CFAResult):
     if r.warnings:
         for w in r.warnings:
             st.warning(w)
+
+
+def _render_sem(r: SEMResult):
+    """渲染 SEM：拟合指标（含 SRMR / RMSEA 90% CI）+ 路径系数（B/β）+ 载荷 + R² + 间接效应 CI"""
+    fit = r.fit_indices or {}
+    if fit:
+        cols = st.columns(4)
+        cfi = fit.get("CFI")
+        tli = fit.get("TLI")
+        rmsea = fit.get("RMSEA")
+        srmr = fit.get("SRMR")
+        cols[0].metric("CFI", f"{cfi:.3f}" if cfi is not None else "—")
+        cols[1].metric("TLI", f"{tli:.3f}" if tli is not None else "—")
+        cols[2].metric("RMSEA", f"{rmsea:.3f}" if rmsea is not None else "—")
+        cols[3].metric("SRMR", f"{srmr:.3f}" if srmr is not None else "—")
+
+        chi2 = fit.get("chi2")
+        dof = fit.get("DoF")
+        ci_lo = fit.get("RMSEA 90% CI (LB)")
+        ci_hi = fit.get("RMSEA 90% CI (UB)")
+        sub_cols = st.columns(4)
+        sub_cols[0].metric("χ²", f"{chi2:.3f}" if chi2 is not None else "—")
+        sub_cols[1].metric("df", str(dof) if dof is not None else "—")
+        sub_cols[2].metric("χ²/df", f"{fit['chi2/df']:.3f}" if "chi2/df" in fit else "—")
+        sub_cols[3].metric(
+            "RMSEA 90% CI",
+            f"[{ci_lo:.3f}, {ci_hi:.3f}]" if (ci_lo is not None and ci_hi is not None) else "—",
+        )
+
+    if r.fit_summary:
+        if r.fit_good:
+            st.success(r.fit_summary)
+        elif r.fit_acceptable:
+            st.info(r.fit_summary)
+        else:
+            st.warning(r.fit_summary)
+
+    if r.path_coefficients is not None and not r.path_coefficients.empty:
+        st.caption("**结构路径系数（B / 标准化 β）：**")
+        st.dataframe(r.path_coefficients.astype("string").fillna(""), width="stretch", hide_index=True)
+
+    if r.indirect_effects is not None and not r.indirect_effects.empty:
+        st.caption("**间接效应与 Bootstrap 95% 置信区间：**")
+        st.dataframe(r.indirect_effects.astype("string").fillna(""), width="stretch", hide_index=True)
+
+    if r.r_squared:
+        r2_df = pd.DataFrame([{"内生潜变量": k, "R²": v} for k, v in r.r_squared.items()])
+        st.caption("**内生潜变量解释率（R²）：**")
+        st.dataframe(r2_df, width="stretch", hide_index=True)
+
+    if r.loadings is not None and not r.loadings.empty:
+        with st.expander("测量模型因子载荷"):
+            st.dataframe(r.loadings.astype("string").fillna(""), width="stretch", hide_index=True)
+
+    for w in r.warnings:
+        st.warning(w)
+
+
+def _render_hlm(r: HLMResult):
+    """渲染 HLM：ICC / DEFF / 组结构 + 固定效应表 + 随机效应方差与明细"""
+    cols = st.columns(4)
+    cols[0].metric("组数 / 总样本", f"{r.n_groups} / {r.n_total}")
+    cols[1].metric("ICC(1)", f"{r.icc:.3f}")
+    cols[2].metric("设计效应 DEFF", f"{r.design_effect:.2f}")
+    cols[3].metric("收敛状态", "已收敛" if r.converged else "未收敛")
+
+    if not r.is_mixedlm:
+        st.warning("当前结果为 OLS 近似估计（非严格 MixedLM），请结合警告审慎解读。")
+
+    if r.fixed_effects is not None and not r.fixed_effects.empty:
+        st.caption("**固定效应估计：**")
+        st.dataframe(r.fixed_effects, width="stretch", hide_index=True)
+
+    var_cols = st.columns(2)
+    var_cols[0].metric("组间方差 (τ₀₀)", f"{r.random_effect_var:.4f}")
+    var_cols[1].metric("组内残差方差 (σ²)", f"{r.residual_var:.4f}")
+
+    if r.random_effects is not None and not r.random_effects.empty:
+        with st.expander("各组随机截距估计（前 20 组）"):
+            st.dataframe(r.random_effects, width="stretch", hide_index=True)
+
+    if r.warning:
+        st.warning(r.warning)
 
 
 def _htmt_color(val):

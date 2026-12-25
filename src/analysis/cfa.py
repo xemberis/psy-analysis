@@ -4,8 +4,10 @@
 若 semopy 不可用，降级为基于 factor_analyzer 的简化固定载荷分析。
 """
 
+import math
 import pandas as pd
 import numpy as np
+from scipy import optimize as sp_optimize, stats as sp_stats
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Tuple
 
@@ -72,32 +74,110 @@ class CFAResult:
 # 超出该容差才算"数值越界"。
 FIT_RANGE_TOLERANCE = 1e-3
 
-# s1007-37 双源归一：三键以 thresholds.py 单源为准（数值与原本地逐位一致，零语义变更）。
-# srmr 留本地：good 档双源数值冲突（本地 0.05 vs thresholds.py SRMR 0.08）待主班裁以谁为准；
-# 裁决②键面已定谳（s930-17：semopy calc_stats 无 SRMR 键，生产 :130 恒 0.0 占位）。
-from src.analysis.thresholds import CFA as _TH_CFA, RMSEA as _TH_RMSEA, TLI as _TH_TLI  # noqa: E402
+# 统一四键以 thresholds.py 单源为准（Hu & Bentler 1999: SRMR ≤ .08）。
+from src.analysis.thresholds import (  # noqa: E402
+    CFA as _TH_CFA,
+    RMSEA as _TH_RMSEA,
+    SRMR as _TH_SRMR,
+    TLI as _TH_TLI,
+)
 
 FIT_THRESHOLDS = {
     "cfi": {"good": _TH_CFA.good, "acceptable": _TH_CFA.acceptable},
     "tli": {"good": _TH_TLI.good, "acceptable": _TH_TLI.acceptable},
     "rmsea": {"good": _TH_RMSEA.good, "acceptable": _TH_RMSEA.acceptable},
-    "srmr": {"good": 0.05, "acceptable": 0.08},
+    "srmr": {"good": _TH_SRMR.good, "acceptable": _TH_SRMR.acceptable},
 }
 
 # fit_measure 名称映射到 semopy 返回的字段
 SEMOPY_FIT_MAP = {
     "chi2": "chi2",
     "chi2_df": "DoF",
-    "chi2_p": "p-value",
+    "chi2_p": "chi2 p-value",
     "cfi": "CFI",
     "tli": "TLI",
     "rmsea": "RMSEA",
-    "rmsea_ci_lower": "RMSEA 90% CI (LB)",
-    "rmsea_ci_upper": "RMSEA 90% CI (UB)",
-    "srmr": "SRMR",
     "aic": "AIC",
     "bic": "BIC",
 }
+
+
+def compute_srmr(model) -> Optional[float]:
+    """基于已拟合 semopy.Model 的样本协方差 S 与模型隐含协方差 Σ̂ 精确计算 Bentler SRMR。
+
+    公式：SRMR = sqrt(mean(((S_ij - Σ̂_ij) / sqrt(S_ii * S_jj))^2))，取含对角线的下三角。
+    与 R lavaan ``srmr_bentler`` 定义一致。异常或非法矩阵返回 None，绝不伪造 0.0。
+    """
+    try:
+        mx_cov = getattr(model, "mx_cov", None)
+        if mx_cov is None:
+            return None
+        s_mat = np.asarray(mx_cov, dtype=float)
+        sigma_out = model.calc_sigma()
+        sigma = np.asarray(sigma_out[0] if isinstance(sigma_out, tuple) else sigma_out, dtype=float)
+        if s_mat.ndim != 2 or sigma.shape != s_mat.shape or s_mat.shape[0] == 0:
+            return None
+        diag = np.diag(s_mat)
+        if not (np.all(np.isfinite(s_mat)) and np.all(np.isfinite(sigma)) and np.all(diag > 0)):
+            return None
+        d_inv = 1.0 / np.sqrt(diag)
+        std_resid = (s_mat - sigma) * np.outer(d_inv, d_inv)
+        tril_idx = np.tril_indices(s_mat.shape[0])
+        val = float(np.sqrt(np.mean(std_resid[tril_idx] ** 2)))
+        return val if math.isfinite(val) else None
+    except Exception:
+        return None
+
+
+def compute_rmsea_ci(
+    chi2: float,
+    dof: int,
+    n_obs: int,
+    confidence: float = 0.90,
+) -> Tuple[float, float]:
+    """基于非中心卡方分布精确反求 RMSEA 置信区间（默认 90% CI，Browne & Cudeck 1993）。
+
+    分母采用 ``dof * (n_obs - 1)``，与 semopy ``calc_rmsea`` 保持同一口径。
+    """
+    if (
+        dof is None or n_obs is None
+        or dof <= 0 or n_obs <= 1
+        or not (math.isfinite(chi2) and chi2 >= 0)
+        or not (0.0 < confidence < 1.0)
+    ):
+        return (0.0, 0.0)
+
+    alpha = (1.0 - confidence) / 2.0
+    denom = float(dof) * float(n_obs - 1)
+
+    def _solve_ncp(target_cdf: float) -> float:
+        # P(ncx2(dof, lam) <= chi2) 随 lam 严格单调递减
+        if sp_stats.ncx2.cdf(chi2, dof, 0.0) <= target_cdf:
+            return 0.0
+        hi = max(1.0, float(chi2))
+        while sp_stats.ncx2.cdf(chi2, dof, hi) > target_cdf and hi < 1e7:
+            hi *= 2.0
+        if sp_stats.ncx2.cdf(chi2, dof, hi) > target_cdf:
+            return hi
+        return float(
+            sp_optimize.brentq(
+                lambda lam: sp_stats.ncx2.cdf(chi2, dof, lam) - target_cdf,
+                0.0,
+                hi,
+                maxiter=200,
+            )
+        )
+
+    try:
+        ncp_lo = _solve_ncp(1.0 - alpha)
+        ncp_hi = _solve_ncp(alpha)
+        lo = math.sqrt(max(0.0, ncp_lo) / denom)
+        hi = math.sqrt(max(0.0, ncp_hi) / denom)
+        if lo > hi:
+            lo, hi = hi, lo
+        return (lo, hi)
+    except Exception:
+        return (0.0, 0.0)
 
 
 def _build_model_syntax(items: List[str], factors: Dict[str, List[str]]) -> str:
@@ -120,37 +200,54 @@ def _build_model_syntax(items: List[str], factors: Dict[str, List[str]]) -> str:
     return "\n".join(lines)
 
 
-def _assess_fit(result_cfa) -> Tuple[bool, bool, str]:
+def _assess_fit(result_cfa, *, srmr_value: Optional[float] = None) -> Tuple[bool, bool, str]:
     """评估模型拟合优劣
 
-    v8.7 修复（P16 取证，2026-09-25）：入参是 semopy.calc_stats 的 DataFrame，
-    pandas 3.x 下 getattr(stats, 'CFI') 取到的是 Series，随后的 >= 与 all([...])
-    会抛 "truth value of a Series is ambiguous" —— 该异常被拟合链的 except 吞掉，
-    结果是 is_fallback=True、指标全 0（看着像"拟合不佳"，实为"根本没评估"）。
-    这里统一取标量，并对越界指标（CFI>1 等）显式告警。
+    统一取标量，对越界指标（CFI>1 等）显式告警；当 SRMR 缺失或为 NaN 时，
+    绝不将其当成 0.0 判为良好（消除假达标）。
     """
     cfi = _stat_scalar(getattr(result_cfa, 'CFI', 0), 0.0)
     tli = _stat_scalar(getattr(result_cfa, 'TLI', 0), 0.0)
     rmsea = _stat_scalar(getattr(result_cfa, 'RMSEA', 0), 0.0)
-    srmr = _stat_scalar(getattr(result_cfa, 'SRMR', 0), 0.0)
+
+    if srmr_value is not None:
+        srmr_available = math.isfinite(float(srmr_value))
+        srmr = float(srmr_value) if srmr_available else float("nan")
+    else:
+        raw_srmr = getattr(result_cfa, 'SRMR', None)
+        if raw_srmr is None:
+            srmr_available = False
+            srmr = float("nan")
+        else:
+            srmr = _stat_scalar(raw_srmr, float("nan"))
+            srmr_available = math.isfinite(srmr)
+
+    srmr_good_cut = FIT_THRESHOLDS["srmr"]["good"]
+    srmr_acc_cut = FIT_THRESHOLDS["srmr"]["acceptable"]
 
     good_cfi = cfi >= FIT_THRESHOLDS["cfi"]["good"]
     good_tli = tli >= FIT_THRESHOLDS["tli"]["good"]
     good_rmsea = rmsea <= FIT_THRESHOLDS["rmsea"]["good"]
-    good_srmr = srmr <= FIT_THRESHOLDS["srmr"]["good"]
+    good_srmr = (srmr <= srmr_good_cut) if srmr_available else False
 
     acc_cfi = cfi >= FIT_THRESHOLDS["cfi"]["acceptable"]
     acc_tli = tli >= FIT_THRESHOLDS["tli"]["acceptable"]
     acc_rmsea = rmsea <= FIT_THRESHOLDS["rmsea"]["acceptable"]
-    acc_srmr = srmr <= FIT_THRESHOLDS["srmr"]["acceptable"]
+    acc_srmr = (srmr <= srmr_acc_cut) if srmr_available else True
 
     is_good = all([good_cfi, good_tli, good_rmsea, good_srmr])
     is_acceptable = all([acc_cfi, acc_tli, acc_rmsea, acc_srmr])
 
+    srmr_good_label = f"{srmr_good_cut:.2f}".lstrip("0")
+    srmr_acc_label = f"{srmr_acc_cut:.2f}".lstrip("0")
+
     if is_good:
-        summary = "模型拟合良好（CFI ≥ .95, TLI ≥ .95, RMSEA ≤ .05, SRMR ≤ .05）。"
+        summary = f"模型拟合良好（CFI ≥ .95, TLI ≥ .95, RMSEA ≤ .05, SRMR ≤ {srmr_good_label}）。"
     elif is_acceptable:
-        summary = "模型拟合可接受（CFI ≥ .90, TLI ≥ .90, RMSEA ≤ .08, SRMR ≤ .08）。"
+        if srmr_available:
+            summary = f"模型拟合可接受（CFI ≥ .90, TLI ≥ .90, RMSEA ≤ .08, SRMR ≤ {srmr_acc_label}）。"
+        else:
+            summary = "模型拟合可接受（CFI ≥ .90, TLI ≥ .90, RMSEA ≤ .08；注：SRMR 不可用，拟合判读基于 CFI/TLI/RMSEA）。"
     else:
         summary = "模型拟合不理想。"
         issues = []
@@ -160,9 +257,11 @@ def _assess_fit(result_cfa) -> Tuple[bool, bool, str]:
             issues.append(f"TLI={tli:.3f}低于.90")
         if not acc_rmsea:
             issues.append(f"RMSEA={rmsea:.3f}高于.08")
-        if not acc_srmr:
-            issues.append(f"SRMR={srmr:.3f}高于.08")
+        if srmr_available and not acc_srmr:
+            issues.append(f"SRMR={srmr:.3f}高于{srmr_acc_label}")
         summary += " 问题指标：" + "；".join(issues) + "。建议检查模型设定或考虑修正指数（MI）调整模型。"
+        if not srmr_available:
+            summary += "（注：SRMR 不可用，未纳入拟合判读）"
 
     # v8.7（P16）：越界指标显式提示——CFI/TLI 超出 [0,1] 或 RMSEA 为负时，
     # "拟合良好"的字面结论不可采信（多与估计量、样本量或模型识别有关）。
@@ -346,20 +445,42 @@ def confirmatory_factor_analysis(
         # 映射拟合指标（v8.7：pandas 3.x 下 stats.get 可能返回 Series，
         # float(Series) 抛 TypeError 被静默吞成 0.0 —— 统一走 _stat_scalar 并留痕）
         coerced = 0
+        raw_chi2 = 0.0
+        raw_dof = 0
         for py_attr, stat_key in SEMOPY_FIT_MAP.items():
-            raw = stats.get(stat_key, 0)
+            raw = stats.get(stat_key, None)
+            if raw is None and stat_key == "chi2 p-value":
+                raw = stats.get("p-value", None)
             val = _stat_scalar(raw, 0.0)
             if raw is None or (hasattr(raw, 'iloc') and getattr(raw, 'size', 0) > 1):
                 coerced += 1
-            setattr(result, py_attr, round(val, 3))
+            if py_attr == "chi2":
+                raw_chi2 = val
+            elif py_attr == "chi2_df":
+                raw_dof = int(round(val))
+            setattr(result, py_attr, int(round(val)) if py_attr == "chi2_df" else round(val, 3))
         if coerced:
             result.warnings.append(
                 f"⚠ {coerced} 项拟合指标在 semopy 输出中不是标量（多半是 pandas 版本差异），"
                 "已取首个可用值；请核对 pandas/semopy 版本组合"
             )
 
-        # 评估拟合
-        result.fit_acceptable, result.fit_good, result.fit_summary_zh = _assess_fit(stats)
+        # 精确自算 Bentler SRMR 与 RMSEA 90% CI（semopy calc_stats 不提供）
+        srmr_real = compute_srmr(model)
+        if srmr_real is not None:
+            result.srmr = round(srmr_real, 3)
+        else:
+            result.srmr = float("nan")
+            result.warnings.append("⚠ 无法从模型协方差矩阵计算 SRMR，拟合判读不依赖 SRMR。")
+
+        rmsea_lo, rmsea_hi = compute_rmsea_ci(raw_chi2, raw_dof, result.n_obs, confidence=0.90)
+        result.rmsea_ci_lower = round(rmsea_lo, 3)
+        result.rmsea_ci_upper = round(rmsea_hi, 3)
+
+        # 评估拟合（传入真实 SRMR，杜绝假 0.0 达标）
+        result.fit_acceptable, result.fit_good, result.fit_summary_zh = _assess_fit(
+            stats, srmr_value=srmr_real
+        )
 
         # 提取标准化因子载荷
         # v8.7 修复（P16 取证，2026-09-25）：

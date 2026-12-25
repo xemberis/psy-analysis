@@ -1217,7 +1217,7 @@ def _build_cfa(card: AnalysisResultCard, output: dict):
     if fit_indices is None:
         # Try extracting individual attributes
         fit_indices = {}
-        for key in ("chi2", "df", "p", "CFI", "TLI", "RMSEA", "SRMR",
+        for key in ("chi2", "df", "chi2_df", "p", "chi2_p", "CFI", "TLI", "RMSEA", "SRMR",
                     "cfi", "tli", "rmsea", "srmr", "p_value"):
             val = getattr(result, key, None)
             if val is not None:
@@ -1229,8 +1229,8 @@ def _build_cfa(card: AnalysisResultCard, output: dict):
 
     if isinstance(fit_indices, dict):
         chi2 = fit_indices.get("chi2", fit_indices.get("chi_square"))
-        df = fit_indices.get("df")
-        p_val = fit_indices.get("p", fit_indices.get("p_value"))
+        df = fit_indices.get("df", fit_indices.get("chi2_df"))
+        p_val = fit_indices.get("p", fit_indices.get("p_value", fit_indices.get("chi2_p")))
         cfi = fit_indices.get("CFI", fit_indices.get("cfi"))
         tli = fit_indices.get("TLI", fit_indices.get("tli"))
         rmsea = fit_indices.get("RMSEA", fit_indices.get("rmsea"))
@@ -1254,10 +1254,9 @@ def _build_cfa(card: AnalysisResultCard, output: dict):
     if rmsea is not None:
         parts.append(f"RMSEA = {rmsea:.3f}")
         card.effect_sizes.append({"name": "RMSEA", "value": float(rmsea)})
-    if srmr is not None:
+    if isinstance(srmr, Real) and isfinite(float(srmr)):
         if srmr == 0:
             # s1025-01 案A占位注记（s-srm-naming.md·D1025-nod#10选案）：
-            # semopy 无 SRMR 键时上游 cfa.py 恒回退 0.0（s930-17 定谳），
             # 显式标注占位身份，不冒充"完美拟合"实测；真实非零值原样展示。
             parts.append(f"SRMR = {srmr:.3f}（占位值：semopy 未提供 SRMR，不参与拟合判读）")
         else:
@@ -1286,12 +1285,16 @@ def _build_sem(card: AnalysisResultCard, output: dict):
         card.warnings.append("结构方程模型未产生结果")
         return
 
-    fit_indices = getattr(result, "fit_indices", None) or getattr(result, "fit", None)
-    path_coefficients = getattr(result, "path_coefficients", None) or getattr(result, "paths", None)
+    fit_indices = getattr(result, "fit_indices", None)
+    if fit_indices is None:
+        fit_indices = getattr(result, "fit", None)
+    path_coefficients = getattr(result, "path_coefficients", None)
+    if path_coefficients is None:
+        path_coefficients = getattr(result, "paths", None)
 
     if fit_indices is None:
         fit_indices = {}
-        for key in ("chi2", "df", "p", "CFI", "TLI", "RMSEA", "SRMR",
+        for key in ("chi2", "df", "DoF", "p", "chi2 p-value", "CFI", "TLI", "RMSEA", "SRMR",
                     "cfi", "tli", "rmsea", "srmr", "p_value"):
             val = getattr(result, key, None)
             if val is not None:
@@ -1302,8 +1305,8 @@ def _build_sem(card: AnalysisResultCard, output: dict):
 
     if isinstance(fit_indices, dict) and fit_indices:
         chi2 = fit_indices.get("chi2", fit_indices.get("chi_square"))
-        df = fit_indices.get("df")
-        p_val = fit_indices.get("p", fit_indices.get("p_value"))
+        df = fit_indices.get("df", fit_indices.get("DoF"))
+        p_val = fit_indices.get("p", fit_indices.get("p_value", fit_indices.get("chi2 p-value")))
         cfi = fit_indices.get("CFI", fit_indices.get("cfi"))
         tli = fit_indices.get("TLI", fit_indices.get("tli"))
         rmsea = fit_indices.get("RMSEA", fit_indices.get("rmsea"))
@@ -1324,7 +1327,7 @@ def _build_sem(card: AnalysisResultCard, output: dict):
         if rmsea is not None:
             fit_parts.append(f"RMSEA = {rmsea:.3f}")
             card.effect_sizes.append({"name": "RMSEA", "value": float(rmsea)})
-        if srmr is not None:
+        if isinstance(srmr, Real) and isfinite(float(srmr)):
             if srmr == 0:
                 # s1025-01 案A占位注记（同 CFA 卡）：占位 0.0 显式身份标注
                 fit_parts.append(f"SRMR = {srmr:.3f}（占位值：semopy 未提供 SRMR，不参与拟合判读）")
@@ -1346,18 +1349,39 @@ def _build_sem(card: AnalysisResultCard, output: dict):
     else:
         card.warnings.append("结构方程模型缺少拟合指标")
 
-    # Path coefficients
-    if path_coefficients and hasattr(path_coefficients, '__iter__'):
+    # Path coefficients (support both pd.DataFrame from SEMResult and legacy list[dict])
+    if path_coefficients is not None:
         path_parts = []
-        for path in path_coefficients:
-            if isinstance(path, dict):
-                from_var = path.get("from", path.get("predictor", "?"))
-                to_var = path.get("to", path.get("outcome", "?"))
-                beta = path.get("beta", path.get("estimate", path.get("coef")))
-                p = path.get("p", path.get("p_value"))
-                if beta is not None:
-                    p_str = f"p = {p:.3f}" if p is not None else ""
-                    path_parts.append(f"{from_var} → {to_var}: β = {beta:.3f}" + (f", {p_str}" if p_str else ""))
+        if isinstance(path_coefficients, pd.DataFrame):
+            if not path_coefficients.empty:
+                for _, row in path_coefficients.iterrows():
+                    from_var = row.get("自变量", row.get("from", row.get("predictor", "?")))
+                    to_var = row.get("因变量", row.get("to", row.get("outcome", "?")))
+                    beta_raw = row.get("β", row.get("beta", None))
+                    if beta_raw is None or (isinstance(beta_raw, str) and beta_raw.strip() == "-"):
+                        beta_raw = row.get("B", row.get("estimate", row.get("coef")))
+                    p = row.get("p", row.get("p_value"))
+                    try:
+                        beta_val = float(beta_raw)
+                    except (ValueError, TypeError):
+                        beta_val = None
+                    if beta_val is not None:
+                        try:
+                            p_num = float(p) if p is not None else None
+                        except (ValueError, TypeError):
+                            p_num = None
+                        p_str = f"p = {p_num:.3f}" if p_num is not None else ""
+                        path_parts.append(f"{from_var} → {to_var}: β = {beta_val:.3f}" + (f", {p_str}" if p_str else ""))
+        elif hasattr(path_coefficients, '__iter__'):
+            for path in path_coefficients:
+                if isinstance(path, dict):
+                    from_var = path.get("from", path.get("predictor", "?"))
+                    to_var = path.get("to", path.get("outcome", "?"))
+                    beta = path.get("beta", path.get("estimate", path.get("coef")))
+                    p = path.get("p", path.get("p_value"))
+                    if beta is not None:
+                        p_str = f"p = {p:.3f}" if p is not None else ""
+                        path_parts.append(f"{from_var} → {to_var}: β = {beta:.3f}" + (f", {p_str}" if p_str else ""))
         if path_parts:
             parts.append("路径系数——" + "；".join(path_parts))
             card.technical_notes.append(f"共估计 {len(path_parts)} 条路径")
@@ -1487,26 +1511,50 @@ def _build_hlm(card: AnalysisResultCard, output: dict):
     model_type = getattr(result, "model_type", None) or getattr(result, "hlm_type", "random_intercept")
 
     # Basic structure
-    n_groups = getattr(result, "n_groups", None) or getattr(result, "groups", None)
-    avg_group_size = getattr(result, "avg_group_size", None) or getattr(result, "mean_group_size", None)
+    n_groups = getattr(result, "n_groups", None)
+    if n_groups is None:
+        n_groups = getattr(result, "groups", None)
+    avg_group_size = getattr(result, "avg_group_size", None)
+    if avg_group_size is None:
+        avg_group_size = getattr(result, "mean_group_size", None)
+    if avg_group_size is None:
+        avg_group_size = getattr(result, "avg_cluster_size", None)
     group_var_name = getattr(result, "group_var", None) or getattr(result, "cluster_var", None)
 
     # ICC
-    icc = getattr(result, "icc", None) or getattr(result, "intraclass_correlation", None)
+    icc = getattr(result, "icc", None)
+    if icc is None:
+        icc = getattr(result, "intraclass_correlation", None)
 
-    # Fixed effects
-    fixed_effects = getattr(result, "fixed_effects", None) or getattr(result, "coefficients", None)
+    # Fixed effects (avoid `or` on pd.DataFrame which raises ValueError)
+    fixed_effects = getattr(result, "fixed_effects", None)
+    if fixed_effects is None:
+        fixed_effects = getattr(result, "coefficients", None)
 
     # Random effects
-    group_variance = getattr(result, "group_variance", None) or getattr(result, "random_intercept_var", None)
-    residual_variance = getattr(result, "residual_variance", None) or getattr(result, "residual_var", None)
+    group_variance = getattr(result, "group_variance", None)
+    if group_variance is None:
+        group_variance = getattr(result, "random_intercept_var", None)
+    if group_variance is None:
+        group_variance = getattr(result, "random_effect_var", None)
+    residual_variance = getattr(result, "residual_variance", None)
+    if residual_variance is None:
+        residual_variance = getattr(result, "residual_var", None)
 
     # Fit indices
-    aic = getattr(result, "aic", None) or getattr(result, "AIC", None)
-    bic = getattr(result, "bic", None) or getattr(result, "BIC", None)
+    aic = getattr(result, "aic", None)
+    if aic is None:
+        aic = getattr(result, "AIC", None)
+    bic = getattr(result, "bic", None)
+    if bic is None:
+        bic = getattr(result, "BIC", None)
 
     # OLS fallback flag
-    ols_fallback = getattr(result, "ols_fallback", False) or getattr(result, "used_ols", False)
+    ols_fallback = bool(
+        getattr(result, "ols_fallback", False)
+        or getattr(result, "used_ols", False)
+        or (getattr(result, "is_mixedlm", None) is False)
+    )
 
     # Variables
     dv = card.variables.get("dependent", ["因变量"])[0]
@@ -1538,7 +1586,24 @@ def _build_hlm(card: AnalysisResultCard, output: dict):
     # Fixed effects reporting
     if fixed_effects is not None:
         fe_parts = []
-        if isinstance(fixed_effects, dict):
+        if isinstance(fixed_effects, pd.DataFrame):
+            if not fixed_effects.empty:
+                se_col = next((c for c in fixed_effects.columns if "标准误" in str(c) or str(c).lower() in ("se", "std_err")), None)
+                t_col = next((c for c in fixed_effects.columns if "z值" in str(c) or "t值" in str(c) or str(c).lower() in ("z", "t", "t_value")), None)
+                p_col = next((c for c in fixed_effects.columns if "p值" in str(c) or str(c).lower() in ("p", "p_value")), None)
+                for _, row in fixed_effects.iterrows():
+                    name = row.get("参数", row.get("name", row.get("term", "?")))
+                    est = row.get("系数", row.get("estimate", row.get("coef", row.get("b"))))
+                    if est is not None and pd.notna(est):
+                        fe_str = f"{name}: b = {float(est):.3f}"
+                        if se_col and pd.notna(row.get(se_col)):
+                            fe_str += f", SE = {float(row[se_col]):.3f}"
+                        if t_col and pd.notna(row.get(t_col)):
+                            fe_str += f", t = {float(row[t_col]):.3f}"
+                        if p_col and pd.notna(row.get(p_col)):
+                            fe_str += f", p = {float(row[p_col]):.3f}"
+                        fe_parts.append(fe_str)
+        elif isinstance(fixed_effects, dict):
             for name, info in fixed_effects.items():
                 if isinstance(info, dict):
                     est = info.get("estimate", info.get("coef", info.get("b")))

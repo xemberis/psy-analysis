@@ -374,7 +374,10 @@ class TestSemGoldenOnThreeFactorFixture:
         """要钉「间接效应存在」就得给真中介式；这里只钉结构与算术闭合，不钉显著性。"""
         ie = sem_mediated_result.indirect_effects
         assert ie is not None
-        assert list(ie.columns) == ["路径", "a (X→M)", "b (M→Y)", "间接效应 (a×b)"]
+        assert list(ie.columns) == [
+            "路径", "a (X→M)", "b (M→Y)", "间接效应 (a×b)",
+            "标准化间接效应 (β)", "Bootstrap SE", "CI下限", "CI上限", "显著",
+        ]
         assert len(ie) == 1
         row = ie.iloc[0]
         assert row["路径"] == "F1 → F2 → F3"
