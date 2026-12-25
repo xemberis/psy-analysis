@@ -237,6 +237,13 @@ if render_onboarding_card():
     # 引导卡片显示中，不渲染主界面，避免重复内容
     st.stop()
 
+# v6: 顶栏统一研究状态条 + 全局本硕模式切换 + 论文就绪度雷达（#N20）
+try:
+    from src.ui.research_topbar import render_research_topbar
+    render_research_topbar(st.session_state)
+except Exception:
+    pass
+
 # ============================================================
 # 侧边栏 — 模式选择
 # ============================================================
@@ -828,6 +835,19 @@ if mode == "📈 数据分析":
                     type_label = VAR_ROLE_LABELS.get(info["type"], info["type"])
                     missing_info = f" | 缺失: {info['n_missing']}" if info["n_missing"] > 0 else ""
                     st.text(f"[{type_label}] {col} (唯一值: {info.get('n_unique', '?')}{missing_info})")
+
+        # ── SPSS / jamovi 变量属性、值域与计算变量工作台 ──
+        from src.ui.data_workbench import render_data_workbench
+
+        def _on_wb_df_updated(new_df, _log_msg):
+            from src.data.inspector import inspect_dataframe
+            st.session_state.df = new_df
+            st.session_state.inspector = inspect_dataframe(new_df)
+            if isinstance(st.session_state.meta, dict):
+                st.session_state.meta = {**st.session_state.meta, "row_count": len(new_df), "col_count": len(new_df.columns)}
+            st.session_state["_pending_table_save"] = True
+
+        render_data_workbench(df, inspector, st.session_state, on_df_updated=_on_wb_df_updated)
 
         issues = validate_data(df)
         for issue in issues[:3]:

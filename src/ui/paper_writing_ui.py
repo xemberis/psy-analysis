@@ -47,6 +47,14 @@ def render_paper_writing_ui():
 
     engine = st.session_state.paper_engine
 
+    # v6 (#L2 收敛): 与全流程向导 / 自由分析共享同一份工作区上下文，避免重复填表
+    try:
+        from src.paper_writer.workspace_sync import sync_workspace_to_paper_engine
+        if not engine.state.topic and not engine.state.analysis_results:
+            sync_workspace_to_paper_engine(st.session_state, overwrite=False)
+    except Exception:
+        pass
+
     def field_key(name):
         return paper_widget_key(st.session_state, name)
 

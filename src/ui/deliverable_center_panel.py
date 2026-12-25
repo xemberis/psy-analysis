@@ -23,11 +23,17 @@ EXPORT_MODES = {
     "完整版": "full",
 }
 
+EXPORT_MODE_DESCRIPTIONS = {
+    "简版": "简版（课程作业包）",
+    "标准版": "标准版（学位论文包）",
+    "完整版": "完整版（期刊投稿与 OSF 复现包）",
+}
+
 EXPORT_MODE_CONTENTS = {
     "basic": ["论文正文", "参考文献"],
-    "standard": ["论文正文", "统计结果卡", "文献证据表", "数据清洗日志", "参考文献"],
-    "full": ["论文正文", "统计结果卡", "文献证据表", "参考文献",
-             "数据清洗日志", "方法推荐记录", "项目健康报告", "AI差异记录", "导出元数据"],
+    "standard": ["论文正文", "统计结果卡", "APA 三线表", "文献证据表", "数据清洗日志", "参考文献"],
+    "full": ["论文正文", "统计结果卡", "APA 三线表", "可复现 R / Python 脚本 (Syntax Mode)",
+             "文献证据表", "参考文献", "数据清洗日志", "方法推荐记录", "项目健康报告", "AI差异记录", "导出元数据"],
 }
 
 
@@ -177,6 +183,15 @@ def _render_pre_export_check(bundle: ResearchDeliverableBundle, session_state: d
         for r in gate_reasons:
             st.markdown(f"- {r}")
 
+    # v6: 联动论文就绪度雷达（#N20 / P2 统一入口）
+    try:
+        from src.utils.readiness_scorer import compute_readiness
+        readiness = compute_readiness(session_state)
+        st.divider()
+        st.caption(f"🎯 当前论文就绪度：**{readiness.total_score:.0f}/100（{readiness.grade}）** · 阻断项 {len(readiness.blockers)} 个")
+    except Exception:
+        pass
+
 
 def _render_export(bundle: ResearchDeliverableBundle, session_state: dict):
     """导出操作。"""
@@ -189,8 +204,13 @@ def _render_export(bundle: ResearchDeliverableBundle, session_state: dict):
             st.markdown(f"- {reason}")
         return
 
-    mode_label = st.radio("导出模式", list(EXPORT_MODES.keys()), horizontal=True)
-    mode = EXPORT_MODES[mode_label]
+    mode_label = st.radio(
+        "导出模式",
+        list(EXPORT_MODES.keys()),
+        format_func=lambda k: EXPORT_MODE_DESCRIPTIONS.get(k, k),
+        horizontal=True,
+    )
+    mode = EXPORT_MODES.get(mode_label, "standard")
 
     st.markdown(f"**{mode_label}包含:**")
     for item in EXPORT_MODE_CONTENTS[mode]:
