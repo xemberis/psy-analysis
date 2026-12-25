@@ -494,3 +494,79 @@ def _detect_design_type(design: Optional[Dict]) -> str:
         return "混合设计（Mixed design）"
     else:
         return "（请说明研究设计类型：实验/准实验/相关/纵向/横断）"
+
+
+def build_prereg_analysis_lock(design_or_doc) -> Dict:
+    """生成 OSF / AsPredicted 不可篡改分析锁定快照（规范 JSON + SHA-256 哈希）。"""
+    import hashlib
+    import json
+
+    if isinstance(design_or_doc, PreregistrationDoc):
+        sec_map = {s.get("key", ""): s.get("content", "") for s in design_or_doc.sections}
+        payload = {
+            "title": design_or_doc.title,
+            "template": design_or_doc.template,
+            "hypotheses": sec_map.get("hypotheses", ""),
+            "primary_test": str(design_or_doc.metadata.get("primary_test", sec_map.get("analysis_plan", ""))),
+            "target_n": design_or_doc.metadata.get("target_n"),
+            "alpha": float(design_or_doc.metadata.get("alpha", 0.05)),
+            "exclusion_rules": sec_map.get("exclusion_rules", ""),
+        }
+    elif isinstance(design_or_doc, dict):
+        payload = {
+            "title": str(design_or_doc.get("title", "")),
+            "template": str(design_or_doc.get("template", "osf")),
+            "hypotheses": str(design_or_doc.get("hypotheses", "")),
+            "primary_test": str(design_or_doc.get("primary_test", design_or_doc.get("analysis_type", ""))),
+            "target_n": design_or_doc.get("target_n", design_or_doc.get("sample_size")),
+            "alpha": float(design_or_doc.get("alpha", 0.05)),
+            "exclusion_rules": str(design_or_doc.get("exclusion_rules", "")),
+        }
+    else:
+        raise TypeError("design_or_doc 必须为 PreregistrationDoc 或 dict。")
+
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return {
+        "schema": "prereg-lock-v1",
+        "locked_at": datetime.now().isoformat(timespec="seconds"),
+        "sha256": digest,
+        "payload": payload,
+    }
+
+
+def verify_prereg_lock(lock: Dict, actual_run: Dict) -> Dict:
+    """核对实际分析执行与预注册锁定快照的一致性，返回偏离清单与哈希校验结果。"""
+    import hashlib
+    import json
+
+    payload = lock.get("payload") or {}
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    expected_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    hash_valid = (expected_sha == lock.get("sha256"))
+
+    deviations: List[str] = []
+    if not hash_valid:
+        deviations.append("预注册锁定载荷哈希校验不通过（可能已被修改）")
+
+    locked_test = str(payload.get("primary_test", "")).strip().lower()
+    actual_test = str(actual_run.get("primary_test", "")).strip().lower()
+    if locked_test and actual_test and locked_test != actual_test and locked_test not in actual_test:
+        deviations.append(f"主要统计检验方法偏离：预注册为「{payload.get('primary_test')}」，实际为「{actual_run.get('primary_test')}」")
+
+    locked_n = payload.get("target_n")
+    actual_n = actual_run.get("n_total")
+    if isinstance(locked_n, (int, float)) and isinstance(actual_n, (int, float)) and locked_n > 0:
+        if actual_n < locked_n * 0.85:
+            deviations.append(f"有效样本量明显低于预注册目标：预注册 N = {int(locked_n)}，实际 N = {int(actual_n)}")
+
+    locked_alpha = payload.get("alpha")
+    actual_alpha = actual_run.get("alpha")
+    if locked_alpha is not None and actual_alpha is not None and abs(float(locked_alpha) - float(actual_alpha)) > 1e-6:
+        deviations.append(f"显著性水平 α 偏离：预注册 α = {locked_alpha}，实际 α = {actual_alpha}")
+
+    return {
+        "hash_valid": hash_valid,
+        "compliant": hash_valid and (len(deviations) == 0),
+        "deviations": deviations,
+    }

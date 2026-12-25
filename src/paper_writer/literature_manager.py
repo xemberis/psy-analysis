@@ -31,12 +31,20 @@ class LiteratureEntry:
         """生成正文中引用标记"""
         return f"[{self.key}]"
 
-    def format_reference(self) -> str:
-        """生成参考文献条目（APA 7th Edition 格式）
+    def format_reference(self, style: str = "apa7") -> str:
+        """生成参考文献条目（支持 APA 7th 与 GB/T 7714-2015 双格式）。
 
-        中文文献: 作者. (年份). 文章标题. 期刊名, 卷(期), 页码. https://doi.org/xxx
-        英文文献: Author, A. A. (Year). Title. Journal Name, Vol(Issue), pages. https://doi.org/xxx
+        APA 7th:
+            中文: 作者. (年份). 文章标题. 期刊名, 卷(期), 页码. https://doi.org/xxx
+            英文: Author, A. A. (Year). Title. *Journal Name*, *Vol*(Issue), pages. https://doi.org/xxx
+        GB/T 7714-2015:
+            中文: 作者1, 作者2, 作者3, 等. 文章标题[J]. 期刊名, 年份, 卷(期): 页码. DOI: xxx.
+            英文: AUTHOR A A, AUTHOR B B, AUTHOR C C, et al. Title[J]. Journal Name, Year, Vol(Issue): pages. DOI: xxx.
         """
+        st_mode = (style or "apa7").lower().strip()
+        if st_mode in ("gbt7714", "gb7714", "gb/t 7714", "gbt"):
+            return self._format_gbt7714()
+
         if self.is_chinese:
             # 中文 APA7 格式
             authors_str = ", ".join(self.authors) or "【作者待核对】"
@@ -86,6 +94,53 @@ class LiteratureEntry:
                 doi_clean = self.doi.replace("doi:", "").replace("https://doi.org/", "")
                 parts.append(f" https://doi.org/{doi_clean}")
 
+        return "".join(parts)
+
+    def _format_gbt7714(self) -> str:
+        """按 GB/T 7714-2015 信息与文献参考文献著录规则格式化。"""
+        doc_code = "[J]" if self.journal else "[M]"
+        if not self.authors:
+            authors_str = "【作者待核对】"
+        elif self.is_chinese:
+            if len(self.authors) > 3:
+                authors_str = ", ".join(self.authors[:3]) + ", 等"
+            else:
+                authors_str = ", ".join(self.authors)
+        else:
+            def _norm_en_author(a: str) -> str:
+                # 英文姓氏大写，去标点，符合 GB/T 7714-2015
+                s = a.strip()
+                if "," in s:
+                    last, rest = s.split(",", 1)
+                    initials = "".join(ch for ch in rest if ch.isalpha()).upper()
+                    return f"{last.strip().upper()} {initials}".strip()
+                parts_a = s.split()
+                if len(parts_a) >= 2:
+                    return f"{parts_a[-1].upper()} {' '.join(p[0].upper() for p in parts_a[:-1] if p)}"
+                return s.upper()
+
+            formatted = [_norm_en_author(a) for a in self.authors[:3]]
+            authors_str = ", ".join(formatted) + (", et al" if len(self.authors) > 3 else "")
+
+        parts = [f"{authors_str}. {self.title}{doc_code}."]
+        if self.journal:
+            parts.append(f" {self.journal}, {self.year}")
+            if self.volume:
+                parts.append(f", {self.volume}")
+                if self.issue:
+                    parts.append(f"({self.issue})")
+            elif self.issue:
+                parts.append(f"({self.issue})")
+            if self.pages:
+                parts.append(f": {self.pages}")
+            parts.append(".")
+        else:
+            pub = self.publisher or "出版社待核对"
+            parts.append(f" {pub}, {self.year}.")
+
+        if self.doi:
+            doi_clean = self.doi.replace("doi:", "").replace("https://doi.org/", "").strip()
+            parts.append(f" DOI: {doi_clean}.")
         return "".join(parts)
 
 
@@ -1566,8 +1621,8 @@ class LiteratureManager:
             self.citation_order.append(key)
         return f"[{key}]"
 
-    def format_reference_list(self) -> List[str]:
-        """格式化学报参考文献列表"""
+    def format_reference_list(self, style: str = "apa7") -> List[str]:
+        """格式化参考文献列表（支持 style='apa7' 或 'gbt7714'）。"""
         ref_entries = []
         for key in self.citation_order:
             if key in self.entries:
@@ -1580,10 +1635,10 @@ class LiteratureManager:
         lines = []
         ref_num = 1
         for entry in chinese_refs:
-            lines.append(f"[{ref_num}] {entry.format_reference()}")
+            lines.append(f"[{ref_num}] {entry.format_reference(style=style)}")
             ref_num += 1
         for entry in english_refs:
-            lines.append(f"[{ref_num}] {entry.format_reference()}")
+            lines.append(f"[{ref_num}] {entry.format_reference(style=style)}")
             ref_num += 1
 
         return lines

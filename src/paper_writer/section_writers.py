@@ -326,7 +326,8 @@ def write_discussion(context: PaperContext) -> str:
 def write_references(context: PaperContext) -> str:
     """生成参考文献列表"""
     lit = context.get_lit()
-    refs = lit.format_reference_list()
+    style = getattr(getattr(context, "state", None), "citation_style", "apa7") or "apa7"
+    refs = lit.format_reference_list(style=style)
 
     if not refs:
         return "## 参考文献\n\n（暂无参考文献，请通过分析结果触发自动引用或手动添加。）"

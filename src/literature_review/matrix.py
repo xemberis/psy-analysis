@@ -15,14 +15,25 @@ from .models import LiteratureItem, LiteratureMatrix
 # ---------------------------------------------------------------------------
 
 DEFAULT_DIMENSIONS = ["样本量", "研究设计", "主要发现", "效应量", "局限"]
+ELICIT_PSYCH_DIMENSIONS = [
+    "样本量", "研究人群", "测量工具", "研究设计", "效应方向与大小", "主要发现", "局限",
+]
 
 
 def create_matrix(
     literature_items: List[LiteratureItem],
     dimensions: Optional[List[str]] = None,
+    *,
+    preset: str = "default",
 ) -> LiteratureMatrix:
-    """创建一个空矩阵：rows=文献，cols=用户自定义维度。"""
-    matrix = LiteratureMatrix(dimensions=list(dimensions or DEFAULT_DIMENSIONS))
+    """创建一个空矩阵：rows=文献，cols=用户自定义维度（支持 preset='elicit' 心理学 7 维矩阵）。"""
+    if dimensions is not None:
+        dims = list(dimensions)
+    elif (preset or "default").lower().strip() == "elicit":
+        dims = list(ELICIT_PSYCH_DIMENSIONS)
+    else:
+        dims = list(DEFAULT_DIMENSIONS)
+    matrix = LiteratureMatrix(dimensions=dims)
     for item in literature_items or []:
         if item.key not in matrix.cells:
             matrix.cells[item.key] = {d: "" for d in matrix.dimensions}
@@ -57,7 +68,7 @@ _DIMENSION_PATTERNS: Dict[str, List[str]] = {
     "样本量": [
         r"n\s*=\s*(\d+)",
         r"sample\s+size\s+(?:of\s+|was\s+)?(\d+)",
-        r"(\d+)\s*名(?:被试|参与者|受访者|学生)",
+        r"(\d+)\s*名(?:被试|参与者|受访者|大学生|本科生|研究生|高中生|中学生|小学生|学生|员工|患者)",
         r"(\d+)\s*个(?:被试|参与者)",
         r"参与者\s*[:：]?\s*(\d+)",
     ],
@@ -72,6 +83,20 @@ _DIMENSION_PATTERNS: Dict[str, List[str]] = {
         r"r\s*=\s*([\-\d.]+)",
         r"β\s*=\s*([\-\d.]+)",
         r"effect\s+size\s*[:=]?\s*([\d.]+)",
+    ],
+    "效应方向与大小": [
+        r"(?:cohen'?s\s*)?d\s*=\s*([\-\d.]+)",
+        r"r\s*=\s*([\-\d.]+)",
+        r"β\s*=\s*([\-\d.]+)",
+        r"(显著正向|显著负向|正相关|负相关|positively\s+associated|negatively\s+associated|significant\s+increase|significant\s+decrease)",
+    ],
+    "研究人群": [
+        r"(大学生|本科生|研究生|高中生|中学生|小学生|青少年|老年人|企业员工|医护人员|临床患者)",
+        r"(undergraduate\s+students?|college\s+students?|adolescents?|older\s+adults?|employees?|patients?|adults?)",
+    ],
+    "测量工具": [
+        r"(PHQ-9|GAD-7|BDI-II?|STAI|PANAS|SWLS|RSES|DASS-21|SCL-90|NEO-FFI|BFI-2|PSS-10)",
+        r"([\u4e00-\u9fa5]{2,12}(?:量表|问卷|测验|任务))",
     ],
 }
 
@@ -117,8 +142,8 @@ def auto_fill_abstract_info(
                     matrix.set_cell(item.key, dim, str(value)[:120])
                     extracted[dim] = value
 
-    # 正则补漏（即便用了 LLM，未填的 cell 也用正则兜底）
-    text = item.abstract.lower()
+    # 正则补漏（即便用了 LLM，未填的 cell 也用正则兜底；保留原大小写配合 IGNORECASE）
+    text = item.abstract
     for dim in matrix.dimensions:
         if not overwrite and matrix.get_cell(item.key, dim).strip():
             continue

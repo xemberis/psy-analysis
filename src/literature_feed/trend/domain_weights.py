@@ -30,6 +30,53 @@ _DEFAULT_MULTIPLIER = 1.5
 _DEFAULT_WEIGHT = 1.0
 _DOMAINS = ("IO", "HR", "OB")
 
+# v6.0：心理学 6 大子学科默认加权预设（面向全学科本硕用户，保留 IO/HR/OB 默认兼容）
+PSYCH_SUBFIELD_PRESETS: Dict[str, Dict] = {
+    "io_hr_ob": {
+        "label": "工业与组织 / 人力资源 / 组织行为（IO/HR/OB）",
+        "domains": {
+            "IO": {"concepts": [{"canonical": "变革型领导", "synonyms": ["transformational leadership"]}, {"canonical": "工作绩效", "synonyms": ["job performance"]}]},
+            "HR": {"concepts": [{"canonical": "员工敬业度", "synonyms": ["work engagement"]}, {"canonical": "离职倾向", "synonyms": ["turnover intention"]}]},
+            "OB": {"concepts": [{"canonical": "心理安全感", "synonyms": ["psychological safety"]}, {"canonical": "组织公民行为", "synonyms": ["OCB"]}]},
+        },
+    },
+    "clinical_counseling": {
+        "label": "临床与咨询心理学",
+        "domains": {
+            "Clinical": {"concepts": [{"canonical": "抑郁", "synonyms": ["depression", "MDD", "PHQ-9"]}, {"canonical": "焦虑", "synonyms": ["anxiety", "GAD-7"]}, {"canonical": "认知行为疗法", "synonyms": ["CBT", "cognitive behavioral therapy"]}, {"canonical": "创伤后应激障碍", "synonyms": ["PTSD"]}]},
+            "Counseling": {"concepts": [{"canonical": "正念干预", "synonyms": ["mindfulness", "MBSR", "MBCT"]}, {"canonical": "工作同盟", "synonyms": ["therapeutic alliance"]}, {"canonical": "情绪调节", "synonyms": ["emotion regulation"]}]},
+        },
+    },
+    "developmental_edu": {
+        "label": "发展与教育心理学",
+        "domains": {
+            "Developmental": {"concepts": [{"canonical": "依恋", "synonyms": ["attachment"]}, {"canonical": "心理理论", "synonyms": ["theory of mind"]}, {"canonical": "青少年心理健康", "synonyms": ["adolescent mental health"]}]},
+            "Educational": {"concepts": [{"canonical": "自我效能感", "synonyms": ["self-efficacy"]}, {"canonical": "学业倦怠", "synonyms": ["academic burnout"]}, {"canonical": "成长型思维", "synonyms": ["growth mindset"]}]},
+        },
+    },
+    "social_personality": {
+        "label": "社会与人格心理学",
+        "domains": {
+            "Social": {"concepts": [{"canonical": "社会认同", "synonyms": ["social identity"]}, {"canonical": "刻板印象", "synonyms": ["stereotype"]}, {"canonical": "亲社会行为", "synonyms": ["prosocial behavior"]}]},
+            "Personality": {"concepts": [{"canonical": "大五人格", "synonyms": ["Big Five", "FFM"]}, {"canonical": "自尊", "synonyms": ["self-esteem"]}, {"canonical": "黑暗三联征", "synonyms": ["dark triad"]}]},
+        },
+    },
+    "cognitive_neuro": {
+        "label": "认知与神经心理学",
+        "domains": {
+            "Cognitive": {"concepts": [{"canonical": "工作记忆", "synonyms": ["working memory"]}, {"canonical": "执行功能", "synonyms": ["executive function", "cognitive control"]}, {"canonical": "注意偏向", "synonyms": ["attentional bias"]}]},
+            "Neuro": {"concepts": [{"canonical": "事件相关电位", "synonyms": ["ERP", "N400", "P300"]}, {"canonical": "功能磁共振", "synonyms": ["fMRI", "functional connectivity"]}]},
+        },
+    },
+    "psychometrics_methods": {
+        "label": "心理测量与统计方法",
+        "domains": {
+            "Psychometrics": {"concepts": [{"canonical": "测量不变性", "synonyms": ["measurement invariance", "MG-CFA"]}, {"canonical": "项目反应理论", "synonyms": ["IRT", "item response theory"]}, {"canonical": "网络心理测量", "synonyms": ["network psychometrics"]}]},
+            "Methods": {"concepts": [{"canonical": "贝叶斯推断", "synonyms": ["Bayesian inference", "Bayes factor"]}, {"canonical": "可重复性", "synonyms": ["replicability", "preregistration", "open science"]}]},
+        },
+    },
+}
+
 
 @dataclass(frozen=True)
 class DomainWeights:
@@ -71,7 +118,10 @@ class DomainWeights:
         index: Dict[str, Tuple[str, str]] = {}
         syn_index: Dict[str, str] = {}
 
-        for dom_key in _DOMAINS:
+        # 若 YAML/mapping 中包含自定义子学科键，则按传入键顺序解析，同时兼容默认 IO/HR/OB
+        dom_keys = list(domains_raw.keys()) if any(k not in _DOMAINS for k in domains_raw.keys()) else list(_DOMAINS)
+
+        for dom_key in dom_keys:
             block = domains_raw.get(dom_key) or {}
             concepts = block.get("concepts") or []
             seq: List[Tuple[str, Tuple[str, ...]]] = []
@@ -105,6 +155,19 @@ class DomainWeights:
             _index=index,
             _syn_index=syn_index,
         )
+
+    @classmethod
+    def from_preset(cls, preset_id: str) -> "DomainWeights":
+        """从 6 大心理学子学科内置预设加载 DomainWeights。"""
+        preset = PSYCH_SUBFIELD_PRESETS.get(preset_id)
+        if not preset:
+            raise ValueError(f"未知心理学子学科预设：{preset_id}（可选：{', '.join(PSYCH_SUBFIELD_PRESETS)}）")
+        return cls.from_mapping({
+            "version": 1,
+            "default_weight": _DEFAULT_WEIGHT,
+            "domain_multiplier": _DEFAULT_MULTIPLIER,
+            "domains": preset["domains"],
+        })
 
     @classmethod
     def empty(cls) -> "DomainWeights":
@@ -174,7 +237,7 @@ class DomainWeights:
     def flat_synonyms(self) -> Dict[str, List[str]]:
         """返回 {canonical: [synonyms...]}，与 extract_iohr_hits 现有签名兼容。"""
         out: Dict[str, List[str]] = {}
-        for dom in _DOMAINS:
+        for dom in self.by_domain.keys():
             for canonical, synonyms in self.by_domain.get(dom, ()):
                 # 合并同 canonical 跨 domain（理论不该发生，防御性）
                 if canonical in out:
@@ -188,7 +251,7 @@ class DomainWeights:
     def all_canonical(self, *, domain: Optional[str] = None) -> List[str]:
         """列出所有 canonical（可选限定 domain）。"""
         result: List[str] = []
-        for dom in _DOMAINS:
+        for dom in self.by_domain.keys():
             if domain and dom != domain:
                 continue
             for canonical, _ in self.by_domain.get(dom, ()):

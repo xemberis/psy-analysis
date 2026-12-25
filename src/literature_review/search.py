@@ -42,6 +42,83 @@ def _normalize_doi(doi: str) -> str:
     return doi.strip().lower().rstrip("/").replace("https://doi.org/", "").replace("http://doi.org/", "")
 
 
+def reconstruct_openalex_abstract(inverted_index: Optional[Dict[str, List[int]]]) -> str:
+    """将 OpenAlex 的 abstract_inverted_index 还原为可读英文摘要文本。"""
+    if not isinstance(inverted_index, dict) or not inverted_index:
+        return ""
+    pos_map: Dict[int, str] = {}
+    for word, positions in inverted_index.items():
+        if not isinstance(positions, list):
+            continue
+        for p in positions:
+            if isinstance(p, int) and p >= 0:
+                pos_map[p] = str(word)
+    if not pos_map:
+        return ""
+    return " ".join(pos_map[i] for i in sorted(pos_map))
+
+
+def search_openalex(
+    query: str,
+    *,
+    max_results: int = 20,
+    year_from: Optional[int] = None,
+    http_get: Optional[Callable] = None,
+    timeout: int = 10,
+) -> List[LiteratureItem]:
+    """查询 OpenAlex 免费开放学术 API（含心理学顶刊覆盖），离线或网络异常时安全返回空列表。"""
+    q = (query or "").strip()
+    if not q:
+        return []
+    params: Dict[str, Any] = {"search": q, "per-page": min(50, max(1, int(max_results)))}
+    if year_from:
+        params["filter"] = f"from_publication_date:{int(year_from)}-01-01"
+    url = "https://api.openalex.org/works"
+    try:
+        if http_get is None:
+            import requests
+            http_get = requests.get
+        resp = http_get(url, params=params, timeout=timeout)
+        if getattr(resp, "status_code", 200) != 200:
+            return []
+        payload = resp.json() or {}
+    except Exception as exc:
+        logger.debug("search_openalex offline/fallback: %s", exc)
+        return []
+
+    out: List[LiteratureItem] = []
+    for work in payload.get("results") or []:
+        if not isinstance(work, dict):
+            continue
+        title = (work.get("display_name") or work.get("title") or "").strip()
+        if not title:
+            continue
+        authors = []
+        for auth in work.get("authorships") or []:
+            nm = ((auth or {}).get("author") or {}).get("display_name")
+            if nm:
+                authors.append(str(nm))
+        year = int(work.get("publication_year") or 0)
+        src = ((work.get("primary_location") or {}).get("source") or {})
+        journal = str(src.get("display_name") or "")
+        doi = _normalize_doi(str(work.get("doi") or ""))
+        abstract = reconstruct_openalex_abstract(work.get("abstract_inverted_index"))
+        cites = int(work.get("cited_by_count") or 0)
+        key = f"{authors[0].split()[-1]}{year}" if authors and year else (doi or title[:18])
+        out.append(LiteratureItem(
+            key=key,
+            title=title,
+            authors=authors,
+            year=year,
+            journal=journal,
+            doi=doi,
+            abstract=abstract,
+            citation_count=cites,
+            source="openalex",
+        ))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 主入口
 # ---------------------------------------------------------------------------
@@ -54,8 +131,10 @@ def search_literature(
     year_from: Optional[int] = None,
     exclude_non_journal: bool = True,
     include_chinese: bool = True,
+    include_openalex: bool = False,
     crawler_search_all: Optional[Callable] = None,
     chinese_search_fn: Optional[Callable] = None,
+    openalex_search_fn: Optional[Callable] = None,
 ) -> Dict[str, Any]:
     """根据漏斗产出的 research_q + candidate_vars 搜索文献（v3.5 含中文）。
 
@@ -119,6 +198,17 @@ def search_literature(
                     sources.append("chinese")
             except Exception:
                 pass
+
+    # v6.0 OpenAlex 开放学术索引路径（可选）
+    if include_openalex or openalex_search_fn is not None:
+        oa_fn = openalex_search_fn or search_openalex
+        try:
+            oa_items = oa_fn(query, max_results=max_results, year_from=year_from)
+            if oa_items:
+                items.extend(oa_items)
+                sources.append("openalex")
+        except Exception:
+            pass
 
     raw_count = len(items)
 

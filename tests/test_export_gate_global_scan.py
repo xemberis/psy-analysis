@@ -29,6 +29,8 @@ WHITELIST_EXPORTS = {
     "src/ui/questionnaire_import_panel.py": "问卷清洗日志导出（中间产物，供数据处理追溯）",
     "src/ui/app_pages_text.py": "课程作业包导出（自 app.py 片 2 迁出；调用侧已有效应量检查，非正式论文交付）",
     "src/ui/questionnaire_panel.py": "问卷设计报告 Word/PDF 导出（生成文档非研究数据，无隐私预检面，s1028-06 翻正补登）",
+    "src/ui/paper_writing_ui.py": "审稿人 #2 预审逐条回复模板导出（中间自查模板，已接入 export_pre_check 隐私预检，非正式论文交付）",
+    "src/ui/analysis_studio.py": "Syntax Mode 可复现 R/Python 统计代码脚本导出（不含原始研究数据，非正式论文交付）",
 }
 
 GATED_EXPORTS = {

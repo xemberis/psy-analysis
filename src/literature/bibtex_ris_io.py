@@ -229,3 +229,90 @@ def entries_to_ris(entries: list[BibEntry]) -> str:
         lines.append("ER  - ")
         lines.append("")
     return "\n".join(lines)
+
+
+def export_ris(entries: list[BibEntry]) -> str:
+    """导出为 RIS 格式文本（Zotero / EndNote 通用，entries_to_ris 别名）。"""
+    return entries_to_ris(entries)
+
+
+def parse_cnki_refworks(text: str) -> list[BibEntry]:
+    """解析知网（CNKI）RefWorks / NoteExpress 导出文本（RT/A1/T1/JF/YR/VO/IS/OP/K1/AB/DO）。"""
+    entries: list[BibEntry] = []
+    current: Optional[BibEntry] = None
+    authors: list[str] = []
+    keywords: list[str] = []
+
+    def _flush():
+        nonlocal current, authors, keywords
+        if current is not None:
+            if authors:
+                current.author = " and ".join(authors)
+            if keywords:
+                current.keywords = ", ".join(keywords)
+            if not current.citation_key and authors and current.year:
+                current.citation_key = f"{authors[0]}{current.year}"
+            entries.append(current)
+        current = None
+        authors = []
+        keywords = []
+
+    type_map = {
+        "Journal Article": "article",
+        "Dissertation/Thesis": "phdthesis",
+        "Conference Proceedings": "inproceedings",
+        "Book, Whole": "book",
+    }
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = re.match(r"^([A-Z][A-Z0-9])\s+(.+)$", line)
+        if not m:
+            continue
+        tag, val = m.group(1), m.group(2).strip()
+        if tag == "RT":
+            _flush()
+            current = BibEntry(entry_type=type_map.get(val, "article"))
+        elif current is not None:
+            if tag in ("A1", "AU"):
+                for part in re.split(r"[;；]", val):
+                    if part.strip():
+                        authors.append(part.strip())
+            elif tag == "T1":
+                current.title = val
+            elif tag in ("JF", "JO"):
+                current.journal = val
+            elif tag == "YR":
+                current.year = val[:4]
+            elif tag == "VO":
+                current.volume = val
+            elif tag == "IS":
+                current.number = val
+            elif tag in ("OP", "SP"):
+                current.pages = val
+            elif tag == "K1":
+                for kw in re.split(r"[;；,，]", val):
+                    if kw.strip():
+                        keywords.append(kw.strip())
+            elif tag == "AB":
+                current.abstract = val
+            elif tag == "DO":
+                current.doi = val
+    _flush()
+    return entries
+
+
+def import_references_auto(text: str) -> list[BibEntry]:
+    """自动识别并导入 BibTeX、RIS 或知网 RefWorks 文献文本。"""
+    sample = (text or "").lstrip()
+    if not sample:
+        return []
+    if "@" in sample[:200] and re.search(r"@\w+\s*[{(]", sample):
+        return parse_bibtex(sample)
+    if re.search(r"^TY\s{2}-", sample, flags=re.MULTILINE):
+        return parse_ris(sample)
+    if re.search(r"^RT\s+", sample, flags=re.MULTILINE):
+        return parse_cnki_refworks(sample)
+    return []

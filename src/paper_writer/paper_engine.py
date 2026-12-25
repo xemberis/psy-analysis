@@ -469,7 +469,8 @@ class PaperEngine:
         self.state.generated_sections = sections
         self.state.draft_outdated = False
         self.state.suggested_citations = [key for key in self.lit_manager.citation_order if key not in selected]
-        self.state.reference_list = self.lit_manager.format_reference_list()
+        style = getattr(self.state, "citation_style", "apa7") or "apa7"
+        self.state.reference_list = self.lit_manager.format_reference_list(style=style)
         self.state.keywords = write_keywords(context)
         self.state.current_step = "paper_generated"
         self.state.logs.append("✅ 论文初稿已生成")

@@ -88,6 +88,16 @@ def render_paper_writing_ui():
         gaps = engine.get_gaps_summary()
         st.markdown(gaps)
 
+        # 格式标准（支持 APA 7th 与 GB/T 7714-2015 切换）
+        cite_choice = st.radio(
+            "参考文献格式",
+            options=["apa7", "gbt7714"],
+            format_func={"apa7": "APA 7th（心理学报/国际期刊）", "gbt7714": "GB/T 7714-2015（国内学位论文）"}.get,
+            index=0 if getattr(engine.state, "citation_style", "apa7") == "apa7" else 1,
+            key="paper_citation_style_radio",
+        )
+        setattr(engine.state, "citation_style", cite_choice)
+
         st.divider()
         st.header("💡 使用指南")
         st.markdown("""
@@ -595,3 +605,37 @@ def _render_paper_mode_defense_qa():
     md = render_qa_as_markdown(items)
     with st.expander("📋 复制全部问答（Markdown 格式）", expanded=False):
         st.code(md, language="markdown")
+
+    st.divider()
+    with st.expander("🧐 审稿人 #2 预审模拟器（Reviewer #2 Audit & Response）", expanded=False):
+        from src.paper_writer.reviewer_sim import export_response_to_reviewers_md, run_reviewer_audit
+        engine_cur = st.session_state.get("paper_engine")
+        draft_text = ""
+        if engine_cur is not None and getattr(engine_cur.state, "sections", None):
+            draft_text = "\n\n".join(str(v) for v in engine_cur.state.sections.values() if v)
+        audit_text = st.text_area(
+            "待预审稿件正文（留空自动读取当前已生成初稿）",
+            value=draft_text[:6000],
+            height=140,
+            key="reviewer_sim_text",
+        )
+        if st.button("🔍 运行审稿人 #2 方法学预审", key="reviewer_sim_run"):
+            outs = [output] if output else []
+            audit = run_reviewer_audit(audit_text, analysis_outputs=outs)
+            st.info(audit.summary_zh)
+            for idx_c, cm in enumerate(audit.comments, start=1):
+                badge = "🔴 Major" if cm.severity == "major" else "🟡 Minor"
+                st.markdown(f"**{idx_c}. [{badge}] {cm.category}**：{cm.issue}")
+                st.caption(f"建议：{cm.suggestion}")
+            rebuttal_md = export_response_to_reviewers_md(audit)
+            from src.utils.privacy_ethics import export_pre_check
+            if export_pre_check(rebuttal_md, source="审稿预审逐条回复模板")["safe"]:
+                st.download_button(
+                    "📥 下载逐条回复模板 (Response to Reviewers.md)",
+                    data=rebuttal_md.encode("utf-8"),
+                    file_name="response_to_reviewers.md",
+                    mime="text/markdown",
+                    key="reviewer_sim_dl",
+                )
+            else:
+                st.warning("预审回复模板检测到疑似敏感信息，请核对后再手动复制。")
