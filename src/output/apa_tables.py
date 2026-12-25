@@ -916,4 +916,140 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
         if result is not None:
             tables.extend(logistic_result_table(result, table_id=f"tbl_{method}"))
 
+    elif method == "manova":
+        result = card.get("result")
+        mv = getattr(result, "multivariate_tests", None) if result is not None else None
+        if isinstance(mv, pd.DataFrame) and not mv.empty:
+            tables.append(_df_to_apa_table(
+                mv, table_id="tbl_manova_1", method_id="manova",
+                title="Multivariate Analysis of Variance (MANOVA)",
+                note="Multivariate tests including Wilks' Lambda, Pillai's Trace, Hotelling-Lawley, and Roy's Greatest Root.",
+            ))
+
+    elif method == "icc":
+        result = card.get("result")
+        if result is not None:
+            val = getattr(result, "icc_value", None)
+            if val is None:
+                val = getattr(result, "alpha", None)
+            ci_lo = getattr(result, "ci_lower", None)
+            ci_hi = getattr(result, "ci_upper", None)
+            rows = [{
+                "ICC Type": str(getattr(result, "icc_type", "ICC2") or "ICC2"),
+                "ICC": _fmt_num(val, 3) if val is not None else "-",
+                "95% CI": f"[{_fmt_num(ci_lo, 3)}, {_fmt_num(ci_hi, 3)}]" if (ci_lo is not None and ci_hi is not None) else "-",
+                "Raters": str(getattr(result, "n_items", "")),
+                "N": str(getattr(result, "n_cases", "")),
+            }]
+            tables.append(APATable(
+                table_id="tbl_icc_1", method_id="icc",
+                title="Intraclass Correlation Coefficient (ICC)",
+                note="Interpretation criteria: < .50 poor, .50-.75 moderate, .75-.90 good, >= .90 excellent (Koo & Li, 2016).",
+                columns=["ICC Type", "ICC", "95% CI", "Raters", "N"],
+                rows=rows,
+            ))
+
+    elif method in ("ave_cr", "discriminant_validity"):
+        result = card.get("result")
+        detail = getattr(result, "detail", None) if result is not None else None
+        if isinstance(detail, pd.DataFrame) and not detail.empty:
+            tables.append(_df_to_apa_table(
+                detail, table_id=f"tbl_{method}_1", method_id=method,
+                title="Convergent Validity (AVE & CR)" if method == "ave_cr" else "Discriminant Validity Matrix",
+                note="Threshold: AVE >= .50, CR >= .70; HTMT < .85 or sqrt(AVE) > inter-factor correlations.",
+            ))
+
+    elif method == "common_method_bias":
+        result = card.get("result")
+        if result is not None:
+            rows = [{
+                "Test": "Harman Single-Factor",
+                "First Eigenvalue": _fmt_num(getattr(result, "harman_first_eigenvalue", 0.0), 3),
+                "Variance Explained (%)": _fmt_num(getattr(result, "harman_first_factor_pct", 0.0), 2),
+                "Factors > 1": str(getattr(result, "harman_n_factors_gt1", 0)),
+                "Status": "Pass (< 40%)" if getattr(result, "harman_pass", True) else "Warning (>= 40%)",
+            }]
+            tables.append(APATable(
+                table_id="tbl_cmv_harman", method_id="common_method_bias",
+                title="Common Method Bias Test (Harman Single-Factor)",
+                note="Harman single-factor threshold: < 40% variance explained by the first unrotated factor.",
+                columns=list(rows[0].keys()),
+                rows=rows,
+            ))
+            ulmc = getattr(result, "ulmc_comparison", None)
+            if isinstance(ulmc, pd.DataFrame) and not ulmc.empty:
+                tables.append(_df_to_apa_table(
+                    ulmc, table_id="tbl_cmv_ulmc", method_id="common_method_bias",
+                    title="ULMC Model Fit Comparison",
+                    note="Criteria: |ΔCFI| < .010 and |ΔRMSEA| < .015 indicate no severe common method bias.",
+                ))
+
+    elif method == "serial_mediation":
+        result = card.get("result")
+        if result is not None:
+            for suffix, attr, title in (
+                ("paths", "coef_table", "Serial Mediation Path Coefficients (Model 6)"),
+                ("boot", "bootstrap_ci", "Serial Mediation Bootstrap Indirect Effects"),
+                ("contrasts", "contrasts", "Serial Mediation Indirect Effect Contrasts"),
+            ):
+                df_part = getattr(result, attr, None)
+                if isinstance(df_part, pd.DataFrame) and not df_part.empty:
+                    tables.append(_df_to_apa_table(
+                        df_part, table_id=f"tbl_serial_mediation_{suffix}",
+                        method_id="serial_mediation", title=title,
+                        note="Bias-corrected bootstrap 95% confidence intervals.",
+                    ))
+
+    elif method == "moderated_mediation":
+        result = card.get("result")
+        if result is not None:
+            for suffix, attr, title in (
+                ("imm", "imm_table", "Index of Moderated Mediation (IMM)"),
+                ("cond", "conditional_indirect", "Conditional Indirect Effects Across Moderator Levels"),
+                ("paths", "coef_table", "Moderated Mediation Path Coefficients"),
+            ):
+                df_part = getattr(result, attr, None)
+                if isinstance(df_part, pd.DataFrame) and not df_part.empty:
+                    tables.append(_df_to_apa_table(
+                        df_part, table_id=f"tbl_moderated_mediation_{suffix}",
+                        method_id="moderated_mediation", title=title,
+                        note="Bias-corrected bootstrap 95% confidence intervals.",
+                    ))
+
+    elif method == "measurement_invariance":
+        result = card.get("result")
+        comp = getattr(result, "comparison_table", None) if result is not None else None
+        if isinstance(comp, pd.DataFrame) and not comp.empty:
+            tables.append(_df_to_apa_table(
+                comp, table_id="tbl_measurement_invariance_1",
+                method_id="measurement_invariance",
+                title="Multi-Group CFA Measurement Invariance Tests",
+                note="Chen (2007) invariance criteria: |ΔCFI| <= .010 and |ΔRMSEA| <= .015.",
+            ))
+
     return tables
+
+
+def _df_to_apa_table(
+    df: pd.DataFrame,
+    *,
+    table_id: str,
+    method_id: str,
+    title: str,
+    note: str = "",
+) -> APATable:
+    cols = [str(c) for c in df.columns]
+    rows = []
+    for _, r in df.iterrows():
+        item = {}
+        for c in df.columns:
+            v = r[c]
+            if isinstance(v, float):
+                item[str(c)] = _fmt_p(v) if str(c).lower() in ("p", "p值", "Δp") else _fmt_num(v, 3)
+            else:
+                item[str(c)] = str(v)
+        rows.append(item)
+    return APATable(
+        table_id=table_id, method_id=method_id, title=title,
+        note=note, columns=cols, rows=rows,
+    )

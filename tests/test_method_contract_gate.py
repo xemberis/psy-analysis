@@ -65,7 +65,7 @@ CARD_KEYS_AT_IMPORT = frozenset(result_card._CARD_BUILDERS)
 BASELINE_GATE_ERRORS: list = []
 
 # catalog 中声明了 card 目标的定义数 ⇒ 两张空表时第三条判据应逐条报出这么多条
-CARD_TARGET_DECLARATIONS = 35
+CARD_TARGET_DECLARATIONS = 42
 
 # 注册键里属于"别名 id"的那 6 个（能过 gate，因为它们在 _BY_ID 里）
 REGISTRY_ALIAS_KEYS = frozenset({
@@ -76,8 +76,8 @@ REGISTRY_ALIAS_KEYS = frozenset({
 # 走 result_card.py:107-112 那条三级回退链后仍拿不到专用 builder 的已注册方法
 REGISTERED_WITHOUT_REACHABLE_CARD = frozenset({
     "ai_item_review", "cohens_kappa", "composite_reliability", "criterion_validity",
-    "cvi", "fleiss_kappa", "friedman", "icc", "known_groups_validity",
-    "manova", "point_biserial", "split_half",
+    "cvi", "fleiss_kappa", "known_groups_validity",
+    "point_biserial", "split_half",
     "test_retest",
 })
 
@@ -209,7 +209,7 @@ class TestGateBlindSpots:
         without_handler = {
             d.method_id for d in METHOD_CATALOG if d.method_id not in runner.AnalysisRegistry
         }
-        assert len(without_handler) == 10, sorted(without_handler)
+        assert len(without_handler) == 9, sorted(without_handler)
 
     def test_shared_card_target_reports_three_methods_when_dropped(self):
         """反过来看：删掉被共用的那个键会一次报出 3 条 ⇒ 三型方法确实吊在同一个 builder 上。"""

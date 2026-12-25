@@ -596,3 +596,55 @@ def fleiss_kappa(df: pd.DataFrame, raters: list) -> ReliabilityResult:
         kappa_method="fleiss",
         warning=warning,
     )
+
+
+# ===========================================================================
+# v6.0 新增：决断值（CR / 极端分组法项目区分度分析）
+# ===========================================================================
+def item_discrimination_cr(
+    df: pd.DataFrame,
+    items: list,
+    ratio: float = 0.27,
+) -> pd.DataFrame:
+    """计算量表各题项的决断值（Critical Ratio, CR，高低 27% 极端分组 Welch t 检验）。
+
+    参考：吴明隆 (2010)《问卷统计分析实务》，常规以 |CR| >= 3.0 且 p < .05 视为区分度良好。
+    """
+    if not items or len(items) < 2:
+        raise ValueError("项目区分度分析至少需要 2 道题项。")
+    if not (0.05 <= ratio <= 0.45):
+        raise ValueError("分组比例 ratio 需在 [0.05, 0.45] 之间（常规为 0.27）。")
+
+    clean = df[items].apply(pd.to_numeric, errors="coerce").dropna()
+    n = len(clean)
+    k_grp = max(2, int(round(n * ratio)))
+    if n < 2 * k_grp:
+        raise ValueError(f"有效样本量不足（n={n}），无法按 {ratio:.0%} 划分高低分组。")
+
+    total = clean.sum(axis=1)
+    order = np.argsort(total.to_numpy(dtype=float))
+    low_idx = order[:k_grp]
+    high_idx = order[-k_grp:]
+
+    rows = []
+    for col in items:
+        vals = clean[col].to_numpy(dtype=float)
+        low_vals = vals[low_idx]
+        high_vals = vals[high_idx]
+        m_low = float(np.mean(low_vals))
+        m_high = float(np.mean(high_vals))
+        diff = m_high - m_low
+        t_stat, p_val = stats.ttest_ind(high_vals, low_vals, equal_var=False)
+        if not np.isfinite(t_stat):
+            t_stat, p_val = 0.0, 1.0
+        good = (abs(float(t_stat)) >= 3.0) and (float(p_val) < 0.05)
+        rows.append({
+            "题项": col,
+            "低分组均值": round(m_low, 3),
+            "高分组均值": round(m_high, 3),
+            "差值": round(diff, 3),
+            "CR (t值)": round(float(t_stat), 3),
+            "p值": round(float(p_val), 4),
+            "区分度判定": "✅ 良好" if good else "⚠ 偏弱",
+        })
+    return pd.DataFrame(rows)

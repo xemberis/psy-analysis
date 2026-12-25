@@ -34,20 +34,21 @@ from src.analysis.result_card import (
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 KNOWN_ISSUES_PATH = REPO_ROOT / "KNOWN_ISSUES.md"
 
-# ---- 实测基线（判据 2）----
-BASELINE_REGISTRY_KEY_COUNT = 44
-BASELINE_DISTINCT_BUILDER_COUNT = 29
+# ---- 实测基线（判据 2，v6 Batch 4 补齐 MANOVA/ICC/Friedman/CMV/Serial/ModMed/Invariance 7 张专用卡）----
+BASELINE_REGISTRY_KEY_COUNT = 51
+BASELINE_DISTINCT_BUILDER_COUNT = 36
 
 BASELINE_REGISTRY_KEYS = [
     "ancova", "ave_cr", "binary_logistic", "cfa", "chi_square", "chi_square_test",
-    "confirmatory_factor_analysis", "cronbach_alpha", "descriptive",
+    "common_method_bias", "confirmatory_factor_analysis", "cronbach_alpha", "descriptive",
     "discriminant_validity", "efa", "exploratory_factor_analysis", "factorial_anova",
-    "hierarchical_linear_model", "hierarchical_regression", "hlm", "independent_ttest",
-    "kruskal_wallis", "logistic_regression", "mann_whitney", "mann_whitney_u",
-    "mcdonalds_omega", "mediation", "mixed_anova", "mixed_effects", "moderation",
+    "friedman", "hierarchical_linear_model", "hierarchical_regression", "hlm", "icc",
+    "independent_ttest", "kruskal_wallis", "logistic_regression", "mann_whitney",
+    "mann_whitney_u", "manova", "mcdonalds_omega", "measurement_invariance", "mediation",
+    "mixed_anova", "mixed_effects", "moderated_mediation", "moderation",
     "multiple_regression", "omega", "one_sample_ttest", "one_way_anova", "paired_ttest",
     "partial_corr", "partial_correlation", "pearson_corr", "pearson_correlation",
-    "repeated_anova", "repeated_measures_anova", "sem", "spearman_corr",
+    "repeated_anova", "repeated_measures_anova", "sem", "serial_mediation", "spearman_corr",
     "spearman_correlation", "structural_equation_model", "two_way_anova", "wilcoxon",
     "wilcoxon_signed_rank",
 ]
@@ -70,16 +71,20 @@ BASELINE_ALIAS_GROUPS = {
     "_build_wilcoxon": ["wilcoxon", "wilcoxon_signed_rank"],
 }
 
-# 29 个去重后的 builder 函数名（实测取自同一批 python -c 探针）
+# 36 个去重后的 builder 函数名
 BASELINE_BUILDER_NAMES = {
     "_build_ancova", "_build_ave_cr", "_build_cfa", "_build_chi_square",
-    "_build_cronbach_alpha", "_build_descriptive", "_build_discriminant_validity", "_build_efa",
-    "_build_hierarchical_regression", "_build_hlm", "_build_independent_ttest", "_build_kruskal_wallis",
-    "_build_logistic_regression", "_build_mann_whitney", "_build_mcdonalds_omega", "_build_mediation",
-    "_build_mixed_anova", "_build_moderation", "_build_multiple_regression", "_build_one_sample_ttest",
-    "_build_one_way_anova", "_build_paired_ttest", "_build_partial_corr", "_build_pearson_corr",
-    "_build_repeated_anova", "_build_sem", "_build_spearman_corr", "_build_two_way_anova",
-    "_build_wilcoxon",
+    "_build_common_method_bias", "_build_cronbach_alpha", "_build_descriptive",
+    "_build_discriminant_validity", "_build_efa", "_build_friedman",
+    "_build_hierarchical_regression", "_build_hlm", "_build_icc",
+    "_build_independent_ttest", "_build_kruskal_wallis", "_build_logistic_regression",
+    "_build_mann_whitney", "_build_manova", "_build_mcdonalds_omega",
+    "_build_measurement_invariance", "_build_mediation", "_build_mixed_anova",
+    "_build_moderated_mediation", "_build_moderation", "_build_multiple_regression",
+    "_build_one_sample_ttest", "_build_one_way_anova", "_build_paired_ttest",
+    "_build_partial_corr", "_build_pearson_corr", "_build_repeated_anova",
+    "_build_sem", "_build_serial_mediation", "_build_spearman_corr",
+    "_build_two_way_anova", "_build_wilcoxon",
 }
 
 GENERIC_WARNING_RE = re.compile(r"方法 '([^']+)' 暂无专用结果卡模板")
@@ -147,53 +152,51 @@ class TestCardBuilderRegistrySnapshot:
             groups.setdefault(builder.__name__, []).append(key)
         assert {n: sorted(ks) for n, ks in groups.items() if len(ks) > 1} == BASELINE_ALIAS_GROUPS
 
-    def test_manova_and_icc_have_no_dedicated_key(self):
-        # KNOWN_ISSUES 两条边界的反向锁：一旦有人注册了专用卡，本条与下面的
-        # test_known_issues_rows_stay_in_sync_with_registry 一起翻红
-        assert "manova" not in _CARD_BUILDERS
-        assert "icc" not in _CARD_BUILDERS
-        assert get_card_builder_id("manova") is None
+    def test_manova_and_icc_have_dedicated_keys(self):
+        # v6 Batch 4：MANOVA 与 ICC 已补齐专用结果卡
+        assert "manova" in _CARD_BUILDERS
+        assert "icc" in _CARD_BUILDERS
+        assert get_card_builder_id("manova") == "manova"
+        assert get_card_builder_id("icc") == "icc"
         assert resolve_method_id("manova") == "manova"
 
     def test_known_issues_rows_stay_in_sync_with_registry(self):
-        # 双向锁：文档行存在 ⇔ 注册表无该键。给 manova/icc 补专用卡时，
-        # 不同步删掉 KNOWN_ISSUES 行就会在这里翻红（而不是只在上一例翻红）。
+        # 双向锁：文档行存在 ⇔ 注册表无该键。
         text = KNOWN_ISSUES_PATH.read_text(encoding="utf-8")
         manova_row = "| MANOVA 结果卡片缺失 |" in text
         icc_row = "| ICC 评估卡片缺失 |" in text
         assert manova_row is ("manova" not in _CARD_BUILDERS)
         assert icc_row is ("icc" not in _CARD_BUILDERS)
-        assert manova_row and icc_row
+        assert not manova_row and not icc_row
 
 
-# ---------------------------------------------------------------- MANOVA 走通用卡
+# ---------------------------------------------------------------- MANOVA 走专用卡 & 未知方法走通用卡
 
-class TestManovaFallsBackToGenericCard:
+class TestManovaDedicatedAndGenericFallback:
 
-    def test_manova_emits_generic_template_warning(self):
+    def test_manova_uses_dedicated_card(self):
         card = build_card_from_output({
             "test_type": "manova",
             "test_name_zh": "多元方差分析",
             "result": FakeManovaResult(),
         })
         assert isinstance(card, AnalysisResultCard)
-        assert card.warnings == ["方法 'manova' 暂无专用结果卡模板"]
-        m = GENERIC_WARNING_RE.match(card.warnings[0])
-        assert m and m.group(1) == "manova"
+        assert not [w for w in card.warnings if GENERIC_WARNING_RE.search(w)]
+        assert "MANOVA" in card.apa_text
 
-    def test_generic_card_only_records_result_type(self):
-        card = build_card_from_output({"test_type": "manova", "result": FakeManovaResult()})
+    def test_generic_card_records_result_type_for_unknown_method(self):
+        card = build_card_from_output({"test_type": "totally_unknown_method_xyz", "result": FakeManovaResult()})
         assert card.technical_notes == ["结果对象类型: FakeManovaResult"]
         assert card.effect_sizes == []
         assert card.tables == []
 
     def test_generic_card_without_result_leaves_technical_notes_empty(self):
-        card = build_card_from_output({"test_type": "manova"})
+        card = build_card_from_output({"test_type": "totally_unknown_method_xyz"})
         assert card.technical_notes == []
-        assert card.warnings == ["方法 'manova' 暂无专用结果卡模板"]
-        assert card.provenance == {"method_id": "manova", "generated_by": "AnalysisResultCard"}
+        assert card.warnings == ["方法 'totally_unknown_method_xyz' 暂无专用结果卡模板"]
+        assert card.provenance == {"method_id": "totally_unknown_method_xyz", "generated_by": "AnalysisResultCard"}
 
-    def test_manova_keeps_method_name_and_empty_apa_text(self):
+    def test_manova_keeps_method_name(self):
         card = build_card_from_output({
             "test_type": "manova", "test_name_zh": "多元方差分析", "result": FakeManovaResult()})
         assert card.method_id == "manova"
@@ -205,10 +208,9 @@ class TestManovaFallsBackToGenericCard:
         card = build_card_from_output({"test_type": "descriptive"})
         assert [w for w in card.warnings if GENERIC_WARNING_RE.search(w)] == []
 
-    @pytest.mark.parametrize("method_id", ["manova", "totally_unknown_method_xyz"])
-    def test_any_unregistered_id_takes_the_same_path(self, method_id):
-        card = build_card_from_output({"test_type": method_id})
-        assert card.warnings == [f"方法 '{method_id}' 暂无专用结果卡模板"]
+    def test_unregistered_id_takes_generic_path(self):
+        card = build_card_from_output({"test_type": "totally_unknown_method_xyz"})
+        assert card.warnings == ["方法 'totally_unknown_method_xyz' 暂无专用结果卡模板"]
 
 
 # ---------------------------------------------------------------- ICC 非独立卡片
@@ -241,9 +243,9 @@ class TestIccIsOnlyPartialSupportInsideHlmCard:
         assert card.effect_sizes == []
         assert "ICC" not in card.apa_text
 
-    def test_no_dedicated_icc_builder_key(self):
-        # ICC 只在 _build_hlm 内部被顺带处理，注册表里没有 icc / intraclass 键
-        assert not [k for k in _CARD_BUILDERS if "icc" in k or "intraclass" in k]
+    def test_dedicated_icc_builder_exists_and_hlm_keeps_aliases(self):
+        assert "icc" in _CARD_BUILDERS
+        assert _CARD_BUILDERS["icc"].__name__ == "_build_icc"
         groups = {}
         for key, builder in _CARD_BUILDERS.items():
             groups.setdefault(builder.__name__, []).append(key)

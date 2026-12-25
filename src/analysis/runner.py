@@ -909,8 +909,14 @@ def _run_mediation(df, plan, output):
         m_arg = mediators[0]
     else:
         m_arg = mediators
+    covs = getattr(plan, "covariates", None)
     try:
-        output["result"] = advanced.mediation_analysis(df, x, m_arg, y)
+        output["result"] = advanced.mediation_analysis(
+            df, x, m_arg, y,
+            n_bootstrap=int(getattr(plan, "n_bootstrap", 5000) or 5000),
+            seed=int(getattr(plan, "bootstrap_seed", 42) or 42),
+            covariates=list(covs) if covs else None,
+        )
         intervals = getattr(output["result"], "bootstrap_ci", None)
         if isinstance(intervals, pd.DataFrame) and not intervals.empty:
             output.setdefault("charts_data", {})["mediation_intervals"] = {
@@ -936,8 +942,118 @@ def _run_moderation(df, plan, output):
     if not m:
         output["errors"].append({"severity": "error", "message": "调节分析需要两个自变量（预测变量和调节变量）。"})
         return
-    result = advanced.moderation_analysis(df, x, m, y)
+    covs = getattr(plan, "covariates", None)
+    result = advanced.moderation_analysis(
+        df, x, m, y,
+        covariates=list(covs) if covs else None,
+    )
     output["result"] = result
+    if getattr(result, "simple_slopes", None) is not None and not result.simple_slopes.empty:
+        output.setdefault("charts_data", {})["simple_slopes"] = {
+            "table": result.simple_slopes, "x": x, "m": m, "y": y,
+        }
+    if getattr(result, "jn_result", None):
+        output.setdefault("charts_data", {})["johnson_neyman"] = {
+            "jn_result": result.jn_result, "x": x, "m": m,
+        }
+
+
+@_register("serial_mediation")
+def _run_serial_mediation(df, plan, output):
+    all_vars = plan.independent_vars + plan.dependent_vars
+    if len(all_vars) < 4:
+        output["errors"].append({
+            "severity": "error",
+            "message": "链式中介（PROCESS Model 6）需要按顺序指定 X、M1、M2、Y 共 4 个不同变量。",
+        })
+        return
+    x, m1, m2, y = all_vars[0], all_vars[1], all_vars[2], all_vars[-1]
+    covs = getattr(plan, "covariates", None)
+    try:
+        res = advanced.serial_mediation_analysis(
+            df, x, [m1, m2], y,
+            covariates=list(covs) if covs else None,
+            n_bootstrap=int(getattr(plan, "n_bootstrap", 5000) or 5000),
+            seed=int(getattr(plan, "bootstrap_seed", 42) or 42),
+        )
+        output["result"] = res
+        if isinstance(res.bootstrap_ci, pd.DataFrame) and not res.bootstrap_ci.empty:
+            output.setdefault("charts_data", {})["mediation_intervals"] = {
+                "table": res.bootstrap_ci, "variables": [x, m1, m2, y],
+            }
+    except advanced.MediationInputError as exc:
+        output["errors"].append({"severity": "error", "message": str(exc)})
+
+
+@_register("moderated_mediation")
+def _run_moderated_mediation(df, plan, output):
+    all_vars = plan.independent_vars + plan.dependent_vars
+    # 约定顺序：independent_vars = [X, M, W]（或 [X, M] + grouping_var=W），dependent_vars = [Y]
+    if len(plan.independent_vars) >= 3 and len(plan.dependent_vars) >= 1:
+        x, m, w = plan.independent_vars[0], plan.independent_vars[1], plan.independent_vars[2]
+        y = plan.dependent_vars[0]
+    elif len(plan.independent_vars) >= 2 and plan.grouping_var and len(plan.dependent_vars) >= 1:
+        x, m, w, y = plan.independent_vars[0], plan.independent_vars[1], plan.grouping_var, plan.dependent_vars[0]
+    elif len(all_vars) >= 4:
+        x, m, w, y = all_vars[0], all_vars[1], all_vars[2], all_vars[-1]
+    else:
+        output["errors"].append({
+            "severity": "error",
+            "message": "有调节的中介（PROCESS）需要指定 X、M、调节变量 W 和因变量 Y。",
+        })
+        return
+    covs = getattr(plan, "covariates", None)
+    try:
+        res = advanced.moderated_mediation_analysis(
+            df, x, m, y, w,
+            model_type=getattr(plan, "process_model", "model7") or "model7",
+            covariates=list(covs) if covs else None,
+            n_bootstrap=int(getattr(plan, "n_bootstrap", 5000) or 5000),
+            seed=int(getattr(plan, "bootstrap_seed", 42) or 42),
+        )
+        output["result"] = res
+        if isinstance(res.conditional_indirect, pd.DataFrame) and not res.conditional_indirect.empty:
+            output.setdefault("charts_data", {})["conditional_indirect"] = {
+                "table": res.conditional_indirect, "w": w,
+            }
+    except advanced.MediationInputError as exc:
+        output["errors"].append({"severity": "error", "message": str(exc)})
+
+
+@_register("common_method_bias")
+def _run_common_method_bias(df, plan, output):
+    from . import cmv as cmv_mod
+    items = plan.scale_items or plan.dependent_vars
+    factor_structure = getattr(plan, "factor_structure", None)
+    if not items and not factor_structure:
+        output["errors"].append({
+            "severity": "error",
+            "message": "共同方法偏差检验需要指定量表题项列表或因子结构。",
+        })
+        return
+    try:
+        output["result"] = cmv_mod.common_method_bias(
+            df, items=items or None, factor_structure=factor_structure,
+        )
+    except Exception as exc:
+        output["errors"].append({"severity": "error", "message": f"共同方法偏差检验失败：{exc}"})
+
+
+@_register("measurement_invariance")
+def _run_measurement_invariance(df, plan, output):
+    from . import invariance as inv_mod
+    factor_structure = getattr(plan, "factor_structure", None)
+    group_col = plan.grouping_var or (plan.independent_vars[0] if plan.independent_vars else None)
+    if not factor_structure or not group_col:
+        output["errors"].append({
+            "severity": "error",
+            "message": "测量不变性检验需要指定因子结构（factor_structure）和分组变量（grouping_var）。",
+        })
+        return
+    try:
+        output["result"] = inv_mod.measurement_invariance(df, factor_structure, group_col)
+    except Exception as exc:
+        output["errors"].append({"severity": "error", "message": f"测量不变性检验失败：{exc}"})
 
 
 # ===========================================================================

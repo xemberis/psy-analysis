@@ -16,6 +16,8 @@ from src.analysis.reliability import ReliabilityResult
 from src.analysis.cfa import CFAResult
 from src.analysis.sem import SEMResult
 from src.analysis.hlm import HLMResult
+from src.analysis.cmv import CMVResult
+from src.analysis.invariance import InvarianceResult
 from src.analysis.thresholds import (
     CFA as _TH_CFA,
     RMSEA as _TH_RMSEA,
@@ -289,6 +291,9 @@ def render_result_table(result):
                 # 回归系数表含不适用的横线，Arrow 不支持同一列混用文本与数值。
                 st.dataframe(table.astype("string").fillna(""), width="stretch", hide_index=True)
 
+    elif isinstance(result, AdvancedResult) and result.test_type in ("serial_mediation", "moderated_mediation", "moderation"):
+        _render_process_advanced(result)
+
     elif isinstance(result, ChiSquareResult):
         st.dataframe(result.contingency_table, width="stretch")
         r_cols = st.columns(4)
@@ -318,6 +323,12 @@ def render_result_table(result):
 
     elif isinstance(result, HLMResult):
         _render_hlm(result)
+
+    elif isinstance(result, CMVResult):
+        _render_cmv(result)
+
+    elif isinstance(result, InvarianceResult):
+        _render_invariance(result)
 
     elif isinstance(result, ValidityResult):
         _render_validity(result)
@@ -472,6 +483,79 @@ def _render_cfa(r: CFAResult):
     if r.warnings:
         for w in r.warnings:
             st.warning(w)
+
+
+def _render_process_advanced(r: AdvancedResult):
+    """渲染调节效应（含 JN）、链式中介（Model 6）与有调节的中介（PROCESS）。"""
+    if r.warning:
+        if r.warning.startswith("✅"):
+            st.success(r.warning)
+        else:
+            st.warning(r.warning)
+    if r.imm_table is not None and not r.imm_table.empty:
+        st.caption("**有调节的中介指数（IMM）：**")
+        st.dataframe(r.imm_table.astype("string").fillna(""), width="stretch", hide_index=True)
+    if r.conditional_indirect is not None and not r.conditional_indirect.empty:
+        st.caption("**不同调节变量水平下的条件间接效应（95% Bootstrap CI）：**")
+        st.dataframe(r.conditional_indirect.astype("string").fillna(""), width="stretch", hide_index=True)
+    elif r.bootstrap_ci is not None and not r.bootstrap_ci.empty:
+        st.caption("**Bootstrap 间接效应区间：**")
+        st.dataframe(r.bootstrap_ci.astype("string").fillna(""), width="stretch", hide_index=True)
+    if r.contrasts is not None and not r.contrasts.empty:
+        st.caption("**间接路径差值对比：**")
+        st.dataframe(r.contrasts.astype("string").fillna(""), width="stretch", hide_index=True)
+    if r.simple_slopes is not None and not r.simple_slopes.empty:
+        st.caption("**简单斜率检验（-1SD / M / +1SD）：**")
+        st.dataframe(r.simple_slopes, width="stretch", hide_index=True)
+    if r.jn_result:
+        bounds = r.jn_result.get("bounds_in_range") or []
+        pct = r.jn_result.get("pct_significant", 0.0)
+        b_txt = "、".join(f"{b:.3f}" for b in bounds) if bounds else "观测范围内无临界转换点"
+        st.info(f"Johnson-Neyman 显著域：临界点 = {b_txt}；样本中斜率显著占比 = {pct:.1f}%。")
+    with st.expander("路径系数与模型摘要", expanded=False):
+        if r.coef_table is not None and not r.coef_table.empty:
+            st.dataframe(r.coef_table.astype("string").fillna(""), width="stretch", hide_index=True)
+        if r.model_summary is not None and not r.model_summary.empty:
+            st.dataframe(r.model_summary.astype("string").fillna(""), width="stretch", hide_index=True)
+
+
+def _render_cmv(r: CMVResult):
+    """渲染共同方法偏差检验（Harman + ULMC）。"""
+    cols = st.columns(4)
+    cols[0].metric("Harman 首因子方差%", f"{r.harman_first_factor_pct:.2f}%", delta="<40% 通过" if r.harman_pass else "≥40% 预警")
+    cols[1].metric("首因子特征值", f"{r.harman_first_eigenvalue:.3f}")
+    cols[2].metric("特征值>1 因子数", str(r.harman_n_factors_gt1))
+    cols[3].metric("有效样本 N", str(r.n_obs))
+    if r.apa_text_zh:
+        if r.harman_pass and (r.ulmc_pass is not False):
+            st.success(r.apa_text_zh)
+        else:
+            st.warning(r.apa_text_zh)
+    if r.ulmc_comparison is not None and not r.ulmc_comparison.empty:
+        st.caption("**ULMC 控制未测单一方法潜因子法模型对比：**")
+        st.dataframe(r.ulmc_comparison.astype("string").fillna(""), width="stretch", hide_index=True)
+    for w in r.warnings or []:
+        st.caption(f"ℹ️ {w}")
+
+
+def _render_invariance(r: InvarianceResult):
+    """渲染多组 CFA 测量不变性检验结果。"""
+    cols = st.columns(3)
+    cols[0].metric("最高通过层级", r.highest_level)
+    cols[1].metric("分组变量", r.group_col)
+    cols[2].metric("组数", str(len(r.groups)))
+    if r.apa_text_zh:
+        if r.scalar_pass:
+            st.success(r.apa_text_zh)
+        elif r.metric_pass:
+            st.info(r.apa_text_zh)
+        else:
+            st.warning(r.apa_text_zh)
+    if r.comparison_table is not None and not r.comparison_table.empty:
+        st.caption("**多组 CFA 严格嵌套模型拟合对比（精确 ML 估计）：**")
+        st.dataframe(r.comparison_table.astype("string").fillna(""), width="stretch", hide_index=True)
+    for w in r.warnings or []:
+        st.warning(w)
 
 
 def _render_sem(r: SEMResult):

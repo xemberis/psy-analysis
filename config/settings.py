@@ -62,6 +62,11 @@ TEST_NAMES_ZH = {
     "mixed_anova": "混合设计方差分析",
     "hlm": "多层线性模型（HLM）",
     "sem": "结构方程模型（SEM）",
+    # v6.0：心理测量与 PROCESS 高级模型
+    "common_method_bias": "共同方法偏差检验（CMV）",
+    "serial_mediation": "链式中介效应分析（Model 6）",
+    "moderated_mediation": "有调节的中介分析（PROCESS）",
+    "measurement_invariance": "多组 CFA 测量不变性检验",
 }
 
 

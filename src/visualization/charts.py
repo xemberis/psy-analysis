@@ -1,5 +1,6 @@
 """Plotly 图表工厂函数"""
 
+from typing import Optional
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
@@ -671,6 +672,131 @@ def interaction_plot(
     return fig
 
 
+def johnson_neyman_plot(
+    jn_result: dict,
+    x_name: str = "X",
+    m_name: str = "W",
+    title: Optional[str] = None,
+) -> go.Figure:
+    """Johnson-Neyman 调节效应显著域图（条件斜率曲线 + 95% 置信带 + 临界边界竖线）。"""
+    jn_df = jn_result.get("jn_table")
+    if not isinstance(jn_df, pd.DataFrame) or jn_df.empty:
+        raise ValueError("缺少有效的 Johnson-Neyman 网格数据。")
+
+    fig = go.Figure()
+    w = jn_df["W"].to_numpy(dtype=float)
+    slope = jn_df["slope"].to_numpy(dtype=float)
+    lo = jn_df["ci_lower"].to_numpy(dtype=float)
+    hi = jn_df["ci_upper"].to_numpy(dtype=float)
+
+    # 95% 置信带
+    fig.add_trace(go.Scatter(
+        x=np.concatenate([w, w[::-1]]),
+        y=np.concatenate([hi, lo[::-1]]),
+        fill="toself",
+        fillcolor="rgba(68, 114, 196, 0.18)",
+        line=dict(color="rgba(255,255,255,0)"),
+        name="95% 置信区间",
+        hoverinfo="skip",
+    ))
+    fig.add_trace(go.Scatter(
+        x=w, y=slope, mode="lines",
+        line=dict(color=COLOR_PALETTE[0], width=2.5),
+        name=f"{x_name} 条件斜率",
+    ))
+    fig.add_hline(y=0, line_dash="dash", line_color="gray", opacity=0.7)
+
+    for bound in jn_result.get("bounds_in_range") or []:
+        fig.add_vline(
+            x=float(bound), line_dash="dot", line_color="#C0392B",
+            annotation_text=f"JN = {float(bound):.2f}",
+            annotation_position="top",
+        )
+
+    pct = jn_result.get("pct_significant", 0.0)
+    fig.update_layout(**_base_layout(
+        title or f"Johnson-Neyman 显著域图（显著样本占比 {pct:.1f}%）",
+        xlabel=f"调节变量 ({m_name})",
+        ylabel=f"{x_name} 对因变量的简单斜率",
+    ))
+    return fig
+
+
+def simple_slopes_plot(
+    simple_slopes_df: pd.DataFrame,
+    x_name: str = "X",
+    m_name: str = "W",
+    y_name: str = "Y",
+    title: Optional[str] = None,
+) -> go.Figure:
+    """调节效应简单斜率图（-1SD / M / +1SD 三条直线）。"""
+    if not isinstance(simple_slopes_df, pd.DataFrame) or simple_slopes_df.empty:
+        raise ValueError("缺少简单斜率数据。")
+
+    fig = go.Figure()
+    x_grid = np.array([-1.0, 0.0, 1.0])
+    x_labels = [f"{x_name} (-1SD)", f"{x_name} (M)", f"{x_name} (+1SD)"]
+    lvl_col = simple_slopes_df.columns[0]
+    for i, (_, row) in enumerate(simple_slopes_df.iterrows()):
+        slope = float(row.get("简单斜率", 0.0))
+        p_val = float(row.get("p", 1.0))
+        sig_tag = "*" if p_val < 0.05 else "ns"
+        fig.add_trace(go.Scatter(
+            x=x_labels,
+            y=slope * x_grid,
+            mode="lines+markers",
+            name=f"{row[lvl_col]} (b={slope:.3f}, {sig_tag})",
+            line=dict(color=COLOR_PALETTE[i % len(COLOR_PALETTE)], width=2.5),
+            marker=dict(size=8),
+        ))
+    fig.update_layout(**_base_layout(
+        title or f"{m_name} 的调节效应简单斜率图",
+        xlabel=x_name,
+        ylabel=f"{y_name} 预测变化",
+    ))
+    return fig
+
+
+def conditional_indirect_plot(
+    cond_df: pd.DataFrame,
+    w_name: str = "W",
+    title: Optional[str] = None,
+) -> go.Figure:
+    """有调节的中介条件间接效应误差棒图（-1SD / M / +1SD）。"""
+    if not isinstance(cond_df, pd.DataFrame) or cond_df.empty:
+        raise ValueError("缺少条件间接效应数据。")
+
+    lvl_col = cond_df.columns[0]
+    est_col = "条件间接效应 (β)" if "条件间接效应 (β)" in cond_df.columns else cond_df.columns[1]
+    labels = cond_df[lvl_col].astype(str).tolist()
+    est = cond_df[est_col].astype(float).tolist()
+    lo = cond_df["CI下限"].astype(float).tolist()
+    hi = cond_df["CI上限"].astype(float).tolist()
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=labels,
+        y=est,
+        mode="markers+lines",
+        marker=dict(size=10, color=COLOR_PALETTE[0]),
+        line=dict(color=COLOR_PALETTE[0], width=2),
+        error_y=dict(
+            type="data",
+            symmetric=False,
+            array=[h - e for h, e in zip(hi, est)],
+            arrayminus=[e - l for e, l in zip(est, lo)],
+        ),
+        name="条件间接效应",
+    ))
+    fig.add_hline(y=0, line_dash="dash", line_color="gray", opacity=0.7)
+    fig.update_layout(**_base_layout(
+        title or f"不同 {w_name} 水平下的条件间接效应（95% Bootstrap CI）",
+        xlabel=f"调节变量水平 ({w_name})",
+        ylabel="条件间接效应 (β)",
+    ))
+    return fig
+
+
 def build_result_charts(charts_data: dict, df: pd.DataFrame, *, limit=None):
     """页面与导出共用图表清单、顺序和样本。单张绘制失败不影响其他结果。"""
     charts: list = []  # list of (fig, chart_type_zh, variables)
@@ -763,4 +889,19 @@ def build_result_charts(charts_data: dict, df: pd.DataFrame, *, limit=None):
             _safe("配对箱线图", list(cols[:2]),
                   lambda: box_plot(df, list(cols[:2]), None,
                                    title=f"{cols[0]} 与 {cols[1]} 箱线图对比"))
+    if "simple_slopes" in charts_data:
+        ss = charts_data["simple_slopes"]
+        if isinstance(ss, dict) and isinstance(ss.get("table"), pd.DataFrame):
+            _safe("简单斜率图", [ss.get("x", "X"), ss.get("m", "W")],
+                  lambda: simple_slopes_plot(ss["table"], ss.get("x", "X"), ss.get("m", "W"), ss.get("y", "Y")))
+    if "johnson_neyman" in charts_data:
+        jn = charts_data["johnson_neyman"]
+        if isinstance(jn, dict) and isinstance(jn.get("jn_result"), dict):
+            _safe("Johnson-Neyman 显著域图", [jn.get("x", "X"), jn.get("m", "W")],
+                  lambda: johnson_neyman_plot(jn["jn_result"], jn.get("x", "X"), jn.get("m", "W")))
+    if "conditional_indirect" in charts_data:
+        ci_d = charts_data["conditional_indirect"]
+        if isinstance(ci_d, dict) and isinstance(ci_d.get("table"), pd.DataFrame):
+            _safe("条件间接效应图", [ci_d.get("w", "W")],
+                  lambda: conditional_indirect_plot(ci_d["table"], ci_d.get("w", "W")))
     return charts, skipped

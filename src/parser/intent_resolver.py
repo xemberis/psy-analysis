@@ -50,6 +50,14 @@ class AnalysisPlan:
     item_ranges: Optional[Dict[str, Tuple[float, float]]] = None
     # 作为正式字段保存，避免替换变量、保存项目或重新载入时丢失选择。
     missing_strategy: str = "listwise"
+    # v6.0 新增：PROCESS / HLM / 元分析 / 纵向模型可选参数（默认向后兼容）
+    process_model: str = "model7"
+    n_bootstrap: int = 5000
+    bootstrap_seed: int = 42
+    random_slopes: List[str] = field(default_factory=list)
+    centering: str = "none"
+    meta_cols: Dict[str, Any] = field(default_factory=dict)
+    longitudinal_waves: List[Any] = field(default_factory=list)
 
 
 def _score_test_types(tokens: list, col_types: dict) -> list:

@@ -1682,6 +1682,233 @@ def _build_hlm(card: AnalysisResultCard, output: dict):
         card.warnings.append(f"平均组大小仅 {avg_group_size:.1f}，组内样本过少可能影响估计精度")
 
 
+def _build_manova(card: AnalysisResultCard, output: dict):
+    """多元方差分析（MANOVA）专用结果卡。"""
+    result = output.get("result")
+    if not result:
+        card.warnings.append("MANOVA 未产生结果")
+        return
+
+    mv = getattr(result, "multivariate_tests", None)
+    dvs = card.variables.get("dependent", ["因变量组"])
+    iv = (card.variables.get("independent") or ["分组变量"])[0]
+    wilks_val = getattr(result, "wilks_lambda", None)
+    p_val = getattr(result, "p_value", None)
+    f_val = getattr(result, "f_value", None)
+    eta2 = getattr(result, "partial_eta_sq", None)
+
+    if isinstance(mv, pd.DataFrame) and not mv.empty:
+        # 优先提取 Wilks' Lambda 行
+        row = mv.iloc[0]
+        for _, r in mv.iterrows():
+            if "wilks" in str(r.iloc[0]).lower():
+                row = r
+                break
+        if wilks_val is None:
+            for c in ("统计量", "Value", "Wilks' λ", "value"):
+                if c in row and pd.notna(row[c]):
+                    try:
+                        wilks_val = float(row[c])
+                        break
+                    except (TypeError, ValueError):
+                        pass
+        if f_val is None:
+            for c in ("F", "F Value", "f"):
+                if c in row and pd.notna(row[c]):
+                    try:
+                        f_val = float(row[c])
+                        break
+                    except (TypeError, ValueError):
+                        pass
+        if p_val is None:
+            for c in ("p", "Pr > F", "p_value"):
+                if c in row and pd.notna(row[c]):
+                    try:
+                        p_val = float(row[c])
+                        break
+                    except (TypeError, ValueError):
+                        pass
+
+    parts = [f"多元方差分析（MANOVA）检验了{iv}对多元因变量（{', '.join(dvs)}）的联合效应"]
+    if wilks_val is not None:
+        parts.append(f"Wilks' Λ = {wilks_val:.3f}")
+        card.effect_sizes.append({"name": "Wilks' Λ", "value": float(wilks_val)})
+    if f_val is not None:
+        parts.append(f"F = {f_val:.3f}")
+    if p_val is not None:
+        parts.append(f"p = {p_val:.4f}")
+    if eta2 is not None:
+        parts.append(f"η²p = {eta2:.3f}")
+        card.effect_sizes.append({"name": "η²p", "value": float(eta2)})
+
+    card.apa_text = "，".join(parts) + "。"
+    if p_val is not None:
+        card.plain_language_summary = (
+            f"{iv}对多个因变量的综合影响{'达到统计显著水平' if p_val < 0.05 else '未达到统计显著水平'}。"
+        )
+    else:
+        card.plain_language_summary = f"已完成{iv}对多个因变量的多元方差分析。"
+
+
+def _build_icc(card: AnalysisResultCard, output: dict):
+    """组内相关系数（ICC）独立评分者一致性结果卡。"""
+    result = output.get("result")
+    if not result:
+        card.warnings.append("ICC 分析未产生结果")
+        return
+
+    icc_val = getattr(result, "icc_value", None)
+    if icc_val is None:
+        icc_val = getattr(result, "alpha", None)
+    icc_type = getattr(result, "icc_type", "ICC2") or "ICC2"
+    ci_lo = getattr(result, "ci_lower", None)
+    ci_hi = getattr(result, "ci_upper", None)
+    n_cases = getattr(result, "n_cases", None)
+    n_items = getattr(result, "n_items", None)
+
+    if isinstance(icc_val, Real) and isfinite(float(icc_val)):
+        val = float(icc_val)
+        level = "优秀" if val >= 0.90 else ("良好" if val >= 0.75 else ("中等" if val >= 0.50 else "偏低"))
+        apa = f"组内相关系数（{icc_type}）= {val:.3f}"
+        if isinstance(ci_lo, Real) and isinstance(ci_hi, Real) and isfinite(float(ci_lo)) and isfinite(float(ci_hi)):
+            apa += f"，95% CI [{float(ci_lo):.3f}, {float(ci_hi):.3f}]"
+        if n_items is not None and n_cases is not None:
+            apa += f"（{n_items} 位评分者，N = {n_cases}）"
+        apa += f"，评分者一致性{level}（Koo & Li, 2016）。"
+        card.apa_text = apa
+        eff = {"name": str(icc_type), "value": val}
+        if isinstance(ci_lo, Real) and isinstance(ci_hi, Real) and isfinite(float(ci_lo)) and isfinite(float(ci_hi)):
+            eff.update(ci_low=float(ci_lo), ci_high=float(ci_hi))
+        card.effect_sizes.append(eff)
+        card.plain_language_summary = f"多位评分者的一致性为 {val:.3f}（{level}）。"
+        if val < 0.50:
+            card.warnings.append("ICC < 0.50，评分者一致性偏低，建议核对评分标准或增加培训。")
+    else:
+        card.warnings.append("ICC 结果缺少有效估计值")
+
+
+def _build_friedman(card: AnalysisResultCard, output: dict):
+    """Friedman 非参数重复测量检验专用结果卡。"""
+    result = output.get("result")
+    if not result:
+        card.warnings.append("Friedman 检验未产生结果")
+        return
+
+    stat = getattr(result, "statistic", None)
+    p_val = getattr(result, "p_value", None)
+    w_val = getattr(result, "effect_size", None)
+    dvs = card.variables.get("dependent", ["条件"])
+
+    if stat is not None and p_val is not None:
+        df = max(1, len(dvs) - 1)
+        sig = "显著" if p_val < 0.05 else "不显著"
+        apa = f"Friedman 检验结果显示，多个重复测量条件间差异{sig}，χ²({df}) = {float(stat):.3f}, p = {float(p_val):.4f}"
+        if w_val is not None and isfinite(float(w_val)):
+            apa += f", Kendall's W = {float(w_val):.3f}"
+            card.effect_sizes.append({"name": "Kendall's W", "value": float(w_val)})
+        card.apa_text = apa + "。"
+        card.plain_language_summary = (
+            f"不同测量条件下的秩次差异{'达到统计显著水平' if p_val < 0.05 else '未达到统计显著水平'}（非参数检验）。"
+        )
+    else:
+        card.warnings.append("Friedman 检验结果缺少关键统计量")
+
+
+def _build_common_method_bias(card: AnalysisResultCard, output: dict):
+    """共同方法偏差（Harman + ULMC）专用结果卡。"""
+    result = output.get("result")
+    if not result:
+        card.warnings.append("共同方法偏差检验未产生结果")
+        return
+
+    first_pct = getattr(result, "harman_first_factor_pct", None)
+    harman_pass = getattr(result, "harman_pass", True)
+    card.apa_text = getattr(result, "apa_text_zh", "") or ""
+    if first_pct is not None:
+        card.effect_sizes.append({"name": "Harman 首因子方差解释率(%)", "value": float(first_pct)})
+    d_cfi = getattr(result, "delta_cfi", None)
+    d_rmsea = getattr(result, "delta_rmsea", None)
+    if d_cfi is not None:
+        card.effect_sizes.append({"name": "ULMC ΔCFI", "value": float(d_cfi)})
+    if d_rmsea is not None:
+        card.effect_sizes.append({"name": "ULMC ΔRMSEA", "value": float(d_rmsea)})
+
+    ulmc_pass = getattr(result, "ulmc_pass", None)
+    overall_ok = harman_pass and (ulmc_pass is not False)
+    card.plain_language_summary = (
+        "共同方法偏差检验未发现严重偏差，可继续后续结构关系分析。"
+        if overall_ok
+        else "共同方法偏差指标偏高，建议采用多源/多时点数据或在讨论中说明局限。"
+    )
+    for w in getattr(result, "warnings", []) or []:
+        card.technical_notes.append(w)
+
+
+def _build_serial_mediation(card: AnalysisResultCard, output: dict):
+    """链式中介（PROCESS Model 6）专用结果卡。"""
+    result = output.get("result")
+    if not result:
+        card.warnings.append("链式中介分析未产生结果")
+        return
+
+    bci = getattr(result, "bootstrap_ci", None)
+    parts = ["链式中介效应分析（PROCESS Model 6）结果："]
+    if isinstance(bci, pd.DataFrame) and not bci.empty:
+        for _, row in bci.iterrows():
+            eff_name = str(row.get("效应", ""))
+            beta = row.get("β")
+            lo = row.get("CI下限")
+            hi = row.get("CI上限")
+            if beta is not None and lo is not None and hi is not None:
+                parts.append(f"{eff_name}: β = {float(beta):.3f}, 95% CI [{float(lo):.3f}, {float(hi):.3f}]")
+                card.effect_sizes.append({
+                    "name": eff_name, "value": float(beta), "ci_low": float(lo), "ci_high": float(hi),
+                })
+    card.apa_text = "；".join(parts) + "。"
+    card.plain_language_summary = getattr(result, "warning", "") or "已完成链式中介路径与对比检验。"
+
+
+def _build_moderated_mediation(card: AnalysisResultCard, output: dict):
+    """有调节的中介（PROCESS Model 7/8/14/15/58/59）专用结果卡。"""
+    result = output.get("result")
+    if not result:
+        card.warnings.append("有调节的中介分析未产生结果")
+        return
+
+    imm = getattr(result, "imm_table", None)
+    parts = ["有调节的中介效应分析（PROCESS）结果："]
+    if isinstance(imm, pd.DataFrame) and not imm.empty:
+        row = imm.iloc[0]
+        label = str(row.get("指标", "IMM"))
+        est = float(row.get("估计值", 0.0))
+        lo = float(row.get("CI下限", 0.0))
+        hi = float(row.get("CI上限", 0.0))
+        parts.append(f"{label} = {est:.3f}, 95% Bootstrap CI [{lo:.3f}, {hi:.3f}]")
+        card.effect_sizes.append({"name": label, "value": est, "ci_low": lo, "ci_high": hi})
+    card.apa_text = "；".join(parts) + "。"
+    card.plain_language_summary = getattr(result, "warning", "") or "已完成有调节的中介效应检验。"
+
+
+def _build_measurement_invariance(card: AnalysisResultCard, output: dict):
+    """多组 CFA 测量不变性专用结果卡。"""
+    result = output.get("result")
+    if not result:
+        card.warnings.append("测量不变性检验未产生结果")
+        return
+
+    card.apa_text = getattr(result, "apa_text_zh", "") or ""
+    highest = getattr(result, "highest_level", "未通过")
+    card.plain_language_summary = f"多组 CFA 测量不变性检验最高通过「{highest}」水平。"
+    comp = getattr(result, "comparison_table", None)
+    if isinstance(comp, pd.DataFrame) and not comp.empty:
+        for _, row in comp.iterrows():
+            cfi = row.get("CFI")
+            if isinstance(cfi, Real) and isfinite(float(cfi)):
+                card.effect_sizes.append({"name": f"{row['模型']} CFI", "value": float(cfi)})
+    for w in getattr(result, "warnings", []) or []:
+        card.warnings.append(w)
+
+
 def _generic_card(card: AnalysisResultCard, output: dict):
     """通用 fallback：从 result 属性中提取基本信息。"""
     result = output.get("result")
@@ -1700,17 +1927,22 @@ _CARD_BUILDERS = {
     "repeated_anova": _build_repeated_anova,
     "repeated_measures_anova": _build_repeated_anova,
     "mediation": _build_mediation,
+    "serial_mediation": _build_serial_mediation,
     "moderation": _build_moderation,
+    "moderated_mediation": _build_moderated_mediation,
     "cronbach_alpha": _build_cronbach_alpha,
     "two_way_anova": _build_two_way_anova,
     "factorial_anova": _build_two_way_anova,
     "mixed_anova": _build_mixed_anova,
     "ancova": _build_ancova,
+    "manova": _build_manova,
+    "icc": _build_icc,
     "mann_whitney": _build_mann_whitney,
     "mann_whitney_u": _build_mann_whitney,
     "wilcoxon": _build_wilcoxon,
     "wilcoxon_signed_rank": _build_wilcoxon,
     "kruskal_wallis": _build_kruskal_wallis,
+    "friedman": _build_friedman,
     "hierarchical_regression": _build_hierarchical_regression,
     "logistic_regression": _build_logistic_regression,
     "binary_logistic": _build_logistic_regression,
@@ -1731,6 +1963,8 @@ _CARD_BUILDERS = {
     "structural_equation_model": _build_sem,
     "ave_cr": _build_ave_cr,
     "discriminant_validity": _build_discriminant_validity,
+    "common_method_bias": _build_common_method_bias,
+    "measurement_invariance": _build_measurement_invariance,
     "hlm": _build_hlm,
     "hierarchical_linear_model": _build_hlm,
     "mixed_effects": _build_hlm,
