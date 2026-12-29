@@ -211,6 +211,36 @@ def catalog():
                 ),
             ],
         ),
+        (
+            "two_way_rm_anova",
+            "双因素重复测量方差分析",
+            "组间与前后测",
+            4,
+            36,
+            0,
+            "全被试内 A×B 宽表设计（每行一名被试）。按 A1B1、A1B2…A2B1、A2B2 行优先顺序选取全部 A×B 个测量列，并填写两因素水平名称。",
+            [
+                _field("factor_a_name", "因素 A 名称", "json", "因素A", example='"情绪效价"'),
+                _field(
+                    "factor_a_levels",
+                    "因素 A 水平列表（至少 2 级）",
+                    "json",
+                    ["A1", "A2"],
+                    required=True,
+                    example='["积极", "消极"]',
+                ),
+                _field("factor_b_name", "因素 B 名称", "json", "因素B", example='"一致性"'),
+                _field(
+                    "factor_b_levels",
+                    "因素 B 水平列表（至少 2 级）",
+                    "json",
+                    ["B1", "B2"],
+                    required=True,
+                    example='["一致", "不一致"]',
+                ),
+                confidence,
+            ],
+        ),
     ]
     return [
         {
@@ -1131,6 +1161,213 @@ def _mixed(df, definition, variables, groups, options):
     return result
 
 
+def _helmert_orthonormal(k: int):
+    import numpy as np
+
+    mat = np.zeros((k - 1, k), dtype=float)
+    for i in range(k - 1):
+        mat[i, : i + 1] = 1.0
+        mat[i, i + 1] = -(i + 1)
+        mat[i] /= math.sqrt((i + 1) * (i + 2))
+    return mat
+
+
+def _gg_epsilon(cov_matrix, df1: int) -> float:
+    import numpy as np
+
+    if df1 <= 1:
+        return 1.0
+    tr = float(np.trace(cov_matrix))
+    tr_sq = float(np.trace(cov_matrix @ cov_matrix))
+    if tr_sq <= 0 or not math.isfinite(tr) or not math.isfinite(tr_sq):
+        return 1.0
+    eps = (tr * tr) / (df1 * tr_sq)
+    return float(max(1.0 / df1, min(1.0, eps)))
+
+
+def _two_way_rm_anova(df, definition, variables, options):
+    import numpy as np
+    import pandas as pd
+    from scipy import stats
+
+    fa_name = str(options.get("factor_a_name") or "因素A").strip() or "因素A"
+    fb_name = str(options.get("factor_b_name") or "因素B").strip() or "因素B"
+    fa_levels = options.get("factor_a_levels")
+    fb_levels = options.get("factor_b_levels")
+    if (
+        not isinstance(fa_levels, list)
+        or not isinstance(fb_levels, list)
+        or len(fa_levels) < 2
+        or len(fb_levels) < 2
+        or any(not str(x).strip() for x in fa_levels + fb_levels)
+    ):
+        raise ValueError("请为因素 A 与因素 B 各填写至少 2 个有效水平名称。")
+    fa_levels = [str(x).strip() for x in fa_levels]
+    fb_levels = [str(x).strip() for x in fb_levels]
+    a, b = len(fa_levels), len(fb_levels)
+    if len(variables) != a * b:
+        raise ValueError(
+            f"所选列数（{len(variables)}）与 {fa_name}({a}) × {fb_name}({b}) = {a * b} 不一致，请按行优先顺序选择全部条件列。"
+        )
+
+    work = df[variables].apply(pd.to_numeric, errors="coerce")
+    complete = work.dropna(axis=0, how="any")
+    n = len(complete)
+    if n < 3:
+        raise ValueError("完整观测被试不足 3 人，无法执行双因素重复测量方差分析。")
+
+    raw = complete.to_numpy(dtype=float)
+    y = raw.reshape(n, a, b)
+
+    grand = y.mean()
+    m_s = y.mean(axis=(1, 2), keepdims=True)
+    m_a = y.mean(axis=(0, 2), keepdims=True)
+    m_b = y.mean(axis=(0, 1), keepdims=True)
+    m_ab = y.mean(axis=0, keepdims=True)
+    m_sa = y.mean(axis=2, keepdims=True)
+    m_sb = y.mean(axis=1, keepdims=True)
+
+    ss_a = float(n * b * np.sum((m_a - grand) ** 2))
+    ss_b = float(n * a * np.sum((m_b - grand) ** 2))
+    ss_ab = float(n * np.sum((m_ab - m_a - m_b + grand) ** 2))
+    ss_s = float(a * b * np.sum((m_s - grand) ** 2))
+    ss_sa = float(b * np.sum((m_sa - m_s - m_a + grand) ** 2))
+    ss_sb = float(a * np.sum((m_sb - m_s - m_b + grand) ** 2))
+    ss_sab = float(np.sum((y - m_sa - m_sb - m_ab + m_s + m_a + m_b - grand) ** 2))
+    ss_total_err = ss_s + ss_sa + ss_sb + ss_sab
+
+    df_a, df_sa = a - 1, (n - 1) * (a - 1)
+    df_b, df_sb = b - 1, (n - 1) * (b - 1)
+    df_ab, df_sab = (a - 1) * (b - 1), (n - 1) * (a - 1) * (b - 1)
+
+    pa = _helmert_orthonormal(a)
+    pb = _helmert_orthonormal(b)
+    sa_mat = y.mean(axis=2)
+    sb_mat = y.mean(axis=1)
+    eps_a = _gg_epsilon(np.cov((sa_mat @ pa.T), rowvar=False, ddof=1), df_a) if df_a > 1 else 1.0
+    eps_b = _gg_epsilon(np.cov((sb_mat @ pb.T), rowvar=False, ddof=1), df_b) if df_b > 1 else 1.0
+    pab = np.kron(pa, pb)
+    eps_ab = _gg_epsilon(np.cov((raw @ pab.T), rowvar=False, ddof=1), df_ab) if df_ab > 1 else 1.0
+
+    def effect_row(name, ss_eff, df1, ss_err, df2, eps):
+        ms_eff = ss_eff / df1
+        ms_err = ss_err / df2
+        f_val = ms_eff / ms_err if ms_err > 0 else float("inf")
+        p_raw = float(stats.f.sf(f_val, df1, df2)) if math.isfinite(f_val) else 0.0
+        p_gg = float(stats.f.sf(f_val, df1 * eps, df2 * eps)) if math.isfinite(f_val) else 0.0
+        eta_p = ss_eff / (ss_eff + ss_err) if (ss_eff + ss_err) > 0 else 0.0
+        eta_g = ss_eff / (ss_eff + ss_total_err) if (ss_eff + ss_total_err) > 0 else 0.0
+        return {
+            "name": name,
+            "ss": ss_eff,
+            "df1": df1,
+            "df2": df2,
+            "ms": ms_eff,
+            "f": f_val,
+            "p": p_raw,
+            "eps": eps,
+            "p_gg": p_gg,
+            "eta_p": eta_p,
+            "eta_g": eta_g,
+        }
+
+    eff_a = effect_row(fa_name, ss_a, df_a, ss_sa, df_sa, eps_a)
+    eff_b = effect_row(fb_name, ss_b, df_b, ss_sb, df_sb, eps_b)
+    eff_ab = effect_row(f"{fa_name} × {fb_name}", ss_ab, df_ab, ss_sab, df_sab, eps_ab)
+
+    anova_table = _table(
+        "双因素重复测量方差分析表",
+        ["效应", "SS", "df1", "df2", "MS", "F", "原始 p", "GG ε", "GG 校正 p", "偏 η²", "广义 η²"],
+        [
+            [e["name"], e["ss"], e["df1"], e["df2"], e["ms"], e["f"], e["p"], e["eps"], e["p_gg"], e["eta_p"], e["eta_g"]]
+            for e in (eff_a, eff_b, eff_ab)
+        ],
+    )
+
+    cell_rows = []
+    for i, la in enumerate(fa_levels):
+        for j, lb in enumerate(fb_levels):
+            col_vals = y[:, i, j]
+            cell_rows.append([la, lb, variables[i * b + j], n, float(col_vals.mean()), float(col_vals.std(ddof=1))])
+    desc_table = _table(
+        "各条件边际描述统计",
+        [fa_name, fb_name, "变量列", "N", "均值 M", "标准差 SD"],
+        cell_rows,
+    )
+    tables = [anova_table, desc_table]
+    warnings = []
+    if len(df) > n:
+        warnings.append(f"原始 {len(df)} 行中剔除了 {len(df) - n} 名存在缺失值的被试（完整观测 N = {n}）。")
+
+    if eff_ab["p_gg"] < 0.05:
+        n_pairs = b * (a * (a - 1) // 2)
+        pair_rows = []
+        for j, lb in enumerate(fb_levels):
+            for i1 in range(a):
+                for i2 in range(i1 + 1, a):
+                    diff = y[:, i1, j] - y[:, i2, j]
+                    t_res = stats.ttest_rel(y[:, i1, j], y[:, i2, j])
+                    sd_d = float(diff.std(ddof=1))
+                    d_z = float(diff.mean() / sd_d) if sd_d > 0 else 0.0
+                    p_val = float(t_res.pvalue)
+                    pair_rows.append(
+                        [
+                            lb,
+                            fa_levels[i1],
+                            fa_levels[i2],
+                            float(diff.mean()),
+                            float(t_res.statistic),
+                            n - 1,
+                            p_val,
+                            min(1.0, p_val * n_pairs),
+                            d_z,
+                        ]
+                    )
+        tables.append(
+            _table(
+                "交互作用简单效应配对比较（Bonferroni 校正）",
+                [fb_name, f"{fa_name} 水平1", f"{fa_name} 水平2", "均值差", "配对 t", "df", "原始 p", "Bonferroni p", "Cohen's dz"],
+                pair_rows,
+            )
+        )
+        warnings.append(f"交互作用显著，已按 {fb_name} 各水平展开 {fa_name} 的配对简单效应比较（Bonferroni 校正，共 {n_pairs} 对）。")
+
+    metrics = {
+        "f_a": eff_a["f"],
+        "p_a": eff_a["p_gg"],
+        "eta_p_a": eff_a["eta_p"],
+        "f_b": eff_b["f"],
+        "p_b": eff_b["p_gg"],
+        "eta_p_b": eff_b["eta_p"],
+        "f_ab": eff_ab["f"],
+        "p_ab": eff_ab["p_gg"],
+        "eta_p_ab": eff_ab["eta_p"],
+        "gg_eps_ab": eff_ab["eps"],
+    }
+    result = _base(
+        definition,
+        len(df),
+        n,
+        {
+            "method": definition["id"],
+            "factor_a_name": fa_name,
+            "factor_a_levels": fa_levels,
+            "factor_b_name": fb_name,
+            "factor_b_levels": fb_levels,
+            "missing_strategy": "listwise",
+            "confidence": float(options.get("confidence", 0.95)),
+        },
+        tables,
+        f"完整被试 N = {n}。{fa_name} 主效应 F({df_a}, {df_sa}) = {eff_a['f']:.3f}, p = {eff_a['p_gg']:.4g}, 偏 η² = {eff_a['eta_p']:.3f}；"
+        f"{fb_name} 主效应 F({df_b}, {df_sb}) = {eff_b['f']:.3f}, p = {eff_b['p_gg']:.4g}, 偏 η² = {eff_b['eta_p']:.3f}；"
+        f"交互效应 F({df_ab}, {df_sab}) = {eff_ab['f']:.3f}, p = {eff_ab['p_gg']:.4g}, 偏 η² = {eff_ab['eta_p']:.3f}。",
+        warnings,
+        statistics=metrics,
+    )
+    result["unit"] = "被试"
+    return result
+
+
 def analyze(df, plan):
     definition, variables, groups, options = _validated(df, plan)
     method = definition["id"]
@@ -1144,4 +1381,6 @@ def analyze(df, plan):
         return _diagnostic(df, definition, variables, groups, options)
     if method == "manova":
         return _multivariate(df, definition, variables, groups, options)
+    if method == "two_way_rm_anova":
+        return _two_way_rm_anova(df, definition, variables, options)
     return _mixed(df, definition, variables, groups, options)

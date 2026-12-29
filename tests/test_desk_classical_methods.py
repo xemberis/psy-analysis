@@ -45,6 +45,7 @@ def test_catalog_exposes_all_seven_methods_with_editable_fields():
         "levene_test",
         "manova",
         "mixed_anova",
+        "two_way_rm_anova",
     }
     assert all(isinstance(v["fields"], list) and v["description"] for v in methods)
     assert all(

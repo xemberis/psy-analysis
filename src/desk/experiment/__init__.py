@@ -3,6 +3,7 @@
 from .exporter import export_jspsych_offline_html
 from .external_import import parse_external_jspsych
 from .methods_draft import build_experiment_method_text
+from .project_zip import export_jspsych_project_zip
 from .paradigms import (
     check_experiment_design,
     generate_experiment_schedule,

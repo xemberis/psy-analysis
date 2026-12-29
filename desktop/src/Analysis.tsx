@@ -51,6 +51,7 @@ const intents: [RegExp, string][] = [
   [/逻辑回归|二分类|logistic/i, 'logistic'],
   [/混合.*方差/, 'mixed_anova'],
   [/多元方差/, 'manova'],
+  [/双因素.*重复测量|两因素.*被试内|全被试内/, 'two_way_rm_anova'],
   [/重复测量/, 'repeated_anova'],
   [/双因素|两因素/, 'two_way_anova'],
   [/协方差/, 'ancova'],

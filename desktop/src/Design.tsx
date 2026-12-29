@@ -975,14 +975,30 @@ export default function DesignPanel({ project, study, update, navigate, notify }
                           attempt(async () => {
                             await download(
                               `${base}/designs/${exp.id}/offline`,
-                              `stroop-${exp.version.slice(0, 8)}.html`,
+                              `${exp.paradigm}-${exp.version.slice(0, 8)}.html`,
                             )
-                            notify('已导出单文件断网 Stroop 程序（内置 jsPsych 8，零联网依赖）')
+                            notify('已导出单文件断网程序（内置 jsPsych 8，零联网依赖）')
                           })
                         }
                       >
                         <ArrowDownToLine size={14} />
                         导出离线程序
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        disabled={busy}
+                        onClick={() =>
+                          attempt(async () => {
+                            await download(
+                              `${base}/designs/${exp.id}/jspsych-project`,
+                              `jspsych-project-${exp.version.slice(0, 8)}.zip`,
+                            )
+                            notify('已导出完整 jsPsych 8 本地可编辑工程包（ZIP，零 CDN）')
+                          })
+                        }
+                      >
+                        导出工程 ZIP
                       </button>
                       <button
                         type="button"

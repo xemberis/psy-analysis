@@ -43,6 +43,32 @@ const PARADIGM_META: { id: StroopDesignConfig['paradigm']; label: string; title:
     title: '词语学习与再认记忆实验',
     instr: '本实验分为学习与测验两阶段。请先记住学习阶段出现的词语，随后在测验阶段判断每个词是旧词还是新词。',
   },
+  {
+    id: 'custom_blocks',
+    label: '自定义积木编排',
+    title: '自定义多阶段行为实验',
+    instr: '请按屏幕提示依次完成各阶段任务。',
+  },
+]
+
+const DEFAULT_CUSTOM_STAGES = [
+  { id: 'st_1', kind: 'instructions', title: '实验指导语', body: '欢迎参加本实验，请尽量又快又准地按键作答。', button_text: '进入练习' },
+  {
+    id: 'st_2',
+    kind: 'trial_block',
+    title: '正式试次区组',
+    practice: false,
+    randomize: true,
+    repetitions: 2,
+    fixation_ms: 500,
+    timeout_ms: 2000,
+    iti_ms: 500,
+    trials: [
+      { id: 'cb_1', stimulus: '积极词', condition: '积极', correct_key: 'f' },
+      { id: 'cb_2', stimulus: '消极词', condition: '消极', correct_key: 'j' },
+    ],
+  },
+  { id: 'st_3', kind: 'ending', title: '实验结束', body: '感谢参与！', button_text: '完成' },
 ]
 
 interface CheckResult {
@@ -127,6 +153,9 @@ export default function ExperimentStudio({
   const [oldKey, setOldKey] = useState(initial?.old_key || 'f')
   const [newKey, setNewKey] = useState(initial?.new_key || 'j')
   const [studyDurationMs, setStudyDurationMs] = useState(initial?.study_duration_ms ?? 1200)
+  const [customStages, setCustomStages] = useState<Record<string, unknown>[]>(
+    initial?.stages?.length ? initial.stages : DEFAULT_CUSTOM_STAGES,
+  )
 
   const [check, setCheck] = useState<CheckResult | null>(null)
   const [checkError, setCheckError] = useState('')
@@ -215,12 +244,16 @@ export default function ExperimentStudio({
                 formal_trials: formalTrials,
                 blocks,
               }
-            : {
-                old_key: oldKey,
-                new_key: newKey,
-                study_duration_ms: studyDurationMs,
-                custom_stimuli: customStimuli,
-              }),
+            : paradigm === 'recognition'
+              ? {
+                  old_key: oldKey,
+                  new_key: newKey,
+                  study_duration_ms: studyDurationMs,
+                  custom_stimuli: customStimuli,
+                }
+              : {
+                  stages: customStages,
+                }),
   }
 
   useEffect(() => {
@@ -513,9 +546,113 @@ export default function ExperimentStudio({
             </div>
           )}
 
+          {paradigm === 'custom_blocks' && (
+            <div className="panel stack">
+              <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                <h3>轻量积木式阶段编排（{customStages.length} 个阶段）</h3>
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn ghost small"
+                    onClick={() =>
+                      setCustomStages((old) => [
+                        ...old,
+                        {
+                          id: `st_${Date.now()}`,
+                          kind: 'trial_block',
+                          title: `区组 ${old.length + 1}`,
+                          practice: false,
+                          randomize: true,
+                          repetitions: 1,
+                          fixation_ms: 500,
+                          timeout_ms: 2000,
+                          iti_ms: 500,
+                          trials: [
+                            { id: `t_${Date.now()}_1`, stimulus: '刺激A', condition: '条件A', correct_key: 'f' },
+                            { id: `t_${Date.now()}_2`, stimulus: '刺激B', condition: '条件B', correct_key: 'j' },
+                          ],
+                        },
+                      ])
+                    }
+                  >
+                    <Plus size={14} /> 添加试次区组
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost small"
+                    onClick={() =>
+                      setCustomStages((old) => [
+                        ...old,
+                        { id: `st_${Date.now()}`, kind: 'rest', title: '区组休息', body: '请稍作休息，准备好后继续。', button_text: '继续' },
+                      ])
+                    }
+                  >
+                    <Plus size={14} /> 添加休息页
+                  </button>
+                </div>
+              </div>
+              {customStages.map((st, idx) => (
+                <div key={String(st.id || idx)} className="design-version">
+                  <div className="row" style={{ justifyContent: 'space-between' }}>
+                    <strong>
+                      {idx + 1}. [{String(st.kind)}] {String(st.title || '')}
+                    </strong>
+                    <div className="row">
+                      {idx > 0 && (
+                        <button
+                          type="button"
+                          className="btn ghost small"
+                          onClick={() =>
+                            setCustomStages((old) => {
+                              const arr = old.slice()
+                              ;[arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]]
+                              return arr
+                            })
+                          }
+                        >
+                          上移
+                        </button>
+                      )}
+                      {idx < customStages.length - 1 && (
+                        <button
+                          type="button"
+                          className="btn ghost small"
+                          onClick={() =>
+                            setCustomStages((old) => {
+                              const arr = old.slice()
+                              ;[arr[idx + 1], arr[idx]] = [arr[idx], arr[idx + 1]]
+                              return arr
+                            })
+                          }
+                        >
+                          下移
+                        </button>
+                      )}
+                      {customStages.length > 1 && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => setCustomStages((old) => old.filter((_, i) => i !== idx))}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {st.kind === 'trial_block' && (
+                    <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
+                      {(st.trials as unknown[])?.length || 0} 条刺激 × {Number(st.repetitions || 1)} 轮 ·{' '}
+                      {st.practice ? '练习' : '正式'} · {st.randomize !== false ? '随机呈现' : '顺序呈现'}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
           <div className="panel stack">
             <h3>试次结构与时间控制</h3>
-            {paradigm !== 'recognition' && (
+            {paradigm !== 'recognition' && paradigm !== 'custom_blocks' && (
               <div className="exp-grid-3">
                 <label className="field">练习试次数<input type="number" min={0} max={80} value={practiceTrials} onChange={(e) => setPracticeTrials(Number(e.target.value))} /></label>
                 <label className="field">正式试次数<input type="number" min={8} max={600} value={formalTrials} onChange={(e) => setFormalTrials(Number(e.target.value))} /></label>

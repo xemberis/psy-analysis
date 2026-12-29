@@ -6,10 +6,12 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi.responses import Response
 
 from ..collection import study_in
 from ..offline import stamp
 from .paradigms import check_experiment_design, generate_synthetic_experiment_receipts
+from .project_zip import export_jspsych_project_zip
 from .receipts import verify_v2_receipts
 from .schema import PARADIGMS, clean_jspsych_design
 from .stimuli import MAX_STIMULUS_BYTES, parse_stimulus_upload
@@ -21,6 +23,23 @@ STUDY = "/projects/{pid}/studies/{sid}"
 @router.get("/experiments/paradigms")
 def list_paradigms():
     return list(PARADIGMS.values())
+
+
+@router.get(STUDY + "/designs/{did}/jspsych-project")
+def download_jspsych_project(pid: str, sid: str, did: str, request: Request):
+    study = study_in(request.app.state.service.get(pid), sid)
+    design = next((d for d in study.get("designs", []) if d["id"] == did), None)
+    if design is None or design.get("engine") != "jspsych_v8":
+        raise ValueError("找不到对应的 jsPsych 实验设计版本")
+    payload = export_jspsych_project_zip(pid, sid, design)
+    return Response(
+        payload,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="jspsych-project-{did[:10]}.zip"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.post(STUDY + "/experiments/check")
