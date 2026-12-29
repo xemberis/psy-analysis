@@ -319,6 +319,18 @@ class DeskService:
                 inherited = _dictionary(parent, rules, df.columns)
                 if inherited:
                     summary["dictionary"] = inherited
+            parent_summary = parent.get("summary") or {}
+            for inherit_key in (
+                "design_id",
+                "design_version",
+                "design_title",
+                "design_contract",
+                "engine",
+                "paradigm",
+                "synthetic",
+            ):
+                if inherit_key not in summary and inherit_key in parent_summary:
+                    summary[inherit_key] = copy.deepcopy(parent_summary[inherit_key])
             ver = _version(
                 self.store.put_frame(pid, df),
                 df,

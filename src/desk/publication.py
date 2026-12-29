@@ -471,16 +471,60 @@ def correlation_result_text(result, plan):
     return "，".join(pieces) + "。"
 
 
+def _experiment_method_note(project, run):
+    study = next(
+        (s for s in project.get("studies", []) if s["id"] == run.get("study_id")),
+        None,
+    )
+    if not study:
+        return ""
+    ds = next(
+        (d for d in study.get("datasets", []) if d["id"] == run.get("dataset_id")),
+        None,
+    )
+    if not ds:
+        return ""
+    provenance = run.get("provenance") or run_lineage(project, run)
+    chain = provenance.get("chain") or []
+    design_id = (
+        ds.get("collection_design_id")
+        or ds.get("source_design_id")
+        or next((c.get("design_id") for c in chain if c.get("design_id")), None)
+    )
+    if not design_id:
+        return ""
+    design = next(
+        (
+            d
+            for d in study.get("designs", [])
+            if d["id"] == design_id and d.get("engine") == "jspsych_v8"
+        ),
+        None,
+    )
+    if not design:
+        return ""
+    from src.desk.experiment.methods_draft import build_experiment_method_text
+
+    return build_experiment_method_text(design, chain, run)
+
+
 def draft_sections(project):
     status = paper_status(project)
     if status["issues"] or not status["refs"]:
         raise ValueError("请至少选择一项成功且有效的分析。")
     methods, results, by_study = [], [], {}
+    described_designs: set[tuple[str, str]] = set()
     for run in status["refs"]:
         plan, result = run.get("plan", {}), run.get("result", {})
         variables = "、".join(plan.get("variables", []))
         role = ROLE_LABELS[run.get("citation_role", "supplementary")]
         method_text = f"{run['study_name']}：对{variables}采用{result.get('title', plan.get('method', '统计分析'))}，实际使用 {sample_description(result)}。数据版本 {run.get('version_id', '')}。研究设计、招募、伦理说明及缺失处理理由需由研究者补充。"
+        exp_key = (run.get("study_id", ""), run.get("dataset_id", ""))
+        if exp_key not in described_designs:
+            exp_note = _experiment_method_note(project, run)
+            if exp_note:
+                described_designs.add(exp_key)
+                method_text = exp_note + "\n" + method_text
         methods.append(role + " · " + method_text)
         detailed = correlation_result_text(result, plan)
         summary = result.get("summary", "请根据结果表撰写并核对统计说明。")

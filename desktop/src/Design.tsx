@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { Component, type ReactNode, Suspense, lazy, useEffect, useRef, useState } from 'react'
 import {
   ArrowDownToLine,
   ArrowRight,
@@ -7,17 +7,49 @@ import {
   ClipboardList,
   FlaskConical,
   FolderOpen,
+  Play,
   Plus,
   RotateCcw,
   Save,
   ShieldCheck,
+  Sparkles,
 } from 'lucide-react'
 import { api, download, json } from './api'
 import type { DeskProps, Project } from './types'
+import type { StroopDesignConfig } from './experiment/runtime/prng'
 import Power from './Power'
 import ItemReview from './ItemReview'
 import { designSource, surveyDraft } from './legacyDesign'
 import './design.css'
+
+const ExperimentStudio = lazy(() => import('./experiment/ExperimentStudio'))
+const PilotRunner = lazy(() => import('./experiment/PilotRunner'))
+
+class ExperimentBoundary extends Component<{ children: ReactNode; onReset: () => void }, { failed: boolean }> {
+  state = { failed: false }
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+  render() {
+    if (!this.state.failed) return this.props.children
+    return (
+      <div className="panel" role="alert">
+        <h3>实验模块暂时未能加载</h3>
+        <p className="muted">既有研究项目、问卷和统计分析不受影响。</p>
+        <button
+          type="button"
+          className="btn"
+          onClick={() => {
+            this.setState({ failed: false })
+            this.props.onReset()
+          }}
+        >
+          返回研究设计
+        </button>
+      </div>
+    )
+  }
+}
 
 type Item = { id: string; text: string; min: number; max: number; reverse: boolean; dimension: string }
 type Material = { id: string; name: string; data: string; mime?: string; width?: number; height?: number }
@@ -39,10 +71,16 @@ type Design = {
   version: string
   title: string
   kind: 'survey' | 'experiment'
+  engine?: string
+  paradigm?: string
   instructions: string
   created_at: string
   items?: Item[]
   trials?: Trial[]
+  formal_trials?: number
+  practice_trials?: number
+  blocks?: number
+  colors?: { id: string; label: string; hex: string; key: string }[]
   timeout_ms?: number
   images?: Material[]
   assignment?: Assignment
@@ -174,7 +212,11 @@ function ProtocolPanel({
   update,
   notify,
   onSaved,
-}: Pick<DeskProps, 'project' | 'study' | 'update' | 'notify'> & { onSaved: (id: string) => void }) {
+  powerPreset,
+}: Pick<DeskProps, 'project' | 'study' | 'update' | 'notify'> & {
+  onSaved: (id: string) => void
+  powerPreset?: { method: string; key: number } | null
+}) {
   const versions = (Array.isArray(study.protocols) ? study.protocols : []) as Protocol[]
   const initial = versions.find((p) => p.id === study.active_protocol_id) || versions.at(-1)
   const [view, setView] = useState(initial?.id || '')
@@ -364,6 +406,7 @@ function ProtocolPanel({
         study={study}
         update={update}
         notify={notify}
+        preset={powerPreset}
         onUse={(basis) => {
           const live = liveProtocol.current
           setDraft((prior) => {
@@ -630,8 +673,14 @@ export default function DesignPanel({ project, study, update, navigate, notify }
   const [linkedProtocol, setLinkedProtocol] = useState(
     typeof study.active_protocol_id === 'string' ? study.active_protocol_id : '',
   )
+  const [studioOpen, setStudioOpen] = useState(false)
+  const [studioInitial, setStudioInitial] = useState<Partial<StroopDesignConfig> | null>(null)
+  const [pilotDesign, setPilotDesign] = useState<StroopDesignConfig | null>(null)
+  const [powerPreset, setPowerPreset] = useState<{ method: string; key: number } | null>(null)
   const protocols = (Array.isArray(study.protocols) ? study.protocols : []) as Protocol[]
   const designs = (Array.isArray(study.designs) ? study.designs : []) as Design[]
+  const jspsychDesigns = designs.filter((d) => d.engine === 'jspsych_v8') as unknown as StroopDesignConfig[]
+  const legacyDesigns = designs.filter((d) => d.engine !== 'jspsych_v8')
   const base = `/projects/${project.id}/studies/${study.id}`
   const draftKey = `psy-design-draft-${project.id}-${study.id}`
   useEffect(() => {
@@ -839,7 +888,158 @@ export default function DesignPanel({ project, study, update, navigate, notify }
         update={update}
         notify={notify}
         onSaved={setLinkedProtocol}
+        powerPreset={powerPreset}
       />
+      <section className="panel stack" aria-label="经典实验范式">
+        <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+          <div>
+            <span className="design-eyebrow">实验设计 · jsPsych 8（按需加载）</span>
+            <h3>经典行为实验范式（Stroop 闭环）</h3>
+            <p className="muted">
+              支持本机试跑、合成样本干跑、断网单文件离线导出，并自动衔接多指标汇总、配对 t 检验与论文方法段草稿。
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={busy}
+            onClick={() => {
+              setStudioInitial({ protocol_id: linkedProtocol || null })
+              setStudioOpen(true)
+            }}
+          >
+            <Plus size={16} />
+            新建 Stroop 实验
+          </button>
+        </div>
+        {jspsychDesigns.length > 0 && (
+          <div className="stack">
+            {jspsychDesigns
+              .slice()
+              .reverse()
+              .map((exp) => {
+                const linkedDs = study.datasets.find(
+                  (ds) => ds.collection_design_id === exp.id || ds.source_design_id === exp.id,
+                )
+                return (
+                  <article key={exp.id} className="design-version">
+                    <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                      <div>
+                        <strong>{exp.title}</strong>
+                        <p className="muted" style={{ margin: '4px 0 0' }}>
+                          Stroop · {exp.colors.length} 色 · 练习 {exp.practice_trials} / 正式 {exp.formal_trials} 试次 ·{' '}
+                          {exp.blocks} 区组 · {exp.version.slice(0, 8)}
+                        </p>
+                      </div>
+                      <span className="pill">jsPsych 8</span>
+                    </div>
+                    <div className="row" style={{ flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={busy}
+                        onClick={() => {
+                          setStudioInitial(exp)
+                          setStudioOpen(true)
+                        }}
+                      >
+                        编辑实验
+                      </button>
+                      <button
+                        type="button"
+                        className="btn primary"
+                        disabled={busy}
+                        onClick={() => setPilotDesign(exp)}
+                      >
+                        <Play size={14} />
+                        试跑预览
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={busy}
+                        onClick={() =>
+                          attempt(async () => {
+                            await download(
+                              `${base}/designs/${exp.id}/offline`,
+                              `stroop-${exp.version.slice(0, 8)}.html`,
+                            )
+                            notify('已导出单文件断网 Stroop 程序（内置 jsPsych 8，零联网依赖）')
+                          })
+                        }
+                      >
+                        <ArrowDownToLine size={14} />
+                        导出离线程序
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        disabled={busy}
+                        onClick={() =>
+                          attempt(async () => {
+                            const next = await api<Project>(
+                              `${base}/designs/${exp.id}/synthetic-dryrun`,
+                              json({ revision: project.revision, n_participants: 12 }),
+                            )
+                            update(next)
+                            notify('已生成 12 名合成演练被试（与真实数据隔离），前往数据工作区体验一键汇总')
+                            navigate('data')
+                          })
+                        }
+                      >
+                        <Sparkles size={14} />
+                        合成干跑（12 人）
+                      </button>
+                      {linkedDs && (
+                        <button type="button" className="btn ghost" onClick={() => navigate('data')}>
+                          查看数据
+                          <ArrowRight size={14} />
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                )
+              })}
+          </div>
+        )}
+      </section>
+      {studioOpen && (
+        <ExperimentBoundary onReset={() => setStudioOpen(false)}>
+          <Suspense fallback={<div className="panel">正在按需加载 Stroop 实验工作室…</div>}>
+            <ExperimentStudio
+              project={project}
+              study={study}
+              initial={studioInitial}
+              protocols={protocols}
+              update={update}
+              notify={notify}
+              onClose={() => setStudioOpen(false)}
+              onSavedAndPilot={(saved) => {
+                setStudioOpen(false)
+                setPilotDesign(saved)
+              }}
+              onOpenPower={() => {
+                setStudioOpen(false)
+                setPowerPreset({ method: 'paired_t', key: Date.now() })
+                document.querySelector('.power-planner')?.scrollIntoView({ behavior: 'smooth' })
+              }}
+            />
+          </Suspense>
+        </ExperimentBoundary>
+      )}
+      {pilotDesign && (
+        <ExperimentBoundary onReset={() => setPilotDesign(null)}>
+          <Suspense fallback={<div className="panel">正在按需加载 jsPsych 8 试跑引擎…</div>}>
+            <PilotRunner
+              projectId={project.id}
+              studyId={study.id}
+              design={pilotDesign}
+              onClose={() => setPilotDesign(null)}
+              notify={notify}
+            />
+          </Suspense>
+        </ExperimentBoundary>
+      )}
       {draftWarning && (
         <p className="design-draft-warning" role="alert">
           {draftWarning}
@@ -1127,16 +1327,16 @@ export default function DesignPanel({ project, study, update, navigate, notify }
           <section className="panel design-versions">
             <div className="row">
               <h3>已保存的设计</h3>
-              <span className="pill">{designs.length}</span>
+              <span className="pill">{legacyDesigns.length}</span>
             </div>
-            {designs.length === 0 ? (
+            {legacyDesigns.length === 0 ? (
               <div className="design-empty">
                 <ClipboardList size={28} />
                 <p>先保存一份设计</p>
                 <span className="muted">随后下载可独立打开的离线程序</span>
               </div>
             ) : (
-              designs
+              legacyDesigns
                 .slice()
                 .reverse()
                 .map((d) => (

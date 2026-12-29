@@ -106,6 +106,9 @@ export default function Home(props: Props) {
       notify((error as Error).message, 'error')
     }
   }
+  const jspsychDesigns = (Array.isArray(study.designs) ? study.designs : []).filter(
+    (d) => typeof d === 'object' && d !== null && (d as { engine?: string }).engine === 'jspsych_v8',
+  )
   const next = firstReview
     ? {
         title: '核对论文引用的历史结果',
@@ -113,6 +116,13 @@ export default function Home(props: Props) {
         button: '核对分析记录',
         page: 'analysis' as const,
       }
+    : !dataset && jspsychDesigns.length > 0
+      ? {
+          title: '试跑或导出你的行为实验',
+          detail: `当前研究已保存 ${jspsychDesigns.length} 个 jsPsych 实验设计，可直接本机试跑、合成干跑或导出离线程序采集数据。`,
+          button: '前往实验与采集',
+          page: 'design' as const,
+        }
     : !dataset
       ? {
           title: '给研究加入第一份数据',

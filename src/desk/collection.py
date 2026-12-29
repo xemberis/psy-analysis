@@ -131,6 +131,8 @@ def offline(pid: str, sid: str, did: str, request: Request):
     design = next((d for d in study.get("designs", []) if d["id"] == did), None)
     if design is None:
         raise ValueError("设计版本不存在")
+    from .experiment.exporter import PUBLIC_JSPSYCH_FIELDS
+
     public_fields = {
         "id",
         "version",
@@ -143,7 +145,7 @@ def offline(pid: str, sid: str, did: str, request: Request):
         "trials",
         "timeout_ms",
         "assignment",
-    }
+    } | set(PUBLIC_JSPSYCH_FIELDS)
     page = export_page(
         pid, sid, {key: value for key, value in design.items() if key in public_fields}
     )
@@ -240,6 +242,11 @@ def import_receipts(pid: str, sid: str, body: dict, request: Request):
                     "active_version_id": vid,
                     "collection_version_id": vid,
                     "collection_design_id": design["id"],
+                    **(
+                        {"collection_engine": design["engine"]}
+                        if design.get("engine")
+                        else {}
+                    ),
                 }
             )
         study["active_dataset_id"] = did

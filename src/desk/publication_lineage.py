@@ -102,7 +102,7 @@ def _rules_summary(rules):
                 for rule in rules[key]
                 if isinstance(rule, dict)
             ]
-    for key in ("questionnaire", "trials", "pivot"):
+    for key in ("questionnaire", "trials", "trial_metrics", "pivot"):
         if isinstance(rules.get(key), dict):
             permitted = {
                 "items",
@@ -112,6 +112,7 @@ def _rules_summary(rules):
                 "max_longstring",
                 "completed_only",
                 "completed_column",
+                "completed_value",
                 "subject",
                 "condition",
                 "rt",
@@ -119,10 +120,21 @@ def _rules_summary(rules):
                 "min_rt",
                 "max_rt",
                 "correct",
+                "correct_value",
                 "practice",
+                "timed_out",
+                "status",
+                "phase",
+                "phase_value",
                 "aggregate",
+                "trim",
+                "threshold",
                 "outlier_method",
                 "outlier_threshold",
+                "exclude_practice",
+                "require_correct_for_rt",
+                "metrics",
+                "differences",
                 "value",
                 "values",
                 "columns",
@@ -190,6 +202,12 @@ def run_lineage(project, run):
         item["warnings"] = [str(w) for w in summary.get("warnings", [])]
         if summary.get("unit"):
             item["unit"] = str(summary["unit"])
+        if isinstance(summary.get("trial_metrics_summary"), dict):
+            item["trial_metrics_summary"] = copy.deepcopy(
+                summary["trial_metrics_summary"]
+            )
+        if summary.get("design_id"):
+            item["design_id"] = str(summary["design_id"])
         chain.append(item)
         cursor = version.get("parent_id")
     chain.reverse()

@@ -5,6 +5,7 @@ import { buildPlan, planIdentity, layoutOf, alignGroups } from './analysisState'
 import type { DeskProps, Meta, Plan, Project, Run, RunResult, ResultTable } from './types'
 import { api, json } from './api'
 import { JsonField, ResultCharts, Scripts } from './AnalysisFields'
+import ExperimentAnalysisCard, { type RecommendedAnalysis } from './experiment/ExperimentAnalysisCard'
 import './analysis.css'
 
 export interface Field {
@@ -851,6 +852,20 @@ function Workbench({
         )}
         <section className="panel an-plan">
           <h2>分析设置</h2>
+          <ExperimentAnalysisCard
+            version={v}
+            onSelect={(rec: RecommendedAnalysis) => {
+              const target = methods.find((item) => item.id === rec.method)
+              if (!target) return
+              markEdited()
+              setMethod(rec.method)
+              setVars(rec.variables)
+              setGroups(rec.groups || [])
+              setOptions(optionsOf(target, rec.options || {}))
+              setProposed(false)
+              notify(`已载入「${rec.label}」设置，请核对后点击「确认并运行」`)
+            }}
+          />
           {!advanced && (
             <div className="an-phrase">
               <label htmlFor={'phrase-' + v.id}>用一句话生成设置 · 本地关键词匹配</label>

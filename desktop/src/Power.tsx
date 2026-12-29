@@ -156,7 +156,11 @@ export default function Power({
   update,
   notify,
   onUse,
-}: Pick<DeskProps, 'project' | 'study' | 'update' | 'notify'> & { onUse: (basis: string) => void }) {
+  preset,
+}: Pick<DeskProps, 'project' | 'study' | 'update' | 'notify'> & {
+  onUse: (basis: string) => void
+  preset?: { method: string; key: number } | null
+}) {
   const [s, setSettings] = useState<Settings>(defaults),
     [methods, setMethods] = useState<Method[]>([]),
     [result, setResult] = useState<Result | null>(null)
@@ -169,6 +173,13 @@ export default function Power({
     key = `psy-power-draft-${project.id}-${study.id}`
   const method = methods.find((m) => m.id === s.method),
     mediation = s.method === 'mediation_mc'
+  useEffect(() => {
+    if (!preset) return
+    setSettings((old) => ({ ...old, method: preset.method, mode: 'sample_size' }))
+    setDirty(true)
+    const planner = document.querySelector('.power-planner') as HTMLDetailsElement | null
+    if (planner) planner.open = true
+  }, [preset?.key, preset?.method])
   // The hidden effect is not an input to a sensitivity calculation.
   const inputs = s.mode === 'sensitivity' ? { ...s, effect: method?.default_effect ?? 0.5 } : s
   useEffect(() => {

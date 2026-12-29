@@ -18,6 +18,10 @@ export interface Dataset {
   name: string
   active_version_id: string
   versions: Version[]
+  synthetic?: boolean
+  collection_engine?: string
+  collection_design_id?: string
+  source_design_id?: string
 }
 export interface Plan {
   method: string

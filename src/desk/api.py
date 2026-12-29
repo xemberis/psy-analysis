@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import collection, datasets, item_review, manuscript, power
+from .experiment import routes as experiment_routes
 from .http_guard import LocalGuard
 from .service import DeskService, find
 from .store import ConflictError
@@ -325,6 +326,7 @@ def create_app(root: Path, *, origin: str, ticket: str, dist: Path = DIST) -> Fa
         router,
         datasets.router,
         collection.router,
+        experiment_routes.router,
         manuscript.router,
         power.router,
         item_review.router,

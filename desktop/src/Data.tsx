@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { Suspense, lazy, useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
@@ -20,6 +20,8 @@ import { api, download, form, json } from './api'
 import { FormatPicker, RowReview, type ExportFormat, type Review } from './DataReview'
 import type { Cell, Dataset, DeskProps, Meta, Project } from './types'
 import './data.css'
+
+const TrialMetricsPanel = lazy(() => import('./experiment/TrialMetricsPanel'))
 
 interface Profile {
   name: string
@@ -918,6 +920,23 @@ export default function Data({ project, study, dataset, version, update, navigat
               </button>
             </div>
           ))}
+          {dataset &&
+            version &&
+            (Boolean((version.summary as Meta)?.design_contract) ||
+              Boolean(dataset.synthetic) ||
+              dataset.collection_engine === 'jspsych_v8') && (
+              <Suspense fallback={null}>
+                <TrialMetricsPanel
+                  project={project}
+                  study={study}
+                  dataset={dataset}
+                  version={version}
+                  update={update}
+                  navigate={navigate}
+                  notify={notify}
+                />
+              </Suspense>
+            )}
           {Object.keys(dictionary).length > 0 && (
             <div className="dt-dictionary-note">
               <span>

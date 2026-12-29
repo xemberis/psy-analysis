@@ -109,6 +109,10 @@ def clean_design(value: dict) -> dict:
     kind = d.get("kind", "survey")
     if kind not in {"survey", "experiment"}:
         raise ValueError("请选择问卷或反应实验")
+    if kind == "experiment" and d.get("engine") == "jspsych_v8":
+        from .experiment.schema import clean_jspsych_design
+
+        return clean_jspsych_design(d)
     title = str(d.get("title", "")).strip()
     if not title or len(title) > 200:
         raise ValueError("请填写不超过 200 字的设计名称")
@@ -237,6 +241,10 @@ def clean_design(value: dict) -> dict:
 
 
 def export_page(pid: str, sid: str, design: dict) -> str:
+    if design.get("engine") == "jspsych_v8":
+        from .experiment.exporter import export_jspsych_offline_html
+
+        return export_jspsych_offline_html(pid, sid, design)
     config = {"project_id": pid, "study_id": sid, "design": design}
     payload = (
         json.dumps(config, ensure_ascii=False)
@@ -303,6 +311,15 @@ def receipt_frame(
         raise ValueError("研究不存在")
     if not isinstance(receipts, list) or not 1 <= len(receipts) <= 500:
         raise ValueError("每批需导入 1 至 500 个结果文件")
+    schemas = {
+        r.get("schema") for r in receipts if isinstance(r, dict) and r.get("schema")
+    }
+    if "psy-local-v2" in schemas:
+        if len(schemas) > 1:
+            raise ValueError("不同协议版本的结果文件请分别导入，勿混用旧版与 jsPsych 结果")
+        from .experiment.receipts import verify_v2_receipts
+
+        return verify_v2_receipts(project, sid, receipts)
     existing = set(project.get("collection_receipts", []))
     registry = project.get("collection_versions", {})
     seen, rows, accepted, duplicate, interrupted = set(), [], [], 0, 0

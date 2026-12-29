@@ -200,6 +200,7 @@ def transform(df: pd.DataFrame, rules: dict | None, *, exclusions=None, review=N
         "scales",
         "filters",
         "trials",
+        "trial_metrics",
         "questionnaire",
         "dictionary",
         "compute",
@@ -208,7 +209,14 @@ def transform(df: pd.DataFrame, rules: dict | None, *, exclusions=None, review=N
     }
     if unknown:
         raise ValueError("未知处理规则：" + "、".join(sorted(unknown)))
-    for key in ("missing_values", "trials", "questionnaire", "dictionary", "pivot"):
+    for key in (
+        "missing_values",
+        "trials",
+        "trial_metrics",
+        "questionnaire",
+        "dictionary",
+        "pivot",
+    ):
         if key in rules and not isinstance(rules[key], dict):
             raise ValueError(f"{key} 应为规则对象。")
     for key in ("reverse", "scales", "filters", "compute", "recode"):
@@ -404,6 +412,14 @@ def transform(df: pd.DataFrame, rules: dict | None, *, exclusions=None, review=N
                 }
             )
 
+    trial_metrics = rules.get("trial_metrics") or {}
+    trial_metrics_summary = None
+    if trial_metrics:
+        work, trial_metrics_summary = _trial_metrics(
+            work, trial_metrics, audit, warnings, exclusions
+        )
+        retained_trials = int(trial_metrics_summary["formal_trials_total"])
+
     for rule in rules.get("reverse", []):
         c = rule.get("column")
         _names(work, [c])
@@ -432,7 +448,7 @@ def transform(df: pd.DataFrame, rules: dict | None, *, exclusions=None, review=N
     pivot = rules.get("pivot") or {}
     if pivot:
         work = _pivot(work, pivot, audit, warnings)
-    retained = retained_trials if trial else before_shape
+    retained = retained_trials if (trial or trial_metrics) else before_shape
     summary = {
         "original_n": original_n,
         "retained_n": retained,
@@ -450,6 +466,9 @@ def transform(df: pd.DataFrame, rules: dict | None, *, exclusions=None, review=N
         summary["id_check"] = id_check
     if trial:
         summary["unit"] = trial.get("unit", "ms")
+    if trial_metrics_summary is not None:
+        summary["unit"] = trial_metrics.get("unit", "ms")
+        summary["trial_metrics_summary"] = trial_metrics_summary
     if pivot:
         summary["pivot"] = pivot
         summary["paired_columns"] = [c for c in work if c != pivot.get("subject")]
@@ -763,6 +782,219 @@ def _trials(work, trial, audit, warnings, exclusions=None):
         mask = trim_trials(work, keys, rt, trim, threshold)
         retain(mask, f"被试×条件 {trim.upper()} 截尾 ({threshold:g})")
     return work
+
+
+def _trial_metrics(work, spec, audit, warnings, exclusions=None):
+    """Aggregate raw trial-level experiment data into multi-metric wide subject table.
+
+    Computes accuracy/omission on all valid formal trials while computing RT metrics
+    on correct, non-timeout, range-filtered (and optionally trimmed) formal trials.
+    """
+    from src.analysis.response_times import (
+        finite_times,
+        numeric_setting,
+        observed_key,
+        trial_flags,
+        trim_trials,
+    )
+
+    subject = spec.get("subject")
+    condition = spec.get("condition")
+    rt = spec.get("rt")
+    _names(work, [subject, rt] + ([condition] if condition else []))
+
+    def opt_col(key, canonical):
+        col = spec.get(key, canonical if canonical in work else None)
+        if col:
+            _names(work, [col])
+        return col
+
+    status_col = opt_col("status", "collection_status")
+    practice_col = opt_col("practice", "practice")
+    correct_col = opt_col("correct", "correct")
+    timeout_col = opt_col("timed_out", "timed_out")
+    blur_col = opt_col("blur", "visibility_hidden_count")
+
+    collected_n = int(work[subject].dropna().nunique())
+    completed_n = collected_n
+    interrupted_n = 0
+    if status_col:
+        by_subj_status = work.groupby(subject, sort=False)[status_col].first()
+        completed_n = int(by_subj_status.eq(spec.get("completed_value", "completed")).sum())
+        interrupted_n = int(collected_n - completed_n)
+
+    def retain_global(mask, label):
+        nonlocal work
+        work = _retain(work, mask, label, audit, exclusions)
+
+    if spec.get("completed_only", True) and status_col:
+        retain_global(
+            work[status_col].eq(spec.get("completed_value", "completed")),
+            "仅已完成作答",
+        )
+    if spec.get("exclude_practice", True) and practice_col:
+        retain_global(
+            trial_flags(work[practice_col]).astype("boolean").eq(False),
+            "排除练习试次",
+        )
+    retain_global(observed_key(work[subject]), "被试编号不缺失")
+    if condition:
+        retain_global(observed_key(work[condition]), "实验条件不缺失")
+
+    formal_work = work
+    formal_total = len(formal_work)
+    if formal_total == 0:
+        raise ValueError("筛选后没有剩余正式试次，请调整纳入条件。")
+
+    rt_work = formal_work.copy()
+    rt_excluded_timeout = 0
+    rt_excluded_incorrect = 0
+    rt_excluded_range = 0
+    rt_excluded_trimmed = 0
+
+    def retain_rt(mask, label):
+        nonlocal rt_work
+        before = len(rt_work)
+        rt_work = _retain(rt_work, mask, label, audit, exclusions)
+        return before - len(rt_work)
+
+    if timeout_col:
+        rt_excluded_timeout = retain_rt(
+            trial_flags(rt_work[timeout_col]).astype("boolean").eq(False),
+            "RT分析排除超时试次",
+        )
+    if spec.get("require_correct_for_rt", True) and correct_col:
+        rt_excluded_incorrect = retain_rt(
+            trial_flags(rt_work[correct_col]).astype("boolean").eq(1),
+            "RT分析排除错误试次",
+        )
+
+    lower = numeric_setting(spec.get("min_rt", 200), "反应时下限")
+    upper = numeric_setting(spec.get("max_rt", 2000), "反应时上限")
+    if lower >= upper:
+        raise ValueError("反应时上限必须大于下限。")
+    unit = str(spec.get("unit", "ms"))
+    rt_work[rt] = finite_times(rt_work[rt])
+    rt_excluded_range = retain_rt(
+        rt_work[rt].between(lower, upper) & np.isfinite(rt_work[rt]),
+        f"RT范围 {lower:g}–{upper:g} {unit}",
+    )
+
+    trim = str(spec.get("trim", "none"))
+    if trim not in {"none", "sd", "mad"}:
+        raise ValueError("极端值规则应为 none、sd 或 mad。")
+    keys = [subject] + ([condition] if condition else [])
+    if trim != "none" and len(rt_work):
+        threshold = numeric_setting(spec.get("threshold", 3), "截尾系数")
+        rt_excluded_trimmed = retain_rt(
+            trim_trials(rt_work, keys, rt, trim, threshold),
+            f"RT 被试×条件 {trim.upper()} 截尾 ({threshold:g})",
+        )
+
+    metrics = spec.get("metrics") or [
+        "rt_mean",
+        "rt_median",
+        "accuracy",
+        "omission_rate",
+        "valid_trials",
+        "blur_count",
+    ]
+    if not isinstance(metrics, list):
+        raise ValueError("输出指标应为列表。")
+    metric_set = set(metrics)
+
+    subjects = list(formal_work[subject].drop_duplicates())
+    out = pd.DataFrame({subject: subjects})
+
+    if condition:
+        conditions = list(formal_work[condition].drop_duplicates())
+    else:
+        conditions = [None]
+
+    if correct_col:
+        formal_correct = trial_flags(formal_work[correct_col]).eq(1).astype(float)
+    else:
+        formal_correct = None
+    if timeout_col:
+        formal_timeout = trial_flags(formal_work[timeout_col]).eq(1).astype(float)
+    else:
+        formal_timeout = None
+
+    for cond in conditions:
+        prefix = f"{cond}_" if cond is not None else ""
+        f_sub = (
+            formal_work.loc[formal_work[condition].eq(cond)]
+            if cond is not None
+            else formal_work
+        )
+        r_sub = (
+            rt_work.loc[rt_work[condition].eq(cond)]
+            if cond is not None
+            else rt_work
+        )
+        if "rt_mean" in metric_set:
+            s = r_sub.groupby(subject, sort=False)[rt].mean()
+            out[f"{prefix}平均RT"] = out[subject].map(s).astype(float)
+        if "rt_median" in metric_set:
+            s = r_sub.groupby(subject, sort=False)[rt].median()
+            out[f"{prefix}中位RT"] = out[subject].map(s).astype(float)
+        if "accuracy" in metric_set and formal_correct is not None:
+            s = (
+                f_sub.assign(_ok=formal_correct.loc[f_sub.index])
+                .groupby(subject, sort=False)["_ok"]
+                .mean()
+            )
+            out[f"{prefix}正确率"] = out[subject].map(s).astype(float)
+        if "omission_rate" in metric_set and formal_timeout is not None:
+            s = (
+                f_sub.assign(_to=formal_timeout.loc[f_sub.index])
+                .groupby(subject, sort=False)["_to"]
+                .mean()
+            )
+            out[f"{prefix}遗漏率"] = out[subject].map(s).astype(float)
+        if "valid_trials" in metric_set:
+            s = r_sub.groupby(subject, sort=False)[rt].count()
+            out[f"{prefix}有效RT试次数"] = out[subject].map(s).fillna(0).astype(int)
+
+    for diff in spec.get("differences") or []:
+        if not isinstance(diff, dict):
+            continue
+        name = str(diff.get("name", "")).strip()
+        left = str(diff.get("left", "")).strip()
+        right = str(diff.get("right", "")).strip()
+        if name and left in out.columns and right in out.columns and name not in out.columns:
+            out[name] = out[left] - out[right]
+
+    if "valid_trials" in metric_set:
+        total_by_s = formal_work.groupby(subject, sort=False)[rt].count()
+        out["总有效试次数"] = out[subject].map(total_by_s).fillna(0).astype(int)
+    if "blur_count" in metric_set and blur_col:
+        blur_by_s = (
+            pd.to_numeric(formal_work[blur_col], errors="coerce")
+            .groupby(formal_work[subject], sort=False)
+            .max()
+        )
+        out["切屏次数"] = out[subject].map(blur_by_s).fillna(0).astype(int)
+
+    audit.append(
+        {
+            "step": "多指标试次汇总（RT 与正确率分规则）",
+            "retained_trials": len(rt_work),
+            "remaining": len(out),
+        }
+    )
+    details = {
+        "collected_participants": collected_n,
+        "completed_participants": completed_n,
+        "interrupted_participants": interrupted_n,
+        "formal_trials_total": formal_total,
+        "rt_retained_trials": int(len(rt_work)),
+        "rt_excluded_timeout": int(rt_excluded_timeout),
+        "rt_excluded_incorrect": int(rt_excluded_incorrect),
+        "rt_excluded_range": int(rt_excluded_range),
+        "rt_excluded_trimmed": int(rt_excluded_trimmed),
+    }
+    return out.reset_index(drop=True), details
 
 
 def _scale(work, scale, generated, warnings):
