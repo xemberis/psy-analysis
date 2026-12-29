@@ -5,17 +5,17 @@
 """
 
 import math
+from . import ensure_sklearn_compat
 import pandas as pd
 import numpy as np
-from scipy import optimize as sp_optimize, stats as sp_stats
+from scipy.stats import chi2 as chi2_distribution
+from .latent_stats import estimate, fit_measures
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Tuple
+from ._lazy_imports import deferred_module, module_available
 
-try:
-    import semopy
-    SEMOPY_AVAILABLE = True
-except ImportError:
-    SEMOPY_AVAILABLE = False
+SEMOPY_AVAILABLE = module_available("semopy")
+semopy = deferred_module("semopy") if SEMOPY_AVAILABLE else None
 
 
 @dataclass
@@ -66,11 +66,12 @@ class CFAResult:
     # 降级信息
     is_fallback: bool = False
     fallback_note: str = ""
+    fit_indices: Optional[Dict[str, float]] = None
     warnings: List[str] = field(default_factory=list)
 
 
 # CFA 模型拟合阈值
-# 评审意见 #3（GPT，2026-09-25）：CFI/TLI 因浮点误差轻微超 1（如 1.0000001）不应直接判不通过，
+# 评审意见 #3（GPT，2026-09-25）：CFI 因浮点误差轻微超 1（如 1.0000001）不应直接判不通过，
 # 超出该容差才算"数值越界"。
 FIT_RANGE_TOLERANCE = 1e-3
 
@@ -139,45 +140,76 @@ def compute_rmsea_ci(
 
     分母采用 ``dof * (n_obs - 1)``，与 semopy ``calc_rmsea`` 保持同一口径。
     """
-    if (
-        dof is None or n_obs is None
-        or dof <= 0 or n_obs <= 1
-        or not (math.isfinite(chi2) and chi2 >= 0)
-        or not (0.0 < confidence < 1.0)
-    ):
-        return (0.0, 0.0)
+    if dof is None or n_obs is None or chi2 is None:
+        return (0., 0.)
+    values = fit_measures(chi2, dof, n_obs, float("nan"), 0, confidence)
+    return values.get("low", 0.), values.get("high", 0.)
 
-    alpha = (1.0 - confidence) / 2.0
-    denom = float(dof) * float(n_obs - 1)
 
-    def _solve_ncp(target_cdf: float) -> float:
-        # P(ncx2(dof, lam) <= chi2) 随 lam 严格单调递减
-        if sp_stats.ncx2.cdf(chi2, dof, 0.0) <= target_cdf:
-            return 0.0
-        hi = max(1.0, float(chi2))
-        while sp_stats.ncx2.cdf(chi2, dof, hi) > target_cdf and hi < 1e7:
-            hi *= 2.0
-        if sp_stats.ncx2.cdf(chi2, dof, hi) > target_cdf:
-            return hi
-        return float(
-            sp_optimize.brentq(
-                lambda lam: sp_stats.ncx2.cdf(chi2, dof, lam) - target_cdf,
-                0.0,
-                hi,
-                maxiter=200,
-            )
-        )
+def fitted_statistics(model, n_obs, warnings_list):
+    """Extract unrounded statistics for inference. Exclude undefined global tests."""
+    with np.errstate(invalid="ignore", divide="ignore"):
+        series = semopy.calc_stats(model).iloc[0]
+    df = int(series["DoF"])
+    x = float(series["chi2"])
+    if not math.isfinite(x) or x < -1e-6:
+        raise ValueError("未获得可用的模型卡方统计量")
+    x = max(0., x)
+    fit = {"DoF": df, "chi2": x}
+    for key in ("AIC", "BIC"):
+        if key in series and math.isfinite(series[key]):
+            fit[key] = float(series[key])
+    if df > 0:
+        derived = fit_measures(x, df, n_obs, series.get("chi2 Baseline", np.nan),
+                               series.get("DoF Baseline", 0))
+        fit.update({"chi2/df": x / df, "chi2 p-value": float(chi2_distribution.sf(x, df))})
+        for key in ("CFI", "TLI", "RMSEA"):
+            if key in derived and math.isfinite(derived[key]):
+                fit[key] = float(derived[key])
+        if "low" in derived:
+            fit["RMSEA 90% CI (LB)"] = derived["low"]
+            fit["RMSEA 90% CI (UB)"] = derived["high"]
+        else:
+            warnings_list.append("未能求出 RMSEA 区间，已省略。")
+        for key in ("GFI", "AGFI"):
+            if key in series and math.isfinite(series[key]):
+                fit[key] = float(series[key])
+        srmr = compute_srmr(model)
+        if srmr is not None:
+            fit["SRMR"] = srmr
+        else:
+            warnings_list.append("样本或估计协方差无效，未报告 SRMR。")
+    return fit
 
-    try:
-        ncp_lo = _solve_ncp(1.0 - alpha)
-        ncp_hi = _solve_ncp(alpha)
-        lo = math.sqrt(max(0.0, ncp_lo) / denom)
-        hi = math.sqrt(max(0.0, ncp_hi) / denom)
-        if lo > hi:
-            lo, hi = hi, lo
-        return (lo, hi)
-    except Exception:
-        return (0.0, 0.0)
+
+def assess_statistics(fit):
+    from types import SimpleNamespace
+    if fit["DoF"] <= 0:
+        return False, False, ("模型自由度为 0，无法用整体拟合检验判断模型好坏。"
+                              if fit["DoF"] == 0 else "模型自由度为负，无法识别，请检查模型设定。")
+    if not all(k in fit for k in ("CFI", "TLI", "RMSEA")):
+        return False, False, "拟合指标不完整，暂不判断模型优度。"
+    return _assess_fit(SimpleNamespace(**fit), srmr_value=fit.get("SRMR"))
+
+
+def model_data(df, factors, minimum):
+    """Retain each measured variable once, including valid cross-loadings."""
+    if not factors or any(len(set(cols)) < minimum for cols in factors.values()):
+        raise ValueError(f"每个因子至少需要{minimum}个不同的题目指标。")
+    if any(len(cols) != len(set(cols)) for cols in factors.values()):
+        raise ValueError("同一因子的题目指标不能重复。")
+    items = list(dict.fromkeys(col for cols in factors.values() for col in cols))
+    missing = [col for col in items if col not in df]
+    if missing:
+        raise ValueError("题目在数据中不存在 " + "、".join(missing))
+    if set(items).intersection(factors) or df.columns[df.columns.isin(items)].duplicated().any():
+        raise ValueError("观测变量名重复或与潜变量重名，请调整名称。")
+    d = df[items].apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+    if len(d) <= len(items) or d.nunique().min() < 2:
+        raise ValueError("完整样本不足或题目恒定，无法可靠估计模型协方差。")
+    if np.linalg.matrix_rank(d.to_numpy(dtype=float) - d.mean().to_numpy(dtype=float)) < len(items):
+        raise ValueError("观测变量完全共线，请检查重复题目。")
+    return d.astype(float)
 
 
 def _build_model_syntax(items: List[str], factors: Dict[str, List[str]]) -> str:
@@ -263,7 +295,7 @@ def _assess_fit(result_cfa, *, srmr_value: Optional[float] = None) -> Tuple[bool
         if not srmr_available:
             summary += "（注：SRMR 不可用，未纳入拟合判读）"
 
-    # v8.7（P16）：越界指标显式提示——CFI/TLI 超出 [0,1] 或 RMSEA 为负时，
+    # v8.7（P16）：越界指标显式提示——CFI 超出 [0,1] 或 RMSEA 为负时，
     # "拟合良好"的字面结论不可采信（多与估计量、样本量或模型识别有关）。
     out_of_range = []
     clamp_notes = []
@@ -272,11 +304,8 @@ def _assess_fit(result_cfa, *, srmr_value: Optional[float] = None) -> Tuple[bool
     elif cfi > 1.0:
         clamp_notes.append(f"CFI={cfi:.4f}")
         cfi = 1.0
-    if tli > 1.0 + FIT_RANGE_TOLERANCE:
-        out_of_range.append(f"TLI={tli:.3f}>1")
-    elif tli > 1.0:
-        clamp_notes.append(f"TLI={tli:.4f}")
-        tli = 1.0
+    if tli > 1.0:
+        summary += "（TLI 是非规范拟合指数，可大于 1，按原值报告。）"
     if rmsea < -FIT_RANGE_TOLERANCE:
         out_of_range.append(f"RMSEA={rmsea:.3f}<0")
     # 评审意见 #3：多项取值（pandas 3.x 下 stats 可能返回 Series）不得静默取首项
@@ -289,7 +318,7 @@ def _assess_fit(result_cfa, *, srmr_value: Optional[float] = None) -> Tuple[bool
         ) if hasattr(raw, 'iloc') and getattr(raw, 'size', 0) > 1
     ]
     if out_of_range:
-        # 越界（CFI/TLI>1、RMSEA<0）说明数值本身不可信 —— 不允许判"良好/可接受"，
+        # 越界（CFI>1、RMSEA<0）说明数值本身不可信 —— 不允许判"良好/可接受"，
         # 也不允许静默通过（P16 取证点：CFI=1.0404 超界仍被判"拟合良好"）。
         summary = ("⚠ 拟合指标越界（" + "；".join(out_of_range) +
                    "），已按「未通过」处理：数值不可信，请核对估计量/样本量/模型识别。")
@@ -378,29 +407,18 @@ def confirmatory_factor_analysis(
         return _cfa_fallback_factor_analyzer(df, factors)
 
     result = CFAResult()
-    all_items = [item for items in factors.values() for item in items]
-
-    # 数据准备：只保留所需列
-    available_items = [c for c in all_items if c in df.columns]
-    if len(available_items) < len(all_items):
-        missing = set(all_items) - set(available_items)
-        result.warnings.append(f"⚠ 以下题目在数据中不存在: {', '.join(missing)}")
-    if len(available_items) < 3:
-        result.warnings.append("❌ 可用题目不足3个，无法进行CFA。")
+    if len({v for cols in factors.values() for v in cols if v in df}) < 3:
+        result.fit_summary_zh = "❌ 可用题目不足3个，无法进行CFA。"
+        result.warnings.append(result.fit_summary_zh)
         return result
-
-    # 只保留可用题目
-    factors_clean = {
-        k: [item for item in v if item in available_items]
-        for k, v in factors.items()
-    }
-    factors_clean = {k: v for k, v in factors_clean.items() if len(v) >= 3}
-
-    if not factors_clean:
-        result.warnings.append("❌ 每个因子至少需要3个题目指标。")
+    try:
+        clean_df = model_data(df, factors, 3)
+    except ValueError as exc:
+        result.warnings.append(str(exc))
+        result.fit_summary_zh = str(exc)
         return result
-
-    clean_df = df[available_items].apply(pd.to_numeric, errors="coerce").dropna()
+    factors_clean = factors
+    available_items = list(clean_df.columns)
     result.n_obs = len(clean_df)
     result.n_items = len(available_items)
     result.n_factors = len(factors_clean)
@@ -424,122 +442,56 @@ def confirmatory_factor_analysis(
         result.estimator = obj_name
         result.requested_estimator = estimator
         model = semopy.Model(model_syntax)
-        model.fit(clean_df, obj=obj_name)
+        try:
+            estimate(model, clean_df, obj_name)
+        except ArithmeticError as exc:
+            result.converged = False
+            raise ValueError("模型未收敛，无法报告拟合指标") from exc
+        result.converged = True
+        fit = fitted_statistics(model, result.n_obs, result.warnings)
+        result.fit_indices = fit
+        for attr, key in SEMOPY_FIT_MAP.items():
+            val = fit.get(key, float("nan"))
+            setattr(result, attr, val if key == "DoF" else round(val, 3))
+        result.srmr = round(fit.get("SRMR", float("nan")), 3)
+        result.rmsea_ci_lower = round(fit.get("RMSEA 90% CI (LB)", float("nan")), 3)
+        result.rmsea_ci_upper = round(fit.get("RMSEA 90% CI (UB)", float("nan")), 3)
+        result.fit_acceptable, result.fit_good, result.fit_summary_zh = assess_statistics(fit)
+        if fit["DoF"] < 0:
+            result.warnings.append(result.fit_summary_zh)
+            return result
 
-        # 检查收敛（v8.7：结果入库，不再算完即丢）
-        # 注意：本机 semopy 版本的 inspect(mode="converged") 返回 None（该模式未实现），
-        # 此时不能把 None 当成"未收敛"误报——None 表示"该版本不提供收敛信息"。
-        converged_raw = model.inspect(mode="converged")
-        if hasattr(converged_raw, 'iloc'):
-            converged_raw = converged_raw.iloc[0, 0] if converged_raw.size > 0 else None
-        if converged_raw is None:
-            result.converged = None
-        else:
-            result.converged = bool(converged_raw)
-            if not result.converged:
-                result.warnings.append("⚠ 模型未收敛：CFI/TLI/RMSEA 等指标不可用于判断模型优度")
-
-        # 提取拟合指标
-        stats = semopy.calc_stats(model)
-
-        # 映射拟合指标（v8.7：pandas 3.x 下 stats.get 可能返回 Series，
-        # float(Series) 抛 TypeError 被静默吞成 0.0 —— 统一走 _stat_scalar 并留痕）
-        coerced = 0
-        raw_chi2 = 0.0
-        raw_dof = 0
-        for py_attr, stat_key in SEMOPY_FIT_MAP.items():
-            raw = stats.get(stat_key, None)
-            if raw is None and stat_key == "chi2 p-value":
-                raw = stats.get("p-value", None)
-            val = _stat_scalar(raw, 0.0)
-            if raw is None or (hasattr(raw, 'iloc') and getattr(raw, 'size', 0) > 1):
-                coerced += 1
-            if py_attr == "chi2":
-                raw_chi2 = val
-            elif py_attr == "chi2_df":
-                raw_dof = int(round(val))
-            setattr(result, py_attr, int(round(val)) if py_attr == "chi2_df" else round(val, 3))
-        if coerced:
-            result.warnings.append(
-                f"⚠ {coerced} 项拟合指标在 semopy 输出中不是标量（多半是 pandas 版本差异），"
-                "已取首个可用值；请核对 pandas/semopy 版本组合"
-            )
-
-        # 精确自算 Bentler SRMR 与 RMSEA 90% CI（semopy calc_stats 不提供）
-        srmr_real = compute_srmr(model)
-        if srmr_real is not None:
-            result.srmr = round(srmr_real, 3)
-        else:
-            result.srmr = float("nan")
-            result.warnings.append("⚠ 无法从模型协方差矩阵计算 SRMR，拟合判读不依赖 SRMR。")
-
-        rmsea_lo, rmsea_hi = compute_rmsea_ci(raw_chi2, raw_dof, result.n_obs, confidence=0.90)
-        result.rmsea_ci_lower = round(rmsea_lo, 3)
-        result.rmsea_ci_upper = round(rmsea_hi, 3)
-
-        # 评估拟合（传入真实 SRMR，杜绝假 0.0 达标）
-        result.fit_acceptable, result.fit_good, result.fit_summary_zh = _assess_fit(
-            stats, srmr_value=srmr_real
-        )
-
-        # 提取标准化因子载荷
-        # v8.7 修复（P16 取证，2026-09-25）：
-        #   ① 载荷算符兼容 —— 本机 semopy 用 "~"（旧版 "=~"），原过滤条件恒为空 ⇒ loadings 永远 None；
-        #   ② 首指标的 SE/z/p 是字符串占位 "-"，float("-") 抛异常被裸 except 吞掉；
-        #   ③ 失败不再静默（除留痕外，载荷缺失会直接写进 warnings）。
+        # Raw covariances and standardized estimates have different meanings.
+        # Use one inspection so that the values refer to exactly the same fit.
         try:
             estimates = model.inspect(mode="list", std_est=True)
-            if estimates is not None and len(estimates) > 0 and 'op' in estimates.columns:
-                ops = estimates['op'].astype(str)
-                loading_rows = ops.isin(("=~", "~"))
-                raw = estimates[loading_rows]
-                if len(raw) > 0:
-                    # 算符语义：旧版 semopy 用 "=~"，约定 lval=因子 / rval=题目；
-                    # 本机版本改用 "~"，方向相反（lval=题目 / rval=因子）——
-                    # 不区分就会把"潜在变量"和"观测变量"整列写反（下游 AVE/CR 会因此全空）。
-                    use_tilde = bool((ops[loading_rows] == "~").all())
-                    factor_col = raw['rval'] if use_tilde else raw['lval']
-                    item_col = raw['lval'] if use_tilde else raw['rval']
-                    load_col = raw['Est. Std'] if 'Est. Std' in raw.columns else raw['Estimate']
-                    loadings_df = pd.DataFrame({
-                        '潜在变量': list(factor_col.values),
-                        '观测变量': list(item_col.values),
-                        '标准载荷': [_round_or_nan(x, 3) for x in load_col],
-                        'SE': [_round_or_nan(x, 3) for x in raw['Std. Err']],
-                        'z值': [_round_or_nan(x, 3) for x in raw['z-value']],
-                        'p值': [_round_or_nan(x, 4) for x in raw['p-value']],
-                    })
-                    result.loadings = loadings_df
-                else:
-                    result.warnings.append(
-                        "⚠ semopy inspect() 未返回载荷行（算符 " + str(sorted(set(ops)))[:60] +
-                        "）：载荷表为空，请核对 semopy 版本"
-                    )
+            if estimates is None or "Est. Std" not in estimates:
+                raise ValueError("模型未提供标准化估计，不能用原始系数代替。")
+            raw = estimates.loc[estimates["op"].isin(["~", "=~"])]
+            if raw.empty:
+                raise ValueError("模型未返回标准化载荷行。")
+            direct = raw["op"] == "=~"
+            result.loadings = pd.DataFrame({
+                "潜在变量": np.where(direct, raw["lval"], raw["rval"]),
+                "观测变量": np.where(direct, raw["rval"], raw["lval"]),
+                "标准载荷": raw["Est. Std"].to_numpy(dtype=float),
+                "SE": [_round_or_nan(x, 3) for x in raw["Std. Err"]],
+                "z值": [_round_or_nan(x, 3) for x in raw["z-value"]],
+                "p值": [_round_or_nan(x, 4) for x in raw["p-value"]],
+            })
+            cov = estimates.loc[
+                (estimates["op"] == "~~") & estimates["lval"].isin(factors_clean)
+                & estimates["rval"].isin(factors_clean) & (estimates["lval"] != estimates["rval"])
+            ]
+            if not cov.empty:
+                result.factor_cov = pd.DataFrame({
+                    "因子1": cov["lval"].values,
+                    "因子2": cov["rval"].values,
+                    "协方差": cov["Estimate"].to_numpy(dtype=float),
+                    "因子相关": cov["Est. Std"].to_numpy(dtype=float),
+                })
         except Exception as exc:
-            result.warnings.append(f"⚠ 载荷表提取失败：{type(exc).__name__}: {exc}")
-
-        # 提取因子协方差
-        try:
-            estimates = model.inspect(mode="list", std_est=True)
-            if estimates is not None and 'op' in estimates.columns:
-                cov_df = estimates[estimates['op'] == '~~'].copy()
-                lvals = cov_df['lval'].unique()
-                rvals = cov_df['rval'].unique()
-                factor_names = list(factors_clean.keys())
-                # 只保留因子间协方差（排除误差方差）
-                cov_rows = cov_df[
-                    cov_df['lval'].isin(factor_names) &
-                    cov_df['rval'].isin(factor_names) &
-                    (cov_df['lval'] != cov_df['rval'])
-                ]
-                if len(cov_rows) > 0:
-                    result.factor_cov = pd.DataFrame({
-                        '因子1': cov_rows['lval'].values,
-                        '因子2': cov_rows['rval'].values,
-                        '协方差': [round(float(x), 3) for x in cov_rows.get('Estimate', [0])],
-                    })
-        except Exception:
-            pass
+            result.warnings.append(f"标准化参数提取失败，部分指标不可用。{exc}")
 
     except Exception as e:
         # 案 B（s923-08 设计稿 §5，零数值变化）：拟合链抛异常时把"降级"明说出来。
@@ -550,8 +502,7 @@ def confirmatory_factor_analysis(
         result.fallback_note = (
             f"⚠ 非严格CFA，拟合指标不可用于判断模型优度：semopy 拟合链抛出 "
             f"{type(e).__name__}: {e}，下方 chi2/CFI/TLI/RMSEA/SRMR/AIC/BIC "
-            "均为未拟合的占位 0。收敛效度（AVE/CR）与区分效度（HTMT/Fornell-Larcker）"
-            "由独立的探索性支路算出，不依赖本次拟合，仅供参照。"
+            "均为未拟合的占位 0。AVE/CR 与 HTMT 仅供探索，无法据此判断 Fornell-Larcker。"
         )
         result.warnings.append(f"⚠ semopy模型拟合失败：{e}")
         result.fit_summary_zh = f"模型拟合出错：{e}。请检查数据质量和因子-题目映射。"
@@ -574,6 +525,7 @@ def _cfa_fallback_factor_analyzer(
     使用 factor_analyzer 进行简化版固定载荷验证性分析。
     不是严格CFA，输出仅供探索性参考。
     """
+    ensure_sklearn_compat()
     from factor_analyzer import FactorAnalyzer
 
     result = CFAResult(is_fallback=True)
@@ -636,58 +588,68 @@ def _attach_validity_metrics(result: CFAResult,
     if clean_df.empty or not factors:
         return
 
-    # 1. 抽取每因子的标准化载荷；若 semopy 拟合未产出 loadings，回退到 per-factor 单因子 FA
-    if result.loadings is not None:
-        loadings_long = _extract_loadings_long(result.loadings, factors)
-    else:
-        loadings_long = _fallback_loadings_per_factor(clean_df, factors, result.warnings)
-    if loadings_long.empty:
+    from .validity import average_variance_extracted, discriminant_fornell_larcker, discriminant_htmt
+
+    if len(factors) > 1:
+        try:
+            htmt = discriminant_htmt(clean_df, factors)
+            result.htmt_matrix = htmt.detail
+            result.discriminant_htmt_pass = htmt.fornell_larcker_pass
+        except Exception as exc:
+            result.warnings.append(f"HTMT 计算失败。{exc}")
+
+    strict = result.converged is True and not result.is_fallback
+    if strict and result.loadings is None:
+        result.warnings.append("缺少标准化载荷，无法计算模型 AVE、CR 与 Fornell-Larcker。")
+        return
+    if not strict:
+        result.warnings.append("载荷与 AVE/CR 仅供探索，未报告模型因子相关和 Fornell-Larcker。")
+    try:
+        long = (_extract_loadings_long(result.loadings, factors) if result.loadings is not None
+                else _fallback_loadings_per_factor(clean_df, factors, result.warnings))
+        expected = [(name, item) for name, items in factors.items() for item in items]
+        if long.empty or len(long) != len(expected) or set(zip(long["因子"], long["题目"])) != set(expected):
+            raise ValueError("标准化载荷与因子结构不完整或不一致。")
+        if long["题目"].duplicated().any():
+            raise ValueError("含交叉载荷，简单结构的 AVE/CR 公式不适用。")
+        table = average_variance_extracted(long).detail
+        ave = dict(zip(table["因子"], table["AVE"]))
+        cr = {}
+        for name, group in long.groupby("因子", sort=False):
+            weights = group["标准化载荷"].to_numpy(dtype=float)
+            signal = float(weights.sum()) ** 2
+            noise = float(np.sum(1.0 - weights ** 2))
+            cr[name] = signal / (signal + noise)
+        result.ave_per_factor = ave
+        result.cr_per_factor = cr
+    except Exception as exc:
+        result.warnings.append(f"未报告 AVE/CR 与 Fornell-Larcker。{exc}")
         return
 
-    try:
-        # 2. 计算 AVE 和 CR per factor
-        ave_per_factor: Dict[str, float] = {}
-        cr_per_factor: Dict[str, float] = {}
-        for fname, group in loadings_long.groupby("因子"):
-            lambdas = group["标准化载荷"].astype(float).values
-            if len(lambdas) < 2:
-                continue
-            ave = float(np.mean(lambdas ** 2))
-            sum_l = float(np.sum(lambdas))
-            sum_uniq = float(np.sum(1 - lambdas ** 2))
-            denom = sum_l ** 2 + sum_uniq
-            cr = (sum_l ** 2) / denom if denom > 0 else 0.0
-            ave_per_factor[str(fname)] = round(ave, 3)
-            cr_per_factor[str(fname)] = round(cr, 3)
-        result.ave_per_factor = ave_per_factor
-        result.cr_per_factor = cr_per_factor
+    if strict and len(factors) > 1:
+        try:
+            correlation = _latent_correlations(result.factor_cov, list(factors))
+            fl = discriminant_fornell_larcker(ave, correlation)
+            result.fl_matrix = fl.detail
+            result.discriminant_fl_pass = fl.fornell_larcker_pass
+        except Exception as exc:
+            result.warnings.append(f"模型因子相关不可用，未报告 Fornell-Larcker。{exc}")
 
-        # 3. Fornell-Larcker：用因子总分（sum score）作为因子相关代理
-        from .validity import discriminant_fornell_larcker, discriminant_htmt
-        factor_scores = pd.DataFrame({
-            f: clean_df[items].sum(axis=1)
-            for f, items in factors.items()
-            if all(it in clean_df.columns for it in items)
-        })
-        if factor_scores.shape[1] >= 2 and ave_per_factor:
-            corr = factor_scores.corr()
-            try:
-                fl_res = discriminant_fornell_larcker(ave_per_factor, corr)
-                result.fl_matrix = fl_res.detail
-                result.discriminant_fl_pass = fl_res.fornell_larcker_pass
-            except Exception as e:
-                result.warnings.append(f"Fornell-Larcker 计算失败：{e}")
 
-            # 4. HTMT
-            try:
-                htmt_res = discriminant_htmt(clean_df, factors)
-                result.htmt_matrix = htmt_res.detail
-                result.discriminant_htmt_pass = htmt_res.fornell_larcker_pass
-            except Exception as e:
-                result.warnings.append(f"HTMT 计算失败：{e}")
-
-    except Exception as e:
-        result.warnings.append(f"效度指标附加失败：{e}")
+def _latent_correlations(pairs, names):
+    """Build a complete symmetric matrix from standardized latent covariances."""
+    if pairs is None or "因子相关" not in pairs:
+        raise ValueError("缺少标准化因子相关。")
+    corr = pd.DataFrame(np.nan, index=names, columns=names)
+    for name in names:
+        corr.at[name, name] = 1.0
+    for a, b, value in pairs[["因子1", "因子2", "因子相关"]].itertuples(index=False, name=None):
+        if a not in names or b not in names or not pd.isna(corr.at[a, b]) or not np.isfinite(value):
+            raise ValueError("因子相关存在未知因子、重复项或无效值。")
+        corr.at[a, b] = corr.at[b, a] = value
+    if corr.isna().any().any():
+        raise ValueError("模型未返回所有因子之间的相关。")
+    return corr
 
 
 def _fallback_loadings_per_factor(clean_df: pd.DataFrame,
@@ -695,6 +657,7 @@ def _fallback_loadings_per_factor(clean_df: pd.DataFrame,
                                     warnings_list: List[str]) -> pd.DataFrame:
     """semopy 拟合失败时的兜底：每个因子用 factor_analyzer 跑单因子提取标准化载荷。"""
     try:
+        ensure_sklearn_compat()
         from factor_analyzer import FactorAnalyzer
     except Exception as e:
         warnings_list.append(f"无法回退计算载荷（factor_analyzer 不可用）：{e}")
@@ -732,8 +695,7 @@ def _extract_loadings_long(loadings_df: pd.DataFrame,
     2. fallback 路径：行=题目、列=因子的 wide 表
     """
     if "潜在变量" in loadings_df.columns and "观测变量" in loadings_df.columns:
-        col_load = "标准载荷" if "标准载荷" in loadings_df.columns else "Estimate"
-        out = loadings_df[["潜在变量", "观测变量", col_load]].copy()
+        out = loadings_df[["潜在变量", "观测变量", "标准载荷"]].copy()
         out.columns = ["因子", "题目", "标准化载荷"]
         return out
 

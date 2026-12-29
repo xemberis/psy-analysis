@@ -3,9 +3,7 @@
 
 欠配（所需样本量超出搜索区间上界）时必须返回 solved=False 哨兵，
 而不是把上界（2000/3000/5000/2000）当"建议样本量"透出（s924-04 遗留）。
-统计红线：本套用例同时钉「可解点结论值零改动」——各族的常规可解点
-由既有 tests/test_power_analysis.py 的 33 点位对拍覆盖，此处每族另抽
-1 个可解点，断言 required_n 与修复前口径一致。
+相关分析保留原结果，独立组单因素 ANOVA 分别核验总人数与每组人数。
 """
 from src.experiment_design.power_analysis import (
     _solve_n_for_anova_f,
@@ -48,7 +46,7 @@ def test_correlation_solved_point_unchanged():
     assert res.required_n == 85  # Fisher z 口径的既有可解点（修前即为 85，ceil 后不变）
 
 
-def test_anova_solved_point_unchanged():
+def test_anova_solved_point_reports_total_and_group_size():
     res = _solve_n_for_anova_f(f_effect=0.4, k=3, power=0.8, alpha=0.05)
     assert res.solved is True
-    assert res.required_n == 24  # 每组 24（λ=n·k·f² 口径的既有可解点；修前同式同值）
+    assert (res.required_n, res.required_per_group) == (66, 22)

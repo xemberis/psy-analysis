@@ -17,6 +17,7 @@ from src.visualization.charts import (
     COLOR_PALETTE,
 )
 from src.analysis.meta_analysis import MetaResult
+from src.analysis.group_sample import group_interval, group_number, group_p_text
 
 
 def plotly_correlation_heatmap(
@@ -49,13 +50,14 @@ def plotly_meta_forest(
 ) -> "go.Figure | None":
     """元分析森林图（Plotly 交互式）
 
-    显示各研究效应量、95% CI、权重，以及汇总效应量菱形。
+    显示各研究效应量、置信区间、权重，以及汇总效应量菱形。
     """
     if not HAS_PLOTLY:
         return None
 
     fig = go.Figure()
 
+    result = result.full_precision()
     k = result.k
     y_positions = list(range(k, 0, -1))
 
@@ -75,8 +77,8 @@ def plotly_meta_forest(
             showlegend=False,
             hovertemplate=(
                 f"{result.study_labels[i]}<br>"
-                f"效应量={effect:.3f}<br>"
-                f"95%CI: [{ci_l:.3f}, {ci_u:.3f}]<br>"
+                f"效应量={group_number(effect)}<br>"
+                f"{result.ci_label} {group_interval(ci_l, ci_u)}<br>"
                 f"权重={weight:.1f}%<extra></extra>"
             ),
         ))
@@ -110,8 +112,8 @@ def plotly_meta_forest(
         showlegend=False,
         hovertemplate=(
             f"汇总 ({result.model.upper()})<br>"
-            f"效应量={summ:.3f}<br>"
-            f"95%CI: [{ci_l:.3f}, {ci_u:.3f}]<extra></extra>"
+            f"效应量={group_number(summ)}<br>"
+            f"{result.ci_label} {group_interval(ci_l, ci_u)}<extra></extra>"
         ),
     ))
 
@@ -120,15 +122,10 @@ def plotly_meta_forest(
 
     all_y = y_positions + [y_summary]
     all_labels = result.study_labels + [
-        f"汇总 ({result.model.upper()}) [{result.ci_lower:.3f}, {result.ci_upper:.3f}]"
+        f"汇总 ({result.model.upper()}) {group_interval(result.ci_lower, result.ci_upper)}"
     ]
 
-    if result.effect_type == "d":
-        xlabel = "Cohen's d"
-    elif result.effect_type == "z":
-        xlabel = "Fisher's z"
-    else:
-        xlabel = "r"
+    xlabel = result.effect_label
 
     fig.update_layout(
         title=dict(
@@ -136,14 +133,14 @@ def plotly_meta_forest(
                 f"{title}<br><sup>"
                 f"{result.model.upper()}模型, k={result.k}, "
                 f"I²={result.i_squared:.1f}%, "
-                f"Q({result.q_df})={result.q_statistic:.2f}, p={result.q_p_value:.4f}</sup>"
+                f"Q({result.q_df})={result.q_statistic:.2f}, {group_p_text(result.q_p_value)}</sup>"
             ),
             font=TITLE_FONT,
         ),
         template="simple_white",
         height=max(400, k * 40 + 150),
         font=FONT,
-        xaxis=dict(title=dict(text=f"{xlabel} (95% CI)", font=FONT)),
+        xaxis=dict(title=dict(text=f"{xlabel} ({result.ci_label})", font=FONT)),
         yaxis=dict(
             tickmode="array",
             tickvals=all_y,

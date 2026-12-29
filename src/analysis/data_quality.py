@@ -49,6 +49,13 @@ def plan_columns(plan):
         names.extend(group)
     for group in (getattr(plan, "factor_structure", None) or {}).values():
         names.extend(group)
+    if getattr(plan, "test_type", None) in ("clpm","lgcm","ri_clpm","cross_lagged","latent_growth"):
+        from .panel_spec import from_plan
+        try:
+            names.extend(from_plan(plan).columns)
+        except ValueError:
+            # The model runner reports malformed settings with the specific reason.
+            pass
     return list(dict.fromkeys(names))
 
 
@@ -117,6 +124,7 @@ def handle_missing(
     *,
     selected_columns: Optional[List[str]] = None,
     group_columns: Optional[List[str]] = None,
+    matrix_imputation: bool = False,
 ) -> Tuple[pd.DataFrame, Dict]:
     """
     按指定策略处理缺失值。
@@ -124,6 +132,7 @@ def handle_missing(
     参数：
         df: 原始数据框
         numeric_cols: 需要处理的数值列（None则自动选择）
+        matrix_imputation: 秩检验与相关矩阵优先用可无损还原的整数刻度求均值，保留并列秩。
         group_columns: 均值插补前须完整的分组或标识列，这些列不做均值插补。
         selected_columns: 仅用于区分计划内外缺失的计数，不改变删除范围。
         strategy:
@@ -238,7 +247,13 @@ def handle_missing(
             # 可空整数列不接受小数均值。在副本中转浮点，保留真实小数，不回写输入表。
             if pd.api.types.is_integer_dtype(series.dtype):
                 series = series.astype(float)
-            mean_val = series.mean()
+            if matrix_imputation:
+                from .matrix_pair import matrix_mean
+
+                series = series.astype(float)
+                mean_val = matrix_mean(series)
+            else:
+                mean_val = series.mean()
             if pd.isna(mean_val) or not np.isfinite(mean_val):
                 result_df[col] = series
                 unfilled_cells[col] = missing
@@ -388,7 +403,43 @@ def imputation_audit(meta: Optional[Dict]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _outlier_warning(series):
+def _distribution_values(series):
+    """Condition a finite, varying column without changing its order or shape."""
+    # Neighbouring 64-bit integers may coincide if converted to float first.
+    base = 0
+    if pd.api.types.is_integer_dtype(series.dtype) and (
+        int(series.min()) < -(2**53) or int(series.max()) > 2**53
+    ):
+        base = int(series.min())
+        raw = np.fromiter((int(v) - base for v in series), dtype=float, count=len(series))
+    else:
+        raw = series.to_numpy(dtype=float)
+    _, exponent = np.frexp(np.max(np.abs(raw)))
+    scaled = np.ldexp(raw, -exponent)
+    origin = max(0., float(scaled.min())) + min(0., float(scaled.max()))
+    values = scaled - origin
+    # A small unit by itself does not imply a near-constant column.
+    magnitude = np.max(np.abs(scaled))
+    if base:
+        original_max = max(abs(base), abs(int(series.max())))
+        magnitude = np.ldexp(float(original_max), -exponent)
+    relative_sd = float(values.std(ddof=1) / magnitude)
+
+    def original_units(bound):
+        from decimal import Decimal, localcontext
+
+        with localcontext() as ctx:
+            ctx.prec = 40
+            value = ((Decimal.from_float(float(bound)) + Decimal.from_float(origin))
+                     * Decimal(2) ** int(exponent) + base)
+            if value and (abs(value) < Decimal("0.01") or abs(value) >= Decimal("1e22")):
+                return f"{value:.6E}"
+            return f"{value:.2f}"
+
+    return pd.Series(values, index=series.index, name=series.name), original_units, relative_sd
+
+
+def _outlier_warning(series, original_units):
     # 一次计算两个分位数，无需另建异常行数据表。
     q1, q3 = series.quantile([0.25, 0.75])
     iqr = q3 - q1
@@ -400,32 +451,82 @@ def _outlier_warning(series):
     if pct > 10:
         return (
             f"⚠ 列「{series.name}」中{count}个值（{pct:.1f}%）被标记为IQR异常值"
-            f"（范围：[{lower:.2f}, {upper:.2f}]）。请确认这些值是真实数据还是录入错误。"
+            f"（范围：[{original_units(lower)}, {original_units(upper)}]）。请确认这些值是真实数据还是录入错误。"
         )
     if pct > 2:
         return f"⚠ 列「{series.name}」存在{count}个IQR异常值（{pct:.1f}%）。"
     return None
 
 
+# Large-sample Lilliefors reference.  MLEs are not used here: sd uses ddof=1.
+# For each of 16 x 16 streams, draw 1024 iid N(0,1) rows of length 8192
+# with numpy 2.4.6 default_rng(SeedSequence([383018127, 1, part, stream])),
+# zero-based indices. Compute sqrt(n)*D against the fitted normal in each
+# row. Below are linear quantiles at 1-alpha, ordered by increasing sqrt(n)*D.
+# The common large-n reference is approximate, not a finite-sample p-value.
+_LF_SCALED_D = (
+    0.3741513444, 0.4026329605, 0.429016005, 0.4480134361, 0.4630360984,
+    0.487612632, 0.5088960924, 0.5281087622, 0.5462917772, 0.5637655322,
+    0.5811629994, 0.5982503682, 0.6162320423, 0.6344483486, 0.6540897464,
+    0.6748781655, 0.6976541611, 0.7228634733, 0.7368430712, 0.7520917564,
+    0.7687094677, 0.7875384359, 0.8084485393, 0.8337455762, 0.8449063399,
+    0.8651185446, 0.8892202319, 0.9081184734, 0.9304873136, 0.9583392788,
+    0.9757638816, 0.9967961788, 1.0215960748, 1.0566100174, 1.081358828,
+    1.117822607, 1.1367117262, 1.1600333779, 1.1887984624, 1.2370360668,
+)
+_LF_TAIL = (
+    0.99, 0.975, 0.95, 0.925, 0.9,
+    0.85, 0.8, 0.75, 0.7, 0.65,
+    0.6, 0.55, 0.5, 0.45, 0.4,
+    0.35, 0.3, 0.25, 0.225, 0.2,
+    0.175, 0.15, 0.125, 0.1, 0.09,
+    0.075, 0.06, 0.05, 0.04, 0.03,
+    0.025, 0.02, 0.015, 0.01, 0.0075,
+    0.005, 0.004, 0.003, 0.002, 0.001,
+)
+
+
 def _normality_record(series, alpha):
     from scipy import stats
+    from .group_sample import group_p_text
 
+    bound = None
     if len(series) > 5000:
-        stat, p = stats.kstest((series - series.mean()) / series.std(), "norm")
-        test_name, symbol = "K-S", "D"
+        # Only D is needed. The ordinary K-S p assumes known parameters.
+        x = series.to_numpy()
+        z = (x - x.mean()) / x.std(ddof=1)
+        stat = stats.kstest(z, "norm", method="asymp").statistic
+        p = np.interp(stat * np.sqrt(len(x)), _LF_SCALED_D, _LF_TAIL)
+        test_name, symbol = "Lilliefors K-S", "D"
+        if p <= .001:
+            bound, p = "≤", .001
+        elif p >= .99:
+            bound, p = "≥", .99
     else:
         stat, p = stats.shapiro(series)
         test_name, symbol = "Shapiro-Wilk", "W"
+    if not np.isfinite([stat, p]).all():
+        return None, f"列「{series.name}」的正态性统计量无法可靠计算，请检查数值范围。"
+    passed = bool(p > alpha)
+    if (bound == "≤" and alpha < p) or (bound == "≥" and alpha >= p):
+        passed = None
+    probability = f"p {bound} {p:.3f}" if bound else group_p_text(p, 4)
+    if symbol == "D":
+        probability = f"大样本模拟近似，{probability}"
+    label = "无法按所选阈值判定" if passed is None else ("未拒绝正态假设" if passed else "拒绝正态假设")
     record = {
         "test": test_name,
         "statistic": round(float(stat), 4),
-        "p_value": round(float(p), 4),
-        "passed": p > alpha,
-        "message": f"正态性{'通过' if p > alpha else '未通过'} ({test_name}: {symbol}={stat:.3f}, p={p:.3f})",
+        "p_value": float(p),
+        "p_bound": bound,
+        "passed": passed,
+        "message": f"{label} ({test_name}: {symbol}={stat:.3f}, {probability})",
     }
     warning = None
-    if p <= alpha:
-        warning = (f"⚠ 列「{series.name}」不符合正态分布（{test_name} p={p:.4f}）。"
+    if passed is None:
+        warning = f"列「{series.name}」的 {test_name} 仅能确定 {probability}，请核对所选阈值。"
+    elif not passed:
+        warning = (f"⚠ 列「{series.name}」拒绝正态假设（{test_name}，{probability}）。"
                    "若分析假设正态性，请考虑使用非参数替代方法。")
     return record, warning
 
@@ -517,23 +618,26 @@ def data_quality_check(
                 f"⚠ 列「{col}」为常数列（仅1个唯一值={series.iloc[0]}），方差为0，无法进行需要变异性的分析。"
             )
             continue
-        variance = series.var()
-        if variance < 1e-8:
+        if pd.api.types.is_bool_dtype(series.dtype):
+            report.warnings.append(f"列「{col}」是布尔标记，已跳过连续分布检查。")
+            continue
+        series, original_units, relative_sd = _distribution_values(series)
+        if relative_sd < np.sqrt(np.finfo(float).eps):
             report.zero_var_cols.append(col)
             report.warnings.append(
-                f"⚠ 列「{col}」方差近乎为0（var={variance:.2e}），可能影响分析稳定性。"
+                f"⚠ 列「{col}」相对变异很小，可能影响数值稳定性，仍保留分布检查。"
             )
-            continue
 
         if len(series) >= 4:
-            warning = _outlier_warning(series)
+            warning = _outlier_warning(series, original_units)
             if warning:
                 report.outlier_cols.append(col)
                 outlier_warnings.append(warning)
 
         if check_normality and len(series) >= 3:
             record, warning = _normality_record(series, normality_alpha)
-            report.normality_checks[col] = record
+            if record is not None:
+                report.normality_checks[col] = record
             if warning:
                 normality_warnings.append(warning)
     report.warnings.extend(outlier_warnings)

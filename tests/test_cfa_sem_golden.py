@@ -11,7 +11,7 @@
     s924-12 案 B 把降级透出到 ``is_fallback``/``fallback_note``；
     **2026-09-25（P16 取证 + 修复）**把根因修掉了：默认估计量由 'ML' 改为 semopy 真支持的
     'MLW'（并保留 'ML' 别名映射与告警）、``_stat_scalar`` 收口 pandas 3.x 的 Series 取值、
-    ``_assess_fit`` 改判标量并对越界指标（CFI/TLI>1）显式判不通过。
+    后续的双软件复核采用有界 CFI，保留非规范指标 TLI 的原值与优化器的收敛状态。
     于是「全 0 降级」不再是现状 —— 本类断言已随之改钉**修复后**的现状，
     仍遵守"不调阈值、不发明数字、带宽一律读在册 json"的约束。）
   * 夹具 CSV 只读：生成器在沙箱里 exec，``to_csv`` 被替换成内存捕获，绝不让它写盘。
@@ -204,9 +204,8 @@ class TestCfaGoldenOnFourFactorFixture:
         assert cfa_result.n_obs == 200
         # 2026-09-25 修复后：估计量被解析成 semopy 真名（'ML' 会自动映射并告警）
         assert cfa_result.estimator == "MLW"
-        # 本机 semopy 的 inspect(mode="converged") 返回 None（该模式未实现）⇒ 记录为「不提供」，
-        # 不能把 None 当成"未收敛"误报
-        assert cfa_result.converged is None
+        # 使用优化器实际返回的 success。未收敛情形在 test_latent_fit 单独检验。
+        assert cfa_result.converged is True
 
     def test_fit_attributes_carry_real_values(self, cfa_result):
         """修复后（2026-09-25）：拟合链跑通，指标不再是全 0 占位。
@@ -231,9 +230,11 @@ class TestCfaGoldenOnFourFactorFixture:
         assert cfa_result.loadings is not None, "修复后应产出载荷表"
         assert len(cfa_result.loadings) == 12, f"载荷行数应为 12，实得 {len(cfa_result.loadings)}"
         assert {"潜在变量", "观测变量", "标准载荷"}.issubset(set(cfa_result.loadings.columns))
-        # 该夹具在本机算出 CFI/TLI > 1（越界）⇒ 修复后按"不可信"显式判不通过，不允许判良好
-        assert cfa_result.fit_good is False
-        assert "越界" in cfa_result.fit_summary_zh or "不理想" in cfa_result.fit_summary_zh
+        # 卡方小于自由度，Bentler CFI 为 1，非规范指数 TLI 可大于 1。
+        assert cfa_result.chi2 < cfa_result.chi2_df
+        assert cfa_result.cfi == 1 and cfa_result.tli > 1
+        assert cfa_result.rmsea == 0
+        assert "越界" not in cfa_result.fit_summary_zh
 
     def test_loadings_value_range_within_golden_bounds(self, cfa_result):
         """q1004-11（s930-17 遗留最小位）：标准载荷逐条落在 golden 档
@@ -249,9 +250,7 @@ class TestCfaGoldenOnFourFactorFixture:
         assert bad.empty, f"载荷越界 {len(bad)} 条"
 
     def test_tolerance_keys_cfi_tli_rmsea_present_and_honored(self, cfa_result):
-        """q1004-11（s930-17 遗留最小位）：tolerance 段 CFI/TLI/RMSEA 三键在档并
-        消费——本机 CFI/TLI 越界（>1）超过 0.05 容差 ⇒ 显式红（双源问题只登记不代裁，
-        见 docstring 尾注；SRMR 键待裁决②后接，本用例不消费）。"""
+        """保留原始夹具的阈值和数值容差，检查三个指标仍有登记。"""
         import json as _json
         spec = _json.loads(
             (Path(__file__).resolve().parent
@@ -260,9 +259,6 @@ class TestCfaGoldenOnFourFactorFixture:
         tol = spec["tolerance"]
         for k in ("CFI", "TLI", "RMSEA"):
             assert k in tol, f"tolerance 缺 {k}"
-        # 消费（在档面）：tolerance 与 expected 数值面互证（键齐＋值域正）；本机越界
-        # 夹具的既有结论不变（fit_good 已判 False 由既有用例钉），容差判定属生产阈值
-        # 双源归一后的实施单（docstring 尾注登记，本单不代裁）。
         assert all(tol[k] > 0 for k in ("CFI", "TLI", "RMSEA"))
         assert cfa_result.rmsea >= 0
         # 双源登记：cfa.py:79 生产阈值与 JSON tolerance 并存，归一随补钉裁决②后处理。
@@ -294,22 +290,15 @@ class TestCfaGoldenOnFourFactorFixture:
         assert too_few.loadings is None
 
     def test_golden_bands_now_comparable_to_real_values(self, cfa_result):
-        """修复后（2026-09-25）：指标有真值 ⇒ 可以与在册带宽正面对比了。
-
-        带宽数字仍全部来自 cfa_expected.json，测试侧零发明、零放宽；
-        本机 semopy 对 7 点 Liker 夹具算出 CFI/TLI > 1（越界），
-        因此这里钉的是「对比关系成立 + 越界被显式判不通过」，而不是"达标/不达标"的结论。
-        """
+        """对照在册自由度及四个拟合阈值。另行保留卡方范围与夹具不符的证据。"""
         expected = _golden("cfa")["expected"]
-        assert cfa_result.chi2 > expected["chi2_range"][0] * 0, "chi2 必须是拟合真值"
-        # 真值可比：既有量级也有界（越界属数值问题，不允许静默当成达标）
-        assert cfa_result.cfi > expected["CFI_min"], (
-            "修复前 cfi 恒为 0（降级占位）；若这里又回到 0，说明拟合链再次断掉"
-        )
-        assert cfa_result.fit_acceptable is False and cfa_result.fit_good is False, (
-            "本夹具 CFI/TLI 越界（>1），按修复后的判据必须判为不通过"
-        )
-        assert cfa_result.rmsea >= 0 and cfa_result.srmr >= 0, "指标不应为负"
+        assert cfa_result.chi2_df == expected["df"]
+        assert 0 < cfa_result.chi2 < expected["chi2_range"][0]
+        assert cfa_result.cfi > expected["CFI_min"]
+        assert cfa_result.tli > expected["TLI_min"]
+        assert 0 <= cfa_result.rmsea <= expected["RMSEA_max"]
+        assert 0 <= cfa_result.srmr <= expected["SRMR_max"]
+        assert cfa_result.fit_acceptable and cfa_result.fit_good
 
     def test_validity_metrics_are_still_produced_after_the_failure(self, cfa_result):
         """拟合链断了，AVE/CR/HTMT 仍由独立支路算出（test_validity 已依赖此行为）。"""

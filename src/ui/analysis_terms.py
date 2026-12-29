@@ -83,8 +83,8 @@ def render_related_terms(plan) -> None:
         ),
         "间接效应": (
             "自变量 X 通过中介变量 M 影响因变量 Y 的路径乘积（a × b）。",
-            "用偏差校正 Bootstrap 95% CI 检验，区间不含 0 即显著。",
-            f"报告 {iv_label} → M → {dv_label} 的标准化间接效应与 Bootstrap 95% CI。",
+            "按所选 Bootstrap 方法和置信水平检验，区间不含 0 时该间接效应显著。",
+            f"报告 {iv_label} → M → {dv_label} 的标准化间接效应、区间方法、置信水平和端点。",
         ),
         "Bootstrap": (
             "有放回重复抽样构造统计量经验分布的非参数方法。",
@@ -93,8 +93,8 @@ def render_related_terms(plan) -> None:
         ),
         "交互效应": (
             "调节变量改变自变量与因变量关系强弱或方向的联合效应。",
-            "交互项显著后应做简单斜率检验与 Johnson-Neyman 显著域分析。",
-            f"观察调节变量在 -1SD / M / +1SD 下 {iv_label} 对 {dv_label} 的斜率变化。",
+            "连续调节变量可进一步查看逐点显著域，二分类变量只比较实际两组。",
+            f"观察表中不同调节水平下 {iv_label} 对 {dv_label} 的斜率变化。",
         ),
         "Johnson-Neyman": (
             "精确求解调节变量在哪个取值区间内 X→Y 简单斜率显著的方法。",
@@ -103,8 +103,8 @@ def render_related_terms(plan) -> None:
         ),
         "IMM": (
             "Index of Moderated Mediation，有调节中介指数。",
-            "Hayes (2015) 推荐的黄金指标：其 Bootstrap 95% CI 不含 0 即表明间接效应受调节。",
-            "优先报告 IMM 及其 95% CI，再报告不同调节水平下的条件间接效应。",
+            "当间接效应随调节变量线性变化时，可检验该指数的自助法区间是否排除零。",
+            "对两段都有交互项的连续模型，两个指定点的差异不足以概括整条曲线。",
         ),
         "SRMR": (
             "标准化残差均方根，衡量模型隐含协方差与观测协方差的标准化残差大小。",

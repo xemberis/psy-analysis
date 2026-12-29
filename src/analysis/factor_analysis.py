@@ -1,5 +1,6 @@
 """因素分析：探索性因素分析（EFA）"""
 import logging
+from . import ensure_sklearn_compat
 import pandas as pd
 import numpy as np
 from dataclasses import dataclass
@@ -11,10 +12,10 @@ logger = logging.getLogger(__name__)
 @dataclass
 class EFAResult:
     test_type: str = "efa"
-    kmo: float = 0.0
-    bartlett_chi2: float = 0.0
+    kmo: Optional[float] = None
+    bartlett_chi2: Optional[float] = None
     bartlett_df: int = 0
-    bartlett_p: float = 1.0
+    bartlett_p: Optional[float] = None
     n_factors: int = 0
     loadings: Optional[pd.DataFrame] = None
     eigenvalues: Optional[pd.DataFrame] = None
@@ -28,6 +29,29 @@ class EFAResult:
     heywood_warning: str = ""
     communality_warning: str = ""
     warning: str = ""
+    extraction_method: str = "minres"
+    parallel_seed: Optional[int] = None
+    parallel_reference: Optional[List[float]] = None
+
+
+def _variance_components(pattern, structure):
+    """Allocate the trace of the common covariance without double counting."""
+    pattern = np.asarray(pattern, dtype=float)
+    structure = np.asarray(structure, dtype=float)
+    if (pattern.ndim != 2 or not pattern.size or pattern.shape != structure.shape
+            or not np.isfinite(pattern).all() or not np.isfinite(structure).all()):
+        raise ValueError("模式矩阵和结构矩阵应形状相同且包含有效载荷。")
+    parts = pattern * structure
+    contributions = parts.sum(axis=0)
+    proportions = contributions / len(pattern)
+    cumulative = np.cumsum(proportions)
+    table = pd.DataFrame({
+        "因素": [f"因素{i+1}" for i in range(pattern.shape[1])] + ["合计"],
+        "SS载荷": np.append(contributions, contributions.sum()),
+        "解释方差比例": np.append(proportions, cumulative[-1]),
+        "累计比例": np.append(cumulative, cumulative[-1]),
+    })
+    return parts.sum(axis=1), table
 
 
 def exploratory_factor_analysis(
@@ -51,10 +75,12 @@ def exploratory_factor_analysis(
         min_loading_threshold: 最小因子载荷阈值（默认0.40）
         seed: 平行分析随机种子（默认42，确保可复现）
     """
+    ensure_sklearn_compat()
     from factor_analyzer import FactorAnalyzer
     from factor_analyzer.factor_analyzer import calculate_kmo, calculate_bartlett_sphericity
 
-    data = df[items].apply(pd.to_numeric, errors="coerce").dropna()
+    from .reliability import prepare_scale_input
+    data = prepare_scale_input(df, items)[items].dropna()
     n_cases, n_items = data.shape
 
     if n_items < 3:
@@ -62,36 +88,48 @@ def exploratory_factor_analysis(
     if n_cases < max(5 * n_items, 100):
         raise ValueError(f"样本量不足。建议至少为题目数的5倍（{5*n_items}），当前N={n_cases}。")
 
-    # KMO 和 Bartlett
-    try:
-        kmo_all, kmo_model = calculate_kmo(data)
-        kmo_val = round(float(kmo_model), 3)
-    except Exception as exc:
-        logger.debug("exploratory_factor_analysis: 统计回退 %s", exc)
-        kmo_val = 0.0
+    from .efa_evidence import display_kmo, number, unit
+    from .group_sample import group_p_text
 
+    try:
+        _, kmo_model = calculate_kmo(data)
+        kmo_val = unit(kmo_model)
+    except Exception as exc:
+        logger.debug("KMO unavailable: %s", exc)
+        kmo_val = None
+
+    bartlett_df = n_items * (n_items - 1) // 2
     try:
         chi2, bart_p = calculate_bartlett_sphericity(data)
-        bartlett_chi2 = round(float(chi2), 3)
-        bartlett_df = n_items * (n_items - 1) // 2
-        bartlett_p = round(float(bart_p), 4)
+        bartlett_chi2 = number(chi2)
+        bartlett_p = unit(bart_p)
+        if bartlett_chi2 is None or bartlett_chi2 < 0 or bartlett_p is None:
+            bartlett_chi2 = bartlett_p = None
     except Exception as exc:
-        logger.debug("exploratory_factor_analysis: 统计回退 %s", exc)
-        bartlett_chi2 = 0.0
-        bartlett_df = 0
-        bartlett_p = 1.0
+        logger.debug("Bartlett unavailable: %s", exc)
+        bartlett_chi2 = bartlett_p = None
 
     warning = ""
-    if kmo_val < 0.5:
-        warning += f"⚠ KMO={kmo_val} < 0.50，数据不适合因素分析。"
+    if kmo_val is None:
+        warning += "⚠ 未取得有效的 KMO 值。"
+    elif kmo_val < 0.5:
+        warning += f"⚠ KMO={display_kmo(kmo_val)} < 0.50，数据不适合因素分析。"
     elif kmo_val < 0.6:
-        warning += f"⚠ KMO={kmo_val} 偏低（< 0.60），因素分析结果可能不稳定。"
-    if bartlett_p >= 0.05:
-        warning += f"⚠ Bartlett检验p={bartlett_p} ≥ 0.05，相关矩阵可能为单位矩阵。"
+        warning += f"⚠ KMO={display_kmo(kmo_val)} 偏低（< 0.60），因素分析结果可能不稳定。"
+    if bartlett_p is None:
+        warning += "⚠ 未取得有效的 Bartlett 检验结果。"
+    elif bartlett_p >= 0.05:
+        warning += f"⚠ Bartlett 检验 {group_p_text(bartlett_p)}，尚不足以拒绝单位相关矩阵假设。"
 
     # 确定因素数量（传入seed）
+    reference = None
     if n_factors is None:
-        n_factors = _parallel_analysis(data, n_items, seed=seed)
+        if seed is None:
+            raise ValueError("自动提取因素需要可复现的随机种子。")
+        reference = []
+        n_factors = _parallel_analysis(data, n_items, seed=seed, record=reference)
+        if n_factors == 0:
+            raise ValueError("平行分析的首个特征值未超过随机参照，当前数据不支持自动提取因素。")
 
     n_factors = max(1, min(n_factors, n_items))
 
@@ -120,7 +158,6 @@ def exploratory_factor_analysis(
         index=items,
         columns=[f"因素{i+1}" for i in range(n_factors)],
     )
-    loadings_df = loadings_df.round(3)
 
     # 特征值
     ev, ev_var = fa.get_eigenvalues()
@@ -132,25 +169,20 @@ def exploratory_factor_analysis(
         "累计解释方差比例": np.round(cum_var, 3),
     })
 
-    # 方差解释
-    variance_df = pd.DataFrame({
-        "因素": [f"因素{i+1}" for i in range(n_factors)] + ["合计"],
-        "SS载荷": np.round(
-            list(fa.get_factor_variance()[0]) + [sum(fa.get_factor_variance()[0])], 3
-        ),
-        "解释方差比例": np.round(
-            list(fa.get_factor_variance()[1]) + [sum(fa.get_factor_variance()[1])], 3
-        ),
-        "累计比例": np.round(
-            list(fa.get_factor_variance()[2]) + [sum(fa.get_factor_variance()[2])], 3
-        ),
-    })
-
-    # 公因子方差（Communality）
-    communalities_arr = fa.get_communalities()
+    # Pattern and structure are already in the same post-rotation column
+    # order. Oblique factors share variance, so squared pattern coefficients
+    # alone cannot recover the diagonal of the common covariance.
+    from factor_analyzer.rotator import OBLIQUE_ROTATIONS
+    oblique = n_factors > 1 and rotation in OBLIQUE_ROTATIONS
+    if oblique and fa.structure_ is None:
+        raise ValueError("斜交旋转未提供结构矩阵，无法计算共同度。")
+    structure = fa.structure_ if oblique else loadings_arr
+    communalities_arr, variance_df = _variance_components(loadings_arr, structure)
+    if oblique:
+        warning += " 斜交旋转允许因素相关，表中按模式载荷与结构载荷的乘积分摊共同方差，各列不能解释为独立贡献。"
     communalities_df = pd.DataFrame({
         "题目": items,
-        "共同度": np.round(communalities_arr, 3),
+        "共同度": communalities_arr,
     })
 
     # ========== 新增质量检查 ==========
@@ -159,7 +191,7 @@ def exploratory_factor_analysis(
     communality_warning = ""
     low_comm = communalities_df[communalities_df["共同度"] < 0.3]
     if len(low_comm) > 0:
-        low_items = ", ".join(low_comm["题目"])
+        low_items = ", ".join(map(str, low_comm["题目"]))
         communality_warning = (
             f"⚠ {len(low_comm)}道题目的共同度低于0.30（{low_items}），"
             f"这些题目与提取因素的关联较弱，建议考虑删除。"
@@ -170,7 +202,7 @@ def exploratory_factor_analysis(
     heywood_warning = ""
     heywood_items = communalities_df[communalities_df["共同度"] > 1.0]
     if len(heywood_items) > 0:
-        hw_items = ", ".join(heywood_items["题目"])
+        hw_items = ", ".join(map(str, heywood_items["题目"]))
         heywood_warning = (
             f"❌ 检测到Heywood情况：{len(heywood_items)}道题目的共同度超过1.0"
             f"（{hw_items}），共同度={heywood_items['共同度'].tolist()}。"
@@ -201,6 +233,9 @@ def exploratory_factor_analysis(
         n_cases=n_cases,
         n_items=n_items,
         min_loading_threshold=min_loading_threshold,
+        extraction_method=method,
+        parallel_seed=int(seed) if reference is not None else None,
+        parallel_reference=reference,
         cross_loading_warning=cross_loading_warning,
         heywood_warning=heywood_warning,
         communality_warning=communality_warning,
@@ -208,35 +243,44 @@ def exploratory_factor_analysis(
     )
 
 
-def _parallel_analysis(data: pd.DataFrame, n_items: int, seed: int = 42) -> int:
-    """平行分析：比较实际特征值与随机数据特征值，确定因素数量"""
-    from factor_analyzer import FactorAnalyzer
+def _retained_prefix(observed: np.ndarray, reference: np.ndarray) -> int:
+    """Only consecutive leading roots above their own reference qualify."""
+    if (observed.ndim != 1 or observed.shape != reference.shape or not observed.size
+            or not np.isfinite(observed).all() or not np.isfinite(reference).all()):
+        raise ValueError("平行分析未取得完整的特征值。")
+    below = np.flatnonzero(observed <= reference)
+    return int(below[0]) if below.size else len(observed)
 
-    fa_full = FactorAnalyzer(n_factors=n_items, rotation=None)
-    fa_full.fit(data)
-    ev_actual, _ = fa_full.get_eigenvalues()
-    actual_ev = ev_actual[:n_items]
 
-    n_cases = data.shape[0]
-    n_random = 50
-    np.random.seed(seed)
-    random_ev = np.zeros((n_random, n_items))
+def _correlation_roots(values: np.ndarray) -> np.ndarray:
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        corr = np.corrcoef(values, rowvar=False)
+    if not np.isfinite(corr).all():
+        raise ValueError("平行分析无法计算相关矩阵，请核对常数列和非有限值。")
+    try:
+        roots = np.linalg.eigvalsh(corr)[::-1]
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("平行分析特征值计算未收敛。") from exc
+    if not np.isfinite(roots).all():
+        raise ValueError("平行分析未取得有效的特征值。")
+    return roots
 
-    for i in range(n_random):
-        random_data = np.random.normal(size=(n_cases, n_items))
-        fa_r = FactorAnalyzer(n_factors=n_items, rotation=None)
-        try:
-            fa_r.fit(random_data)
-            ev_r, _ = fa_r.get_eigenvalues()
-            random_ev[i, :] = ev_r[:n_items]
-        except Exception as exc:
-            logger.debug("_parallel_analysis: 统计回退 %s", exc)
-            random_ev[i, :] = 1.0
 
-    mean_random_ev = random_ev.mean(axis=0)
-
-    n_factors = int(sum(actual_ev > mean_random_ev))
-    return max(1, n_factors)
+def _parallel_analysis(data: pd.DataFrame, n_items: int, seed: int = 42, *, record=None) -> int:
+    """沿用原始相关矩阵和 50 次正态模拟的逐位均值，首次未超过时停止。"""
+    if data.shape[1] != n_items or n_items < 2 or len(data) < 2:
+        raise ValueError("平行分析的题目数或样本量不符。")
+    actual = _correlation_roots(data.to_numpy(dtype=float))
+    # Match the historical seeded normal sequence without reseeding other analyses.
+    rng = np.random.RandomState(seed)
+    reference = np.empty((50, n_items))
+    for i in range(len(reference)):
+        reference[i] = _correlation_roots(rng.normal(size=data.shape))
+    mean = reference.mean(axis=0)
+    retained = _retained_prefix(actual, mean)
+    if record is not None:
+        record.extend(mean.tolist())
+    return retained
 
 
 def _check_loadings_with_threshold(
@@ -265,16 +309,16 @@ def _check_loadings_with_threshold(
 
         if n_high > 1:
             cross_load_items.append(
-                f"「{item}」在{', '.join(high_loads)}上载荷均>{threshold}（{', '.join(f'{row[c]:.3f}' for c in high_loads)}）"
+                f"「{item}」在{', '.join(high_loads)}上的载荷绝对值均>{threshold}（{', '.join(f'{row[c]:.8g}' for c in high_loads)}）"
             )
         if max_load < threshold:
-            low_load_items.append(f"「{item}」（最大载荷={max_val:.3f}）")
+            low_load_items.append(f"「{item}」（载荷绝对值最大的一项为 {max_val:.8g}）")
 
     messages = []
     detailed = ""
 
     if cross_load_items:
-        msg = "⚠ 交叉载荷检测：" + "；".join(cross_load_items) + f"。建议考虑删除或修改这些题目以提高因素结构的简洁性。"
+        msg = "⚠ 交叉载荷检测：" + "；".join(cross_load_items) + "。建议考虑删除或修改这些题目以提高因素结构的简洁性。"
         messages.append(msg)
         detailed += msg
     if low_load_items:

@@ -262,12 +262,10 @@ def test_structure_based_gates_point_at_paths_that_exist():
 # --------------------------------------------------------------------------- #
 
 #: 被 benchmark 门住、却**不需要** LLM key／网络的用例数（＝作用域开错的债）。
-#: 现值 1 = `test_socratic_quality.py::test_socratic_quality_replay_offline`
-#: （自带函数级标记，但内部 `monkeypatch.delenv(BENCHMARK_LLM_API_KEY)` 且断言真实调用数为 0，
-#:  属"离线可跑却被基准门禁挡着"的残留；是否放它进默认跑法要由基准班确认，故保留在册）。
+#: 离线回放使用仓库里的固定报告。默认执行，不依赖密钥或在线服务。
 #: 历史上这个数是 **23**（两件都挂文件级 `pytestmark` ⇒ 24 例一起被门住），
 #: 由信箱单 20260925-120712-d507 摘除文件级标记、改逐例标记后降到 1。
-BENCHMARK_GATED_KEY_FREE_ITEMS = 1
+BENCHMARK_GATED_KEY_FREE_ITEMS = 0
 
 
 def _benchmark_gated_tests(path: Path) -> list[str]:
@@ -315,7 +313,7 @@ def test_benchmark_gate_covers_only_the_heavy_tests():
     """验收「benchmark 只包住重测试，不把整套质量测试模块静默跳过」。
 
     机械口径：门禁盖住的用例数 － 真需 LLM key 的用例数 ＝ 被白挡的离线用例数。
-    该差值必须等于在册常量（现值 1，来历见常量注释）。
+    该差值必须为零。
     退回文件级 `pytestmark` ⇒ 差值当场跳回两位数；继续乱加函数级标记 ⇒ 同样跳。
     """
     gated_files = ["test_socratic_quality.py", "test_socratic_benchmark.py"]

@@ -841,10 +841,12 @@ if mode == "📈 数据分析":
 
         def _on_wb_df_updated(new_df, _log_msg):
             from src.data.inspector import inspect_dataframe
+            from src.ui.upload_state import clear_analysis_for_table
             st.session_state.df = new_df
             st.session_state.inspector = inspect_dataframe(new_df)
             if isinstance(st.session_state.meta, dict):
                 st.session_state.meta = {**st.session_state.meta, "row_count": len(new_df), "col_count": len(new_df.columns)}
+            clear_analysis_for_table(st.session_state)
             st.session_state["_pending_table_save"] = True
 
         render_data_workbench(df, inspector, st.session_state, on_df_updated=_on_wb_df_updated)
@@ -1359,13 +1361,14 @@ elif mode == "📦 交付包导出":
 
     # --- 导出前隐私预检 ---
     from src.utils.privacy_ethics import export_pre_check, DATA_GOVERNANCE_NOTICE
+    from src.ui.export_gate import analysis_privacy_text
     with st.expander("📋 数据治理声明", expanded=False):
         st.info(DATA_GOVERNANCE_NOTICE)
 
     # 对 session 中已有分析结果做敏感信息扫描
     _export_text_parts = []
     if st.session_state.get("analysis_output"):
-        _export_text_parts.append(str(st.session_state["analysis_output"]))
+        _export_text_parts.append(analysis_privacy_text(st.session_state["analysis_output"]))
     _paper_bundle = st.session_state.get("paper_bundle")
     if _paper_bundle is not None:
         _export_text_parts.append(str(_paper_bundle))

@@ -7,6 +7,11 @@ from scipy import stats
 from dataclasses import dataclass
 from typing import List, Optional
 from .group_sample import finite_measurement, grouped_sample
+from .matrix_pair import matrix_pair
+from .correlation_math import (
+    binary_order, check_confidence, holm_pairs, residual_pair as _residual_partial,
+    standardized_scores,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +25,43 @@ class CorrResult:
     sig_mask: pd.DataFrame  # 显著标记
     ci_low_matrix: Optional[pd.DataFrame] = None  # Fisher-z CI 下限矩阵
     ci_high_matrix: Optional[pd.DataFrame] = None  # Fisher-z CI 上限矩阵
+
+    confidence_level: float = .95
+    raw_p_matrix: Optional[pd.DataFrame] = None
+    adjusted_p_matrix: Optional[pd.DataFrame] = None
+    binary_levels: Optional[tuple] = None
+    raw_corr_matrix: pd.DataFrame | None = None
+
+    def full_precision(self):
+        """Preserve legacy display tables while giving the research desk unrounded values."""
+        from dataclasses import replace
+
+        from .effect_size_ci import correlation_matrix_ci
+
+        if self.test_type not in ("pearson", "spearman") or self.raw_corr_matrix is None:
+            return self
+        lower, upper = correlation_matrix_ci(
+            self.raw_corr_matrix, self.n_matrix, self.confidence_level, digits=None
+        )
+        return replace(
+            self, corr_matrix=self.raw_corr_matrix, p_matrix=self.observed_p,
+            ci_low_matrix=lower, ci_high_matrix=upper,
+        )
+
+    @property
+    def confidence_label(self):
+        return f"{100*self.confidence_level:g}%"
+
+    @property
+    def observed_p(self):
+        return self.raw_p_matrix if self.raw_p_matrix is not None else self.p_matrix
+
+    @property
+    def coding_label(self):
+        if self.binary_levels is None:
+            return ""
+        zero, one = self.binary_levels
+        return f"{self.corr_matrix.columns[1]}（0 = {zero}，1 = {one}）"
 
     @property
     def uses_holm(self) -> bool:
@@ -57,31 +99,39 @@ def _stars_matrix_holm(p_df: pd.DataFrame) -> pd.DataFrame:
     （runner.py:735，44a0:45）。点二列（族大小=1，Holm 恒等）不走本函数，
     维持单 p 单星（材料 s1004-55 §一明示无校正问题）。
     """
-    from statsmodels.stats.multitest import multipletests
+    return _marks(_adjusted(p_df))
 
-    n = len(p_df)
-    idx = [
-        (i, j)
-        for i in range(n)
-        for j in range(i + 1, n)
-        if pd.notna(p_df.iloc[i, j])
-    ]
-    adj = p_df.astype(float).copy()
-    if idx:
-        pvals = [float(p_df.iloc[i, j]) for i, j in idx]
-        _, p_holm, _, _ = multipletests(pvals, method="holm")
-        for (i, j), pa in zip(idx, p_holm):
-            adj.iloc[i, j] = pa
-            adj.iloc[j, i] = pa
-    sig = adj.copy()
-    for c in sig.columns:
-        sig[c] = sig[c].apply(_stars)
-    return sig
+
+def _adjusted(raw):
+    return pd.DataFrame(holm_pairs(raw), index=raw.index, columns=raw.columns)
+
+
+def _marks(p):
+    return p.apply(lambda col: col.map(_stars))
+
+
+def _matrix_result(kind, corr, p, n, confidence, controls=0, levels=None):
+    # Preserve full-precision probabilities internally. Older clients read rounded tables.
+    from .effect_size_ci import correlation_matrix_ci
+    level = check_confidence(confidence)
+    low, high = correlation_matrix_ci(corr, n - controls, confidence=level)
+    adjusted = _adjusted(p) if levels is None else None
+    stars = _marks(adjusted if adjusted is not None else p)
+    if levels is not None:
+        stars.iat[0, 0] = stars.iat[1, 1] = ""
+    return CorrResult(
+        test_type=kind, corr_matrix=corr.round(3), p_matrix=p.round(4),
+        n_matrix=n, sig_mask=stars, ci_low_matrix=low, ci_high_matrix=high,
+        confidence_level=level, raw_p_matrix=p, adjusted_p_matrix=adjusted,
+        binary_levels=levels, raw_corr_matrix=corr,
+    )
+
 
 def correlation_matrix(
     df: pd.DataFrame,
     columns: List[str],
     method: str = "pearson",
+    confidence: float = .95,
 ) -> CorrResult:
     """
     计算相关矩阵。
@@ -125,17 +175,9 @@ def correlation_matrix(
                 x_clean, y_clean = x[mask], y[mask]
                 n_arr[i, j] = len(x_clean)
 
-                if len(x_clean) < 3 or x_clean.nunique() < 2 or y_clean.nunique() < 2:
-                    corr_arr[i, j] = np.nan
-                    p_arr[i, j] = np.nan
-                elif method == "pearson":
-                    r, p = stats.pearsonr(x_clean, y_clean)
-                    corr_arr[i, j] = r
-                    p_arr[i, j] = p
-                else:
-                    r, p = stats.spearmanr(x_clean, y_clean)
-                    corr_arr[i, j] = r
-                    p_arr[i, j] = p
+                corr_arr[i, j], p_arr[i, j] = matrix_pair(
+                    x_clean.to_numpy(dtype=float), y_clean.to_numpy(dtype=float), method
+                )
                 corr_arr[j, i] = corr_arr[i, j]
                 p_arr[j, i] = p_arr[i, j]
                 n_arr[j, i] = n_arr[i, j]
@@ -144,56 +186,14 @@ def correlation_matrix(
     p_df = pd.DataFrame(p_arr, index=valid_cols, columns=valid_cols)
     n_df = pd.DataFrame(n_arr, index=valid_cols, columns=valid_cols)
 
-    # 显著性标记（s1008-01/S2：k(k−1)/2 族 Holm 校正后再打星，阈值零改动）
-    sig_mask = _stars_matrix_holm(p_df)
-
-    # Round numeric matrices (avoid DataFrame.map which changed across pandas versions)
-    corr_vals = corr_df.to_numpy(dtype=float, copy=True)
-    p_vals = p_df.to_numpy(dtype=float, copy=True)
-    corr_vals[~np.isnan(corr_vals)] = np.round(corr_vals[~np.isnan(corr_vals)], 3)
-    p_vals[~np.isnan(p_vals)] = np.round(p_vals[~np.isnan(p_vals)], 4)
-    corr_matrix_rounded = pd.DataFrame(corr_vals, index=corr_df.index, columns=corr_df.columns)
-    p_matrix_rounded = pd.DataFrame(p_vals, index=p_df.index, columns=p_df.columns)
-
-    # Fisher-z CI for each cell（Phase 1.3 补缺口）
-    from .effect_size_ci import correlation_matrix_ci
-    ci_low_df, ci_high_df = correlation_matrix_ci(
-        corr_df, n_df, confidence=0.95
-    )
-
-    return CorrResult(
-        test_type=method,
-        corr_matrix=corr_matrix_rounded,
-        p_matrix=p_matrix_rounded,
-        n_matrix=n_df,
-        sig_mask=sig_mask,
-        ci_low_matrix=ci_low_df,
-        ci_high_matrix=ci_high_df,
-    )
-
-
-def _residual_partial(values, i, j):
-    """用中心化后的残差计算偏相关，避免伪逆把完全相关的符号反转。"""
-    controls = np.delete(values, [i, j], axis=1)
-    targets = values[:, [i, j]]
-    coefficients, _, rank, _ = np.linalg.lstsq(controls, targets, rcond=None)
-    if rank < controls.shape[1]:
-        return np.nan, np.nan
-    residuals = targets - controls @ coefficients
-    tolerance = np.finfo(float).eps * max(values.shape) * np.linalg.norm(values)
-    if (np.linalg.norm(residuals, axis=0) <= tolerance).any():
-        return np.nan, np.nan
-    r = stats.pearsonr(*residuals.T).statistic
-    if abs(r) == 1:
-        return r, 0.0
-    df = len(values) - rank - 2
-    return r, 2 * stats.t.sf(abs(r) * np.sqrt(df / (1 - r**2)), df)
+    return _matrix_result(method, corr_df, p_df, n_df, confidence)
 
 
 def partial_correlation(
     df: pd.DataFrame,
     columns: List[str],
     method: str = "pearson",
+    confidence: float = .95,
 ) -> CorrResult:
     """
     偏相关矩阵（控制其他变量的影响后，两两之间的净相关）。
@@ -213,13 +213,11 @@ def partial_correlation(
     residual_input = None
     if testable and n_vars > 2:
         scores = data.rank() if method == "spearman" else data
-        # 先移除基准值，避免浮点常数列减均值后残留舍入误差。
-        shifted = scores - scores.iloc[0]
-        centered = (shifted - shifted.mean()).to_numpy()
-        scale = np.linalg.norm(centered, axis=0)
-        standardized = centered / np.where(scale > 0, scale, 1)
-        # df=1 时检验仍有效，但 Pingouin 同时计算的 Fisher 区间会除以零。
-        if len(data) == n_vars + 1 or np.linalg.matrix_rank(standardized.T @ standardized) < n_vars:
+        standardized = standardized_scores(scores)
+        # Covariance inversion depends on units. Use scale-free columns for Pearson.
+        if method == "pearson":
+            data = pd.DataFrame(standardized, index=data.index, columns=columns)
+        if len(data) == n_vars + 1 or np.linalg.cond(standardized) > 1e6:
             residual_input = standardized
 
     corr_arr = np.zeros((n_vars, n_vars))
@@ -265,36 +263,15 @@ def partial_correlation(
     p_df = pd.DataFrame(p_arr, index=columns, columns=columns)
     n_df = pd.DataFrame(n_arr, index=columns, columns=columns)
 
-    sig_mask = _stars_matrix_holm(p_df)  # s1008-01/S2：族内 Holm 校正后再打星
-
-    corr_vals = corr_df.to_numpy(dtype=float, copy=True)
-    p_vals = p_df.to_numpy(dtype=float, copy=True)
-    corr_vals[~np.isnan(corr_vals)] = np.round(corr_vals[~np.isnan(corr_vals)], 3)
-    p_vals[~np.isnan(p_vals)] = np.round(p_vals[~np.isnan(p_vals)], 4)
-    corr_rounded = pd.DataFrame(corr_vals, index=columns, columns=columns)
-    p_rounded = pd.DataFrame(p_vals, index=columns, columns=columns)
-
-    # Fisher-z standard error is 1/sqrt(n - controls - 3).
-    # Keep the observed sample size unchanged in the result.
-    from .effect_size_ci import correlation_matrix_ci
-    ci_n = n_df - max(n_vars - 2, 0)
-    ci_low_df, ci_high_df = correlation_matrix_ci(corr_df, ci_n, confidence=0.95)
-
-    return CorrResult(
-        test_type=f"partial_{method}",
-        corr_matrix=corr_rounded,
-        p_matrix=p_rounded,
-        n_matrix=n_df,
-        sig_mask=sig_mask,
-        ci_low_matrix=ci_low_df,
-        ci_high_matrix=ci_high_df,
-    )
+    return _matrix_result(f"partial_{method}", corr_df, p_df, n_df, confidence,
+                          controls=n_vars - 2)
 
 
 def point_biserial_corr(
     df: pd.DataFrame,
     continuous_col: str,
     binary_col: str,
+    confidence: float = .95,
 ) -> CorrResult:
     """
     点二列相关（一个连续变量 × 一个真正的二分类变量）。
@@ -307,8 +284,9 @@ def point_biserial_corr(
     if len(unique_vals) != 2:
         raise ValueError(f"点二列相关需要二分类变量，但'{binary_col}'有{len(unique_vals)}个水平。")
 
-    # 将分类变量编码为 0/1
-    mapping = {unique_vals[0]: 0, unique_vals[1]: 1}
+    # 编码不随数据行顺序变化，0/1 列保留原有含义。
+    levels = binary_order(unique_vals)
+    mapping = {levels[0]: 0, levels[1]: 1}
     binary = data[binary_col].map(mapping).to_numpy(dtype=float)
     if len(data) < 3 or data[continuous_col].nunique() < 2:
         r, p = np.nan, np.nan
@@ -321,23 +299,8 @@ def point_biserial_corr(
     n = len(data)
     n_arr = np.array([[n, n], [n, n]])
 
-    sig = _stars(p)
-    sig_mask_arr = np.array([["", sig], [sig, ""]])
+    def frame(arr):
+        return pd.DataFrame(arr, index=cols, columns=cols)
 
-    # Fisher-z CI for point-biserial r
-    from .effect_size_ci import fisher_z_ci
-    ci = fisher_z_ci(float(r), int(n), confidence=0.95)
-    ci_lo, ci_hi = (ci[0] if ci[0] is not None else np.nan,
-                    ci[1] if ci[1] is not None else np.nan)
-    ci_low_arr = np.array([[1.0, ci_lo], [ci_lo, 1.0]])
-    ci_high_arr = np.array([[1.0, ci_hi], [ci_hi, 1.0]])
-
-    return CorrResult(
-        test_type="point_biserial",
-        corr_matrix=pd.DataFrame(np.round(corr_arr, 3), index=cols, columns=cols),
-        p_matrix=pd.DataFrame(np.round(p_arr, 4), index=cols, columns=cols),
-        n_matrix=pd.DataFrame(n_arr, index=cols, columns=cols),
-        sig_mask=pd.DataFrame(sig_mask_arr, index=cols, columns=cols),
-        ci_low_matrix=pd.DataFrame(np.round(ci_low_arr, 3), index=cols, columns=cols),
-        ci_high_matrix=pd.DataFrame(np.round(ci_high_arr, 3), index=cols, columns=cols),
-    )
+    return _matrix_result("point_biserial", frame(corr_arr), frame(p_arr), frame(n_arr),
+                          confidence, levels=levels)

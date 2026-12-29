@@ -14,10 +14,11 @@ from src.paper_writer.research_deliverable import ResearchDeliverableBundle
 
 @pytest.mark.parametrize("method,expected_r,expected_py", [
     ("descriptive", "Describe(", "describe()"),
-    ("independent_ttest", "TTEST(", "pg.ttest("),
-    ("paired_ttest", "paired = TRUE", "paired=True"),
-    ("one_way_anova", "MANOVA(", "pg.anova("),
-    ("pearson_corr", "Corr(", "pg.pairwise_corr("),
+    ("independent_ttest", 'answer <- t_contrast(df, "independent"', "answer = t_contrast(df, 'independent'"),
+    ("paired_ttest", 'answer <- t_contrast(df, "paired"', "answer = t_contrast(df, 'paired'"),
+    ("one_way_anova", "res <- one_factor(data,", "answer, post_hoc = one_factor(data,"),
+    ("welch_anova", "welch=TRUE", "welch=True"),
+    ("pearson_corr", "answer <- correlation_pairs(", "correlation_audit_rows(result)"),
     ("multiple_regression", "lm(", "sm.OLS("),
     ("cronbach_alpha", "Alpha(", "pg.cronbach_alpha("),
     ("cfa", "lavaan", "semopy"),
@@ -27,7 +28,7 @@ from src.paper_writer.research_deliverable import ResearchDeliverableBundle
     ("moderated_mediation", "PROCESS(", "moderated_mediation_analysis("),
     ("hlm", "lmer(", "MixedLM.from_formula("),
     ("meta_analysis", "metafor", "run_meta_analysis("),
-    ("common_method_bias", "EFA(", "FactorAnalyzer("),
+    ("common_method_bias", "eigen(cor(", "common_method_bias("),
 ])
 def test_generate_reproducible_code_covers_all_major_methods(method, expected_r, expected_py):
     plan = SimpleNamespace(
@@ -74,4 +75,4 @@ def test_full_deliverable_zip_embeds_reproducible_scripts():
         names = zf.namelist()
         assert "reproduce/analysis.R" in names
         assert "reproduce/analysis.py" in names
-        assert "TTEST(" in zf.read("reproduce/analysis.R").decode("utf-8")
+        assert 'answer <- t_contrast(df, "independent"' in zf.read("reproduce/analysis.R").decode("utf-8")

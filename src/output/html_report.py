@@ -98,7 +98,10 @@ def build_analysis_html(output: dict) -> str:
         if table is desc:
             continue
         parts.append(f"<h2>{_text(title)}</h2><div class='table-wrap'>")
-        parts.append(table.to_html(index=not isinstance(table.index, pd.RangeIndex), escape=True, na_rep="—"))
+        # 小的标准化效应仍须可见，不能在导出时被固定小数位抹为零。
+        number_format = "{:.10g}".format if output.get("test_type") in ("mediation", "serial_mediation") else None
+        parts.append(table.to_html(index=not isinstance(table.index, pd.RangeIndex), escape=True,
+                                   na_rep="—", float_format=number_format))
         parts.append("</div>")
         if isinstance(result, CorrResult) or title == "逐对相关结果":
             parts.append("<p>每行显示实际使用的样本量。横线表示该项无法估计。</p>")

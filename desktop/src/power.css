@@ -1,0 +1,289 @@
+/* Embedded disclosure band inside protocol-panel (avoids card-in-card nesting) */
+.power-planner {
+  margin: 16px 0 20px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+}
+
+.power-planner > summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 13px 16px;
+  cursor: pointer;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.power-planner > summary small {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 400;
+  margin-left: auto;
+}
+
+.power-content {
+  padding: 0 16px 16px;
+}
+
+.power-intro,
+.power-limit {
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--muted);
+  margin: 0 0 14px;
+}
+
+.power-inputs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.power-inputs .field {
+  min-width: 0;
+}
+
+.power-source {
+  grid-column: 1 / -1;
+}
+
+.power-actions {
+  margin-top: 16px;
+  justify-content: flex-start;
+}
+
+.power-history {
+  max-width: 580px;
+  margin-bottom: 16px;
+}
+
+.power-warning {
+  font-size: 13px;
+  color: var(--danger);
+  line-height: 1.7;
+}
+
+.power-limit {
+  margin: 14px 0 0;
+}
+
+.power-result {
+  border-top: 1px solid var(--border);
+  padding-top: 18px;
+  margin-top: 18px;
+}
+
+.power-result-head {
+  display: flex;
+  align-items: center;
+  gap: 16px 26px;
+  flex-wrap: wrap;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  padding: 16px 18px;
+  border-radius: var(--radius-md);
+}
+
+.power-result-head > div {
+  display: grid;
+  gap: 4px;
+}
+
+.power-result-head > div > span {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.power-result-head strong {
+  font-size: 26px;
+  line-height: 1.2;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.power-result-head .pill {
+  margin-left: auto;
+}
+
+.power-charts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin: 18px 0;
+}
+
+.power-curve {
+  margin: 0;
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+}
+
+.power-curve:only-child {
+  grid-column: 1 / -1;
+  max-width: 760px;
+  width: 100%;
+}
+
+.power-curve figcaption {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 6px;
+}
+
+.power-curve svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.power-curve text {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  fill: var(--muted);
+}
+
+.power-grid {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.power-target {
+  stroke: var(--warning);
+  stroke-width: 1;
+  stroke-dasharray: 5 4;
+}
+
+.power-line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.power-dot {
+  fill: var(--accent);
+}
+
+.power-interval {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  opacity: 0.45;
+}
+
+.power-axis-label {
+  font-size: 11px;
+  color: var(--muted);
+  text-align: center;
+  margin-top: 4px;
+}
+
+.power-values {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.power-values > summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+.power-tables {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  overflow: auto;
+  margin: 12px 0;
+}
+
+.power-tables table {
+  width: 100%;
+  border-collapse: collapse;
+  white-space: nowrap;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  background: var(--surface);
+  border-radius: var(--radius-xs);
+}
+
+.power-tables caption {
+  text-align: left;
+  margin-bottom: 6px;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.power-tables td,
+.power-tables th {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+
+.power-notes {
+  font-size: 12.5px;
+  line-height: 1.8;
+  color: var(--muted);
+  padding-left: 18px;
+  margin: 14px 0;
+}
+
+.power-basis {
+  font-size: 13px;
+  line-height: 1.8;
+  white-space: pre-wrap;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink);
+  padding: 14px;
+  border-radius: var(--radius-sm);
+}
+
+@media (max-width: 950px) {
+  .power-inputs {
+    grid-template-columns: 1fr 1fr;
+  }
+  .power-charts {
+    grid-template-columns: 1fr;
+  }
+  .power-planner > summary small {
+    display: none;
+  }
+}
+
+@media (max-width: 550px) {
+  .power-inputs,
+  .power-tables {
+    grid-template-columns: 1fr;
+  }
+  .power-content {
+    padding: 0 12px 14px;
+  }
+  .power-result-head {
+    gap: 14px;
+  }
+  .power-result-head .pill {
+    margin-left: 0;
+  }
+  .power-planner > summary {
+    padding: 12px 13px;
+  }
+  .power-actions {
+    align-items: stretch;
+  }
+  .power-actions > .btn {
+    justify-content: center;
+  }
+}

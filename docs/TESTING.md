@@ -52,6 +52,27 @@ cd D:/code/psy-analysis
 
 ## 发版前命令
 
+在 Windows 仓库根目录执行 `./.venv/Scripts/python.exe scripts/release_gate.py --mode full`。准备好预构建的 `desktop/dist`、Chromium 和 R。浏览器可通过 `PSY_CHROME` 与 `PSY_TEST_CHROMIUM` 指定同一可执行文件，R 可通过 `PSY_RSCRIPT` 指定。完整模式开启桌面和旧版浏览器流程，离线回放默认运行，在线模型基准单独保留。
+
+改动界面源码后，先运行 `npm --prefix desktop run build`，缺少依赖时先运行 `npm --prefix desktop ci`。构建会生成 `desktop/dist/release.json`，随整个目录一起交付。Windows 启动脚本使用 CRLF，构建产物按原始字节保存。工作台启动时核对页面、脚本和样式，运行不依赖 Node.js。
+
+完整检查在开始时比对前端源码与构建清单，记录 `run-desk.bat`、`run.bat`、`app.py` 和 `src`、`config`、`tests` 下的 Python 文件。结束时再核对一次。`release.json` 保存在本次报告目录，版本变化会导致发布检查失败。
+
+门禁把普通离线、九组专项、四组旧版浏览器及新版工作台分成 15 组，每个测试文件只分配一次。各组串行运行，超过 45 秒输出进度。报告在启动时打印的 `tmp/release-gate/full-*` 目录。组内出错会继续检查其余组，最终保留非零退出码。另查 ZIP、Word、模板和性能预算。
+
+每次检查只从 `data/literature_feed/` 复制 `domain_weights.yaml`、`method_weights.yaml` 和 `trending_weights.yaml` 到独立目录。词表缺失或为空时会先报错。不要用个人文献库替代这三份词表。旧版上传分析流程失败时可在报告的 `legacy/analysis/` 下查找失败截图，截图仅在浏览器仍可用时留存。
+
+修复后可以把失败用例的复验 XML 与原始报告对照。以下路径仅作示例，多个复验文件按执行先后传入。复验工具按类名和参数化用例名匹配，缺少原始分组、重复计数或导出检查失败会报错。有版本一致性检查的报告必须通过该项。工具不会比对当前工作区。返回 0 表示所给记录中没有未解决的失败项，原始发布状态保留在 `original_gate_ok`。仅原始完整检查的结果可用于确认同一轮全部通过。
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/test_release_gate.py --junitxml=tmp/recheck.xml
+.\.venv\Scripts\python.exe scripts/review_release.py tmp/release-gate/full-示例 tmp/recheck.xml
+```
+
+参见[最新检查与跳过原因](RESEARCH_DESK_ROUND7.md)。[逐行核对与跨研究引用](../tests/test_desk_review_flow.py)用隔离的合成样例检查浏览器实际下载的文件、版本切换与历史分析定位。新建含超长文本的参数测试时请使用简短的 `ids`，以免 Windows 的测试环境变量超长。
+
+需要单独测量首算时，在 Windows 仓库根目录运行 `./run-desk.bat --smoke`。脚本使用临时目录和合成问卷，核对计算与论文引用后关闭窗口。计时分别报告窗口启动、打开示例、进入分析到结果、点击确认到结果及总耗时。以下单项命令适合按需诊断。
+
 ```powershell
 # 全量离线测试（含集成）
 .\.venv\Scripts\python.exe -m pytest -m "not online and not benchmark"
@@ -116,7 +137,7 @@ cd D:/code/psy-analysis
 
 ### 注意事项
 
-- E2E 使用端口 8502（黄金路径）或 8501（完整路径），避免与开发服务器冲突
+- 新旧版的浏览器流程使用隔离目录和本机动态端口，避免与正在使用的项目冲突。
 - 测试自动启动和关闭 Streamlit 服务器
 - `test_artifacts/` 目录已加入 `.gitignore`
 

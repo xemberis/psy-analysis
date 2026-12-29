@@ -26,6 +26,82 @@ _EFFECT_LABELS = {
 }
 
 
+def _show_mediation_estimate(estimate, target):
+    low, high = estimate["mc_low"], estimate["mc_high"]
+    st.markdown(
+        f"**有效样本 {estimate['n']} 人 · 估计检验力 {estimate['power']:.2%}**  \n"
+        f"间接效应 ab = {estimate['indirect_true']:.4f}，模拟误差的 95% 区间为 "
+        f"{low:.2%} 至 {high:.2%}。"
+    )
+    if low >= target:
+        st.success(f"模拟区间下限达到目标 {target:.0%}。")
+    elif high < target:
+        st.warning(f"模拟区间上限仍低于目标 {target:.0%}，可比较更大的样本量。")
+    else:
+        st.info(f"目标 {target:.0%} 落在模拟区间内，当前精度不足以判断是否达标。")
+    st.caption(
+        f"Colab 预计算 · 每种设计模拟 {estimate['n_sims']:,} 次，每次按个案重抽 {estimate['n_boot']:,} 次。"
+        "假设标准化正态路径、直接效应为 0，采用双侧百分位法。区间只反映模拟次数引起的误差，"
+        "不涵盖模型假设或路径系数的不确定性。"
+    )
+
+
+def _render_mediation_planner(alpha, target):
+    from src.experiment_design.mediation_power import reference_power, reference_threshold, custom_notebook
+
+    first, second, third = st.columns(3)
+    a = first.number_input("路径 a (标准化)", 0.05, 0.90, 0.30, 0.05, key="gp_mc_a")
+    b = second.number_input("路径 b (标准化)", 0.05, 0.90, 0.30, 0.05, key="gp_mc_b")
+    n = int(third.number_input("规划样本量 N", 30, 1000, 150, 10, key="gp_mc_n"))
+    estimate = reference_power(a, b, n, alpha)
+    if estimate is None:
+        from src.utils.export_naming import export_filename
+
+        st.info(
+            "当前组合未收录。可用路径步长 0.05、人数步长 10 的组合，或下载精确输入的 Colab 计算单。"
+        )
+        st.download_button(
+            "下载自定义 Colab 计算单",
+            custom_notebook(a, b, n, alpha),
+            file_name=export_filename(
+                "中介样本量计算单", "ipynb", title=f"a{a:g}_b{b:g}_N{n}"
+            ),
+            mime="application/x-ipynb+json",
+            key="gp_mc_custom",
+        )
+        return
+    _show_mediation_estimate(estimate, target)
+    threshold = reference_threshold(a, b, target, alpha)
+    if threshold and threshold["n"] is not None:
+        st.markdown(
+            f"**样本量参考 · {threshold['n']} 人**  \n"
+            f"在表内首次达到目标 {target:.0%}，估计检验力 {threshold['power']:.2%}，"
+            f"校正后的模拟下限为 {threshold['mc_lower']:.2%}。"
+        )
+    elif threshold:
+        st.info("表内还没有经校正后达到目标的样本量，请勿把 1,000 人当作达标人数。")
+    if threshold:
+        st.caption(
+            "固定两条路径和 α，在 30 到 1,000 人之间每隔 10 人比较一次。"
+            "对 98 个样本量使用 Bonferroni 校正的单侧精确二项下限，整体置信度至少 95%。"
+            "结果仅限这些候选人数，未逐人搜索，不含失访余量。"
+        )
+    st.caption(
+        f"对照实际分析时，在简单中介的高级选项选择百分位法、{100*(1-alpha):g}% 置信水平和 20,001 次重抽。"
+        "偏差校正法（BC）、协变量、非零直接效应或非正态模型需要另作规划。"
+    )
+    with st.expander("比较附近的样本量"):
+        choices = []
+        for size in range(max(30, n - 30), min(1000, n + 30) + 1, 10):
+            other = reference_power(a, b, size, alpha)
+            if other:
+                choices.append({
+                    "有效人数": size, "检验力": f"{other['power']:.2%}",
+                    "模拟区间下限": f"{other['mc_low']:.2%}", "模拟区间上限": f"{other['mc_high']:.2%}",
+                })
+        st.dataframe(pd.DataFrame(choices), width="stretch", hide_index=True)
+
+
 def render_experiment_design_ui():
     """渲染实验设计界面"""
     if st.session_state.experiment_engine is None:
@@ -472,7 +548,6 @@ def render_experiment_design_ui():
     with st.expander("⚡ 独立统计检验力与样本量计算器（G*Power 风格）", expanded=False):
         from src.experiment_design.power_analysis import (
             calculate_sample_size,
-            estimate_mediation_power_mc,
             power_sensitivity_curve,
         )
         c1, c2, c3, c4 = st.columns(4)
@@ -490,18 +565,13 @@ def render_experiment_design_ui():
             }.get,
             key="gp_test_type",
         )
-        gp_es = c2.number_input("效应量 (d/f/r/f²)", min_value=0.02, max_value=2.0, value=0.50, step=0.05, key="gp_es")
+        if gp_test != "mediation_mc":
+            gp_es = c2.number_input("效应量 (d/f/r/f²)", min_value=0.02, max_value=2.0, value=0.50, step=0.05, key="gp_es")
         gp_power = c3.slider("目标效力 1-β", 0.50, 0.99, 0.80, 0.05, key="gp_power")
         gp_alpha = c4.selectbox("显著性 α", [0.05, 0.01, 0.001], key="gp_alpha")
 
         if gp_test == "mediation_mc":
-            mc1, mc2, mc3 = st.columns(3)
-            mc_a = mc1.number_input("路径 a (标准化)", 0.05, 0.90, 0.30, 0.05, key="gp_mc_a")
-            mc_b = mc2.number_input("路径 b (标准化)", 0.05, 0.90, 0.30, 0.05, key="gp_mc_b")
-            mc_n = mc3.number_input("规划样本量 N", 30, 1000, 150, 10, key="gp_mc_n")
-            if st.button("模拟中介统计检验力", key="gp_mc_run"):
-                mc_res = estimate_mediation_power_mc(mc_a, mc_b, int(mc_n), n_sims=250, n_boot=150, alpha=gp_alpha)
-                st.success(f"N = {mc_res['n']} 时，中介效应 ab = {mc_res['indirect_true']:.3f} 的估计统计检验力 1-β ≈ **{mc_res['power']:.3f}**。")
+            _render_mediation_planner(gp_alpha, gp_power)
         else:
             extra_kw = {}
             if gp_test in ("oneway_anova", "rm_anova"):

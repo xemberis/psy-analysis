@@ -65,7 +65,7 @@ CARD_KEYS_AT_IMPORT = frozenset(result_card._CARD_BUILDERS)
 BASELINE_GATE_ERRORS: list = []
 
 # catalog 中声明了 card 目标的定义数 ⇒ 两张空表时第三条判据应逐条报出这么多条
-CARD_TARGET_DECLARATIONS = 45
+CARD_TARGET_DECLARATIONS = 46
 
 # 注册键里属于"别名 id"的那 6 个（能过 gate，因为它们在 _BY_ID 里）
 REGISTRY_ALIAS_KEYS = frozenset({
@@ -76,8 +76,7 @@ REGISTRY_ALIAS_KEYS = frozenset({
 # 走 result_card.py:107-112 那条三级回退链后仍拿不到专用 builder 的已注册方法
 REGISTERED_WITHOUT_REACHABLE_CARD = frozenset({
     "ai_item_review", "cohens_kappa", "composite_reliability", "criterion_validity",
-    "cvi", "fleiss_kappa", "known_groups_validity",
-    "point_biserial", "split_half",
+    "cvi", "fleiss_kappa", "known_groups_validity", "split_half",
     "test_retest",
 })
 
@@ -241,7 +240,7 @@ class TestCardCoverageLedger:
         )
 
     def test_ledger_members_really_take_the_generic_card_branch(self):
-        """账上 13 条今日都真的落到 `暂无专用结果卡模板` 分支（防"清单是抄来的"）。
+        """账上各条均都真的落到 `暂无专用结果卡模板` 分支（防"清单是抄来的"）。
         只用 `{"test_type": id}` 的合成 output 驱动派发，不喂任何统计数值。"""
         for method_id in sorted(REGISTERED_WITHOUT_REACHABLE_CARD):
             card = result_card.build_card_from_output({"test_type": method_id})

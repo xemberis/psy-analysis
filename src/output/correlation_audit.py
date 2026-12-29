@@ -19,6 +19,18 @@ def correlation_display_matrix(matrix, mask=None):
     return pd.DataFrame(rows, columns=matrix.columns, index=matrix.index)
 
 
+def probability_text(p):
+    """Do not round a p value across a star threshold."""
+    if pd.isna(p) or not 0 <= p <= 1:
+        return "—"
+    if p < .0001:
+        return "<0.0001"
+    value = f"{p:.4f}"
+    if float(value) in (.05, .01, .001) and float(value) != p:
+        return f"{p:.8g}" if float(f"{p:.8g}") != float(value) else repr(float(p))
+    return value
+
+
 def correlation_audit_rows(result: CorrResult) -> pd.DataFrame:
     """页面、HTML 和批量复跑共用逐对结果，保留原始 p 和实际显著性标记。"""
     names = list(result.corr_matrix.columns)
@@ -27,20 +39,22 @@ def correlation_audit_rows(result: CorrResult) -> pd.DataFrame:
     rows = []
     for i, left in enumerate(names):
         for j in range(i + 1, len(names)):
-            p = result.p_matrix.iat[i, j]
+            p = result.observed_p.iat[i, j]
             row = {
                 "变量 1": left,
                 "变量 2": names[j],
                 "使用 N": int(result.n_matrix.iat[i, j]),
                 "相关系数": result.corr_matrix.iat[i, j],
-                "原始 p（未校正）": (
-                    "—" if pd.isna(p) or not 0 <= p <= 1 else "<0.0001" if p < 0.0001 else f"{p:.4f}"
-                ),
+                "原始 p（未校正）": probability_text(p),
                 star_column: result.sig_mask.iat[i, j],
             }
+            if result.adjusted_p_matrix is not None:
+                row["Holm 校正 p"] = probability_text(result.adjusted_p_matrix.iat[i, j])
+            if result.coding_label:
+                row["分组编码"] = result.coding_label
             if ci_low is not None and ci_high is not None:
-                row["95% CI 下限"] = ci_low.iat[i, j]
-                row["95% CI 上限"] = ci_high.iat[i, j]
+                row[f"{result.confidence_label} CI 下限"] = ci_low.iat[i, j]
+                row[f"{result.confidence_label} CI 上限"] = ci_high.iat[i, j]
             if result.test_type.startswith("partial_"):
                 row["控制变量"] = "、".join(str(name) for k, name in enumerate(names) if k not in (i, j))
             rows.append(row)

@@ -139,7 +139,7 @@ class TestGetTestNameZh:
 # ══════════════════════════════════════════════════════════════════════════
 
 # 现值内联（完成标准③：执行时实测两侧数）
-SETTINGS_TABLE_KEY_COUNT = 48  # config/settings.py::TEST_NAMES_ZH
+SETTINGS_TABLE_KEY_COUNT = 55  # config/settings.py::TEST_NAMES_ZH，2026-12-27 复核
 I18N_REFERENCED_KEY_COUNT = 11  # 本件 AST 读出的真键数（已剔哨兵）
 
 # 哨兵键：故意测「查不到就原样回键名」的路径，不属于任何表，必须显式声明而不是被静默放行。

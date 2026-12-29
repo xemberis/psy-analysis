@@ -87,6 +87,10 @@ def independent_ttest(
     if g1.nunique() == g2.nunique() == 1:
         raise ValueError("两组的组内方差均为零，无法计算独立样本 t 检验。")
 
+    # Subtract a common observed origin before averaging. E.g. large timestamp
+    # means can round to the same representable number before subtraction.
+    origin = max(0., min(g1.min(), g2.min())) + min(0., max(g1.max(), g2.max()))
+    g1, g2 = g1 - origin, g2 - origin
     homogeneity = levene_result([g1, g2])
     equal_var = homogeneity is not None and homogeneity["passed"]
 
@@ -119,7 +123,7 @@ def independent_ttest(
     group_stats = pd.DataFrame({
         "组别": [str(groups[0]), str(groups[1])],
         "N": [len(g1), len(g2)],
-        "M": [float(g1.mean()), float(g2.mean())],
+        "M": [float(g1.mean() + origin), float(g2.mean() + origin)],
         "SD": [float(g1.std()), float(g2.std())],
     })
 
@@ -190,7 +194,7 @@ def paired_ttest(
         "测量": [col1, col2, "差值"],
         "N": [n, n, n],
         "M": [float(x.mean()), float(y.mean()), float(diff.mean())],
-        "SD": [float(x.std()), float(y.std()), float(diff.std())],
+        "SD": [float((x-x.iloc[0]).std()), float((y-y.iloc[0]).std()), float(diff.std())],
     })
 
     return TTestResult(
@@ -224,22 +228,25 @@ def one_sample_ttest(
     x = finite_measurement(df[dv]).dropna()
     if len(x) < 2:
         raise ValueError("单样本 t 检验至少需要 2 个有效测量。")
+    origin = max(0., x.min()) + min(0., x.max())
+    x = x - origin
+    null = test_value - origin
     if x.nunique() == 1 or not 0 < x.std() < np.inf:
         raise ValueError("样本标准差为零或非有限值，无法计算单样本 t 检验。")
 
-    t_stat, p_val = stats.ttest_1samp(x, test_value)
+    t_stat, p_val = stats.ttest_1samp(x, null)
     n = len(x)
 
     # Cohen's d (单样本设计)
     # 基于非中心t分布计算CI，参考 Hedges & Olkin (1985)
-    d = (x.mean() - test_value) / x.std()
+    d = (x.mean() - null) / x.std()
     # 单样本设计：ncp = d * sqrt(n), df = n - 1
     d_ci_low, d_ci_high = _cohens_d_ci_one_sample(d, n, confidence)
 
     alpha = 1 - confidence
     t_crit = stats.t.ppf(1 - alpha / 2, n - 1)
     se = x.std() / np.sqrt(n)
-    mean_diff = x.mean() - test_value
+    mean_diff = x.mean() - null
     ci_lower = mean_diff - t_crit * se
     ci_upper = mean_diff + t_crit * se
     _require_finite(t_stat, p_val, d, ci_lower, ci_upper)
@@ -247,7 +254,7 @@ def one_sample_ttest(
     group_stats = pd.DataFrame({
         "": ["样本", "检验值"],
         "N": [n, "-"],
-        "M": [float(x.mean()), test_value],
+        "M": [float(x.mean() + origin), test_value],
         "SD": [float(x.std()), "-"],
     })
 
@@ -308,19 +315,11 @@ def _cohens_d_ci(d: float, n1: int, n2: int, confidence: float = 0.95) -> Tuple[
 
 
 def _standardized_interval(d, scale, df, confidence):
-    from scipy.optimize import brentq
-
-    # 观测 t = d × scale。非中心参数增大时，固定观测 t 的 CDF 递减。
-    observed = d * scale
-    tail = (1 - confidence) / 2
-    bound = max(abs(observed) * 5, 12.0)
-
-    def endpoint(probability):
-        ncp = brentq(lambda nc: stats.nct.cdf(observed, df, nc) - probability, -bound, bound)
-        return round(float(ncp / scale), 3)
+    from .t_interval import standardized_ci
 
     try:
-        return endpoint(1 - tail), endpoint(tail)
+        low, high = standardized_ci(d * scale, df, scale, confidence)
+        return round(low, 3), round(high, 3)
     except (ValueError, RuntimeError, OverflowError) as exc:
         logger.debug("效应量 CI 计算失败，返回 None: %s", exc)
         return None, None

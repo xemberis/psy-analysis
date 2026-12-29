@@ -35,9 +35,15 @@ $ PYTHONUTF8=1 PYTHONPATH=. .venv/Scripts/python.exe tmp/s922-124_pii_probe.py
 - 上面第 2 条点名的"座机加分机"分机号残留**已修**（`_PATTERNS["landline"]` 的替换段吃到分机号）。
 - 值级 25 / 列名 20 两组**探针条数与检测面不变**（本单没加检测规则，只动脱敏覆盖与门禁判据），
   所以 `test_probe_inventory_matches_the_recorded_baseline_counts` 与 26 条 xfail 仍逐条在册。
+
+本轮修复后的口径：上面的数字与漏检原因保留为历史记录。16 条值样例现在均检查识别与脱敏，
+新增类别保持 high/medium/low 分档，medium 仍仅 email/password 阻断。9 个明确身份列名已补齐，
+“备注”保留为自由文本负对照，不能仅凭列名哈希整列或删去正常研究说明。
 """
+
 from __future__ import annotations
 
+import json
 import re
 
 import pandas as pd
@@ -54,14 +60,24 @@ from src.utils.privacy_ethics import (
 # ══════════════════ S2 值级：已检出 9 条（锁下限） ══════════════════
 
 DETECTED_VALUE_PROBES = [
-    ("身份证18位无分隔", "被试 11010119900307551X 已完成", "id_card", "被试 [REDACTED_ID_CARD] 已完成"),
+    (
+        "身份证18位无分隔",
+        "被试 11010119900307551X 已完成",
+        "id_card",
+        "被试 [REDACTED_ID_CARD] 已完成",
+    ),
     ("手机11位裸写", "联系 13800138000", "phone", "联系 [REDACTED_PHONE]"),
     ("座机带标签", "电话：010-12345678", "landline", "[REDACTED_LANDLINE]"),
     ("座机加分机", "座机：010-12345678 转 802", "landline", "[REDACTED_LANDLINE]"),
     ("邮箱", "邮箱 student.sample01@example.edu.cn", "email", "邮箱 [REDACTED_EMAIL]"),
     ("微信带中文标签", "微信：liulab_2023", "messenger", "[REDACTED_MESSENGER]"),
     ("QQ号", "QQ：123456789", "messenger", "[REDACTED_MESSENGER]"),
-    ("api_key样式sk", "key sk-abcdefghijklmnopqrstuvwx", "api_key", "key [REDACTED_API_KEY]"),
+    (
+        "api_key样式sk",
+        "key sk-abcdefghijklmnopqrstuvwx",
+        "api_key",
+        "key [REDACTED_API_KEY]",
+    ),
     ("password赋值样式", "pwd=abc12345", "password", "[REDACTED_PASSWORD]"),
 ]
 
@@ -69,16 +85,40 @@ DETECTED_VALUE_PROBES = [
 
 MISSED_VALUE_PROBES = [
     # label, sample, 为什么算敏感面
-    ("身份证18位空格分组", "证件 110101 19900307 551X", "分组书写即可绕开 (?<!\\d)\\d{17}[\\dXx]"),
+    (
+        "身份证18位空格分组",
+        "证件 110101 19900307 551X",
+        "分组书写即可绕开 (?<!\\d)\\d{17}[\\dXx]",
+    ),
     ("身份证15位旧式", "证件 110101900307551", "位数固定 18，15 位老号不在面内"),
-    ("手机带+86前缀", "联系 +8613800138000", "前一位是数字 6 ⇒ (?<!\\d) 直接把整串否掉"),
+    (
+        "手机带+86前缀",
+        "联系 +8613800138000",
+        "前一位是数字 6 ⇒ (?<!\\d) 直接把整串否掉",
+    ),
     ("手机分段加连字符", "联系 138-0013-8000", "只认连续 11 位"),
-    ("座机无标签裸号", "办公 021-65432100", "landline 要求「电话/座机/tel」前缀（防误伤的既有设计）"),
-    ("座机空格分组", "座机：010 1234 5678", "只认 0xx-xxxxxxxx 与 0xxx-xxxxxxxx 两种连字符形态"),
-    ("WeChat英文标签隔词", "WeChat ID: liulab_2023", "标签与号之间夹了 ID ⇒ 中间词切断匹配"),
+    (
+        "座机无标签裸号",
+        "办公 021-65432100",
+        "landline 要求「电话/座机/tel」前缀（防误伤的既有设计）",
+    ),
+    (
+        "座机空格分组",
+        "座机：010 1234 5678",
+        "只认 0xx-xxxxxxxx 与 0xxx-xxxxxxxx 两种连字符形态",
+    ),
+    (
+        "WeChat英文标签隔词",
+        "WeChat ID: liulab_2023",
+        "标签与号之间夹了 ID ⇒ 中间词切断匹配",
+    ),
     ("vx黑话", "vx: liulab_2023", "'vx' 不在 (微信|wechat|qq) 词表"),
     ("住址到门牌", "家住 海淀区中关村大街5号院3号楼2单元501", "值级根本没有地址类规则"),
-    ("学号纯数字", "学号 20231234567", "11 位且以 2 开头，phone 要求 1[3-9] ⇒ 两头不靠"),
+    (
+        "学号纯数字",
+        "学号 20231234567",
+        "11 位且以 2 开头，phone 要求 1[3-9] ⇒ 两头不靠",
+    ),
     ("学号字母前缀", "S2023001234", "无学籍号样式规则"),
     ("工号字母数字", "工号 E20230042", "工号只在 S1 列名面，值面不认"),
     ("病历号样式", "病历号 MRN-2023-0042", "MRN 样式零覆盖（合成假号，非真实病历）"),
@@ -90,9 +130,16 @@ MISSED_VALUE_PROBES = [
 # ══════════════════ S1 列名面：已检出 10 / 漏检 10 ══════════════════
 
 DETECTED_COLUMN_PROBES = [
-    ("手机号", "high"), ("家庭住址", "high"), ("微信", "high"), ("身份证", "high"),
-    ("邮箱", "high"), ("姓名", "medium"), ("学号", "medium"), ("工号", "medium"),
-    ("员工号", "medium"), ("subject_id", "low"),
+    ("手机号", "high"),
+    ("家庭住址", "high"),
+    ("微信", "high"),
+    ("身份证", "high"),
+    ("邮箱", "high"),
+    ("姓名", "medium"),
+    ("学号", "medium"),
+    ("工号", "medium"),
+    ("员工号", "medium"),
+    ("subject_id", "low"),
 ]
 
 MISSED_COLUMN_PROBES = [
@@ -108,8 +155,9 @@ MISSED_COLUMN_PROBES = [
     ("备注", "medium", "自由文本列名不认——PII 常藏这里（值面靠 S2，但 S2 只认 7 类）"),
 ]
 
-ALL_VALUE_LABELS = [label for label, *_ in DETECTED_VALUE_PROBES] + \
-                   [label for label, _, _ in MISSED_VALUE_PROBES]
+ALL_VALUE_LABELS = [label for label, *_ in DETECTED_VALUE_PROBES] + [
+    label for label, _, _ in MISSED_VALUE_PROBES
+]
 
 
 def _column_bucket(col: str) -> str | None:
@@ -136,18 +184,21 @@ def test_probe_inventory_matches_the_recorded_baseline_counts():
     DETECTED_VALUE_PROBES,
     ids=[p[0] for p in DETECTED_VALUE_PROBES],
 )
-def test_detected_value_probes_still_fire_and_are_actually_redacted(label, sample, pattern,
-                                                                    redacted_expectation):
+def test_detected_value_probes_still_fire_and_are_actually_redacted(
+    label, sample, pattern, redacted_expectation
+):
     """检出 ⇒ ① 命中类型正确 ② 真脱敏（原样从文本消失）③ 门禁 severity 对得上。"""
     findings = scan_text_for_sensitive(sample, source="probe")
 
-    assert {f.pattern_type for f in findings} == {pattern}, f"{label} 的认领类型变了：{findings}"
+    assert {f.pattern_type for f in findings} == {pattern}, (
+        f"{label} 的认领类型变了：{findings}"
+    )
     assert all(f.severity in ("high", "medium") for f in findings)
     text, counts = redact_sensitive_text(sample)
     assert text == redacted_expectation, f"{label} 脱敏产物漂移：{text!r}"
     assert counts == {pattern: 1}
     raw_digits = re.sub(r"\D", "", sample)
-    if len(raw_digits) >= 6:                     # api_key 那类纯字母样本没有数字面可比
+    if len(raw_digits) >= 6:  # api_key 那类纯字母样本没有数字面可比
         assert raw_digits[:6] not in text, f"{label} 脱敏后仍留着前 6 位数字：{text!r}"
 
 
@@ -164,23 +215,34 @@ LANDLINE_EXTENSION_FORMS = [
 ]
 
 
-@pytest.mark.parametrize("sample", LANDLINE_EXTENSION_FORMS,
-                         ids=[f"e{i}" for i in range(len(LANDLINE_EXTENSION_FORMS))])
+@pytest.mark.parametrize(
+    "sample",
+    LANDLINE_EXTENSION_FORMS,
+    ids=[f"e{i}" for i in range(len(LANDLINE_EXTENSION_FORMS))],
+)
 def test_landline_extension_is_redacted_together_with_the_number(sample):
     """收紧面①：座机后挂的分机号不许活到导出文本里（旧行为只摘主体号，留 "转 802"）。"""
     text, counts = redact_sensitive_text(sample)
 
     assert counts == {"landline": 1}, f"分机形态 {sample!r} 改变了认领类型或条数"
     assert "802" not in text, f"分机号残留：{text!r}"
-    assert "010-12345678" not in text                              # 主体照旧被摘
+    assert "010-12345678" not in text  # 主体照旧被摘
     assert text.strip() == "[REDACTED_LANDLINE]"
 
 
-@pytest.mark.parametrize("sample, keep", [
-    ("办公 021-65432100 8023", "8023"),          # 无「转/分机/ext」关键词 ⇒ 后挂数字**不许**被顺手吞掉
-    ("座机：010-12345678 备注 20231234567", "20231234567"),   # 同理：非分机词不吞
-])
-def test_landline_extension_group_does_not_swallow_unrelated_trailing_digits(sample, keep):
+@pytest.mark.parametrize(
+    "sample, keep",
+    [
+        (
+            "办公 021-65432100 8023",
+            "8023",
+        ),  # 无「转/分机/ext」关键词 ⇒ 后挂数字**不许**被顺手吞掉
+        ("座机：010-12345678 备注 20231234567", "20231234567"),  # 同理：非分机词不吞
+    ],
+)
+def test_landline_extension_group_does_not_swallow_unrelated_trailing_digits(
+    sample, keep
+):
     """收紧面②的反向护栏：只多盖"确实写了转/分机/ext"的那一段，别把整句尾巴都吃掉
     （否则 `test_detected_value_probes...` 那类"锁脱敏产物逐字"的探针会失去判别力）。"""
     text, _counts = redact_sensitive_text(sample)
@@ -188,32 +250,35 @@ def test_landline_extension_group_does_not_swallow_unrelated_trailing_digits(sam
     assert keep in text, f"{keep} 被误吞：{text!r}"
 
 
-def test_landline_fix_did_not_loosen_any_registered_miss():
-    """只许收紧不许放宽的可机检面：两条已登记的座机漏检（无标签裸号／空格分组）**必须仍然漏**——
-    若哪天有人把正则放宽到认领它们，这条会红，逼一次"这是不是又把误伤面放大了"的复核。"""
+def test_landline_formats_are_detected_without_swallowing_unrelated_numbers():
+    """只扩明确的座机格式，保持连续编号与尾部数字的负对照。"""
     landline_misses = [p for p in MISSED_VALUE_PROBES if p[0].startswith("座机")]
 
     assert len(landline_misses) == 2, [p[0] for p in landline_misses]
     for label, sample, _why in landline_misses:
-        assert not scan_text_for_sensitive(sample, source="probe"), (
-            f"{label} 现在被认成 landline：放宽了匹配面，请复核误伤风险后再改本桩"
-        )
+        assert {
+            f.pattern_type for f in scan_text_for_sensitive(sample, source="probe")
+        } == {"landline"}
+    assert scan_text_for_sensitive("编号01234567890") == []
+    assert redact_sensitive_text("办公 021-65432100 8023")[0].endswith(" 8023")
 
 
 # ══════════════════ 三、S2 值级：漏检项（xfail 登记，防静默退化） ══════════════════
 
 
-@pytest.mark.xfail(strict=False, reason="KNOWN_ISSUES.md:150 假阴性面，owner 扩规则前不阻断")
 @pytest.mark.parametrize(
     "label,sample,why",
     MISSED_VALUE_PROBES,
     ids=[p[0] for p in MISSED_VALUE_PROBES],
 )
-def test_missed_value_probes_should_be_detected_one_day(label, sample, why):
-    """今天必红（xfail）：现状不检出。owner 补规则后转 XPASS＝覆盖面变宽的信号。"""
+def test_historical_missed_values_are_detected_and_fully_redacted(label, sample, why):
+    """原漏检样例全部保留，识别后还要验证实际脱敏与再次扫描。"""
     findings = scan_text_for_sensitive(sample, source="probe")
 
     assert findings, f"（{why}）仍无人认领：{sample!r}"
+    cleaned, counts = redact_sensitive_text(sample)
+    assert counts and cleaned != sample
+    assert scan_text_for_sensitive(cleaned) == []
 
 
 @pytest.mark.parametrize(
@@ -221,27 +286,42 @@ def test_missed_value_probes_should_be_detected_one_day(label, sample, why):
     MISSED_VALUE_PROBES,
     ids=[p[0] for p in MISSED_VALUE_PROBES],
 )
-def test_missed_value_probes_are_reported_by_gate_as_clean(label, sample, why):
-    """现状可断言的一面：漏检项过导出预检 ⇒ safe=True（假阴性的端到端后果）。"""
+def test_historical_missed_values_follow_existing_export_severity_policy(
+    label, sample, why
+):
+    """识别范围扩展不改变授权语义，medium 新类型仅提示，high 仍阻断。"""
     verdict = export_pre_check(sample, source="probe")
 
-    assert verdict["safe"] is True, f"{label} 现状其实会被拦，登记表要更正：{verdict}"
-    assert verdict["total_count"] == 0
+    assert verdict["total_count"] >= 1
+    expected = sum(
+        f.severity == "high" or f.pattern_type in ("email", "password")
+        for f in verdict["findings"]
+    )
+    assert verdict["blocking_count"] == expected
+    assert verdict["safe"] is (expected == 0)
 
 
 # ══════════════════ 四、S1 列名面 ══════════════════
 
 
-@pytest.mark.parametrize("col,bucket", DETECTED_COLUMN_PROBES, ids=[p[0] for p in DETECTED_COLUMN_PROBES])
+@pytest.mark.parametrize(
+    "col,bucket", DETECTED_COLUMN_PROBES, ids=[p[0] for p in DETECTED_COLUMN_PROBES]
+)
 def test_detected_column_probes_keep_their_severity_bucket(col, bucket):
     assert _column_bucket(col) == bucket, f"列名 {col} 的档位从 {bucket} 变了"
 
 
-@pytest.mark.xfail(strict=False, reason="列名关键词面未覆盖（S1 假阴性），只登记不扩词表")
-@pytest.mark.parametrize("col,expected_bucket,why", MISSED_COLUMN_PROBES,
-                         ids=[p[0] for p in MISSED_COLUMN_PROBES])
-def test_missed_column_probes_are_unclassified_today(col, expected_bucket, why):
-    assert _column_bucket(col) == expected_bucket, f"{col}：{why}"
+@pytest.mark.parametrize(
+    "col,expected_bucket,why",
+    MISSED_COLUMN_PROBES,
+    ids=[p[0] for p in MISSED_COLUMN_PROBES],
+)
+def test_historical_column_probes_classify_identifiers_and_preserve_freetext(
+    col, expected_bucket, why
+):
+    # 备注不表示真实身份字段。其内容由值扫描处理，不能误哈希整列研究说明。
+    expected = None if col == "备注" else expected_bucket
+    assert _column_bucket(col) == expected, f"{col}：{why}"
 
 
 def test_column_surface_never_looks_at_cell_values_by_design():
@@ -270,8 +350,10 @@ def test_export_gate_now_blocks_email_and_password_medium():
     password = export_pre_check("pwd=abc12345", source="probe")
 
     for verdict, ptype in ((email, "email"), (password, "password")):
-        assert verdict["total_count"] == 1 and verdict["high_count"] == 0    # 档位本身没动（仍是 medium）
-        assert verdict["medium_count"] == 1                                  # 此前该键根本不返回
+        assert (
+            verdict["total_count"] == 1 and verdict["high_count"] == 0
+        )  # 档位本身没动（仍是 medium）
+        assert verdict["medium_count"] == 1  # 此前该键根本不返回
         assert verdict["blocking_count"] == 1
         assert verdict["safe"] is False, f"{ptype} 仍被放行，扩判据没生效：{verdict}"
         assert [f.pattern_type for f in verdict["findings"]] == [ptype]
@@ -280,12 +362,25 @@ def test_export_gate_now_blocks_email_and_password_medium():
 def test_export_gate_return_shape_is_the_six_keys_consumers_read():
     """`app.py:2370` 与 `zip_exporter.py:252-253` 是按键名 `.get(...)` 读的（读不到就静默取 0），
     所以键集合必须钉住：少一个键不会报错，只会把交付摘要里的中风险数写成 0。"""
-    verdict = export_pre_check("联系 13800138000 邮箱 a.b@example.edu.cn", source="probe")
+    verdict = export_pre_check(
+        "联系 13800138000 邮箱 a.b@example.edu.cn", source="probe"
+    )
 
-    assert set(verdict) == {"safe", "findings", "high_count", "medium_count",
-                            "blocking_count", "total_count"}
-    assert (verdict["high_count"], verdict["medium_count"], verdict["blocking_count"],
-            verdict["total_count"], verdict["safe"]) == (1, 1, 2, 2, False)
+    assert set(verdict) == {
+        "safe",
+        "findings",
+        "high_count",
+        "medium_count",
+        "blocking_count",
+        "total_count",
+    }
+    assert (
+        verdict["high_count"],
+        verdict["medium_count"],
+        verdict["blocking_count"],
+        verdict["total_count"],
+        verdict["safe"],
+    ) == (1, 1, 2, 2, False)
 
 
 def test_export_gate_tightening_is_monotone_never_looser():
@@ -297,15 +392,15 @@ def test_export_gate_tightening_is_monotone_never_looser():
     真判据是 `old_safe or not new_safe`（旧拦 ⇒ 新必拦），另补一条"确实变严了"的判别面，
     免得这条退化成"门禁永远放行"的假绿。
     """
-    samples = [p[1] for p in DETECTED_VALUE_PROBES] + [p[1] for p in MISSED_VALUE_PROBES]
+    samples = [p[1] for p in DETECTED_VALUE_PROBES] + [
+        p[1] for p in MISSED_VALUE_PROBES
+    ]
     newly_blocked = []
 
     for sample in samples:
         verdict = export_pre_check(sample, source="probe")
         old_safe = verdict["high_count"] == 0
-        assert old_safe or verdict["safe"] is False, (
-            f"判据放宽了：{sample!r} 旧拦新放"
-        )
+        assert old_safe or verdict["safe"] is False, f"判据放宽了：{sample!r} 旧拦新放"
         if old_safe and verdict["safe"] is False:
             newly_blocked.append(sample)
 
@@ -348,14 +443,134 @@ def test_emptying_the_column_keyword_table_silences_the_column_surface(monkeypat
     monkeypatch.setattr(guardrails, "_PII_PATTERNS", emptied)
 
     for col, _bucket in DETECTED_COLUMN_PROBES:
-        assert _column_bucket(col) is None, f"摘掉词表后 {col} 仍被认成 PII ⇒ 用例是假绿"
+        assert _column_bucket(col) is None, (
+            f"摘掉词表后 {col} 仍被认成 PII ⇒ 用例是假绿"
+        )
 
 
 def test_value_rule_count_and_names_are_pinned_so_extensions_are_visible():
-    """检测面本身只有 7 条时才算得出"检出 9/漏检 16"；owner 加规则时这条先红，逼一次复核。"""
+    """规则扩展显式登记，档位策略独立钉住。"""
     assert sorted(privacy_ethics._PATTERNS) == [
-        "api_key", "email", "id_card", "landline", "messenger", "password", "phone",
+        "address",
+        "api_key",
+        "bank_card",
+        "birth_date",
+        "email",
+        "employee_id",
+        "id_card",
+        "landline",
+        "medical_record",
+        "messenger",
+        "password",
+        "phone",
+        "student_id",
+        "subject_id",
     ], "值级正则清单变了：本件的基线两数要重跑探针再记"
+    assert privacy_ethics._BLOCKING_MEDIUM_TYPES == ("email", "password")
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "日期 1990-03-07，用于版本记录。",
+        "报告编号01234567890",
+        "总计6222021234567890123",
+        "试次序列 01012345678",
+        "数值 0.021-65432100",
+        "模型S2023和P001",
+        "vx_model coefficient = 0.2",
+        "讨论内容没有个人信息",
+        "地址这一概念不等于实际住址",
+        "办公地址样式待填写",
+        "电话字段尚未填写",
+        "MRN method is described here",
+        "病历号字段待填写",
+    ],
+)
+def test_new_rules_preserve_unlabelled_dates_measurements_and_empty_labels(sample):
+    assert scan_text_for_sensitive(sample) == []
+    assert redact_sensitive_text(sample) == (sample, {})
+    assert export_pre_check(sample)["safe"] is True
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        "备注",
+        "研究说明",
+        "validity",
+        "individual_score",
+        "hotel_quality",
+        "telescope_response",
+        "snowfall",
+        "job_normalized",
+        "addressing_score",
+        "confidence_interval",
+    ],
+)
+def test_column_rules_do_not_treat_freetext_or_english_substrings_as_identifiers(
+    column,
+):
+    assert _column_bucket(column) is None
+
+
+@pytest.mark.parametrize(
+    "column,bucket",
+    [
+        ("StudentNumber", "medium"),
+        ("job_no", "medium"),
+        ("medical_record_number", "medium"),
+        ("phone_number", "high"),
+        ("participantId", "low"),
+    ],
+)
+def test_column_aliases_work_at_word_boundaries_and_camel_case(column, bucket):
+    assert _column_bucket(column) == bucket
+
+
+@pytest.mark.parametrize(
+    "key,value,pattern,severity",
+    [
+        ("学籍号", "S2023001234", "student_id", "medium"),
+        ("工号", "E20230042", "employee_id", "medium"),
+        ("病历号", "MRN-2023-0042", "medical_record", "medium"),
+        ("出生日期", "1990-03-07", "birth_date", "medium"),
+        ("被试编号", "P001", "subject_id", "low"),
+        ("家庭地址", "海淀区中关村大街5号院3号楼2单元501", "address", "high"),
+        ("银行卡号", "6222021234567890123", "bank_card", "high"),
+        ("WeChat ID", "liulab_2023", "messenger", "high"),
+    ],
+)
+def test_sensitive_fields_inside_actual_json_export_are_detected(
+    key, value, pattern, severity
+):
+    text = json.dumps({key: value}, ensure_ascii=False)
+    findings = scan_text_for_sensitive(text)
+    assert [(f.pattern_type, f.severity) for f in findings] == [(pattern, severity)]
+    verdict = export_pre_check(text)
+    assert verdict["safe"] is (severity != "high")
+    cleaned, _ = redact_sensitive_text(text)
+    assert value not in cleaned
+
+
+def test_dataframe_value_scan_does_not_join_independent_rows_into_a_phone():
+    df = pd.DataFrame({"得分": ["138", "0013", "8000"]})
+    assert privacy_ethics.scan_dataframe_for_sensitive(df) == []
+
+
+def test_remarks_keep_normal_content_and_only_redact_sensitive_values():
+    original = pd.DataFrame(
+        {
+            "备注": ["正常研究说明", "住址：海淀区中关村大街5号院3号楼2单元501"],
+            "validity": [0.8, 0.9],
+        }
+    )
+    cleaned, report = guardrails.redact_dataframe_for_storage(original)
+    assert cleaned["备注"].iloc[0] == "正常研究说明"
+    assert cleaned["备注"].iloc[1] == "[REDACTED_ADDRESS]"
+    assert cleaned["validity"].tolist() == [0.8, 0.9]
+    assert report["hashed_identifier_columns"] == []
+    assert "住址" in original["备注"].iloc[1]
 
 
 # ══════════════════ 七、合成性可机检（判据 2） ══════════════════
@@ -363,15 +578,28 @@ def test_value_rule_count_and_names_are_pinned_so_extensions_are_visible():
 
 #: 本件出现过的全部"像号码"的合成串（长优先剥离，剥完还不干净就是混进了真号码）
 SYNTHETIC_NUMBER_TOKENS = [
-    "11010119900307551X", "6222021234567890123", "20231234567", "2023001234", "13800138000",
-    "110101900307551", "123456789", "12345678", "65432100", "19900307", "110101",
-    "20230042", "abc12345", "12345",
+    "11010119900307551X",
+    "6222021234567890123",
+    "20231234567",
+    "2023001234",
+    "13800138000",
+    "110101900307551",
+    "123456789",
+    "12345678",
+    "65432100",
+    "19900307",
+    "110101",
+    "20230042",
+    "abc12345",
+    "12345",
 ]
 
 
 def test_every_sample_is_synthetic_by_construction():
     """docstring 里那句"无真实个人信息"变成断言：域名/号码/标识符都在保留段内。"""
-    samples = [p[1] for p in DETECTED_VALUE_PROBES] + [p[1] for p in MISSED_VALUE_PROBES]
+    samples = [p[1] for p in DETECTED_VALUE_PROBES] + [
+        p[1] for p in MISSED_VALUE_PROBES
+    ]
 
     domains = {m for s in samples for m in re.findall(r"@([A-Za-z0-9.-]+)", s)}
     assert domains <= {"example.edu.cn"}, f"出现了非保留域名：{domains}"
@@ -381,9 +609,13 @@ def test_every_sample_is_synthetic_by_construction():
         for token in sorted(SYNTHETIC_NUMBER_TOKENS, key=len, reverse=True):
             stripped = stripped.replace(token, "#")
         leftover = re.findall(r"\d{5,}", stripped)
-        assert not leftover, f"剥掉合成白名单后仍残留 {leftover} 位以上数字串：{sample!r}"
-        assert not re.search(r"(?<!\d)1[3-9]\d{9}(?!\d)", stripped), f"残留疑似手机号：{sample!r}"
+        assert not leftover, (
+            f"剥掉合成白名单后仍残留 {leftover} 位以上数字串：{sample!r}"
+        )
+        assert not re.search(r"(?<!\d)1[3-9]\d{9}(?!\d)", stripped), (
+            f"残留疑似手机号：{sample!r}"
+        )
 
     joined = "\n".join(samples)
-    assert "MRN-2023-0042" in joined and "liulab_2023" in joined     # 教学假号锚点还在
+    assert "MRN-2023-0042" in joined and "liulab_2023" in joined  # 教学假号锚点还在
     assert "example.edu.cn" in joined

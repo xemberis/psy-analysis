@@ -88,21 +88,21 @@ def test_enabled_is_stored_as_int_so_list_current_prints_1(store, capsys):
 
 def test_probe_reports_failure_per_source_without_raising(store, monkeypatch, capsys):
     sls.seed(store)
+    seen = []
 
     def boom(row):
+        seen.append(row["source_id"])
         raise RuntimeError("crossref 503")
 
-    import src.literature_feed.scheduler.daily_runner as dr
+    # AppTest may have reloaded the package. Patch the exact module probe imports.
+    from importlib import import_module
+    dr = import_module("src.literature_feed.scheduler.daily_runner")
     monkeypatch.setattr(dr, "build_fetcher", boom)
-    # s1114：probe 链里非 fetcher 环节（超时探测/源健康快照）在 CI 无外网下有真实网络
-    # 副作用差异——本批实录 CI 红而本机绿（网络 flaky），按环境依赖口径豁免 CI。
-    if __import__("os").environ.get("CI"):
-        import pytest
-        pytest.skip("probe 链依赖网络环境（CI 跳过，s1114 #N21）")
 
     sls.probe(store)                                   # 不抛
 
     out = capsys.readouterr().out
+    assert sorted(seen) == sorted(row["source_id"] for row in store.list_sources(enabled_only=True))
     assert out.count("[失败]") == len(sls.SOURCES)
     assert "crossref 503" in out
     assert "RuntimeError" in out

@@ -123,11 +123,78 @@ def build_deliverable_zip(bundle, mode: str = "standard") -> bytes:
                 else:
                     m_id = getattr(first_card, "method_id", "descriptive")
                     vars_dict = getattr(first_card, "variables", {}) or {}
+                provenance = (first_card.get("provenance") if isinstance(first_card, dict)
+                              else getattr(first_card, "provenance", None)) or {}
+                settings = {}
+                from src.output.contrast_settings import settings_key
+                key = settings_key(m_id)
+                if key:
+                    saved = provenance.get(key) or {}
+                    settings = {k: saved[k] for k in ("confidence_level", "test_value",
+                                "missing_strategy", "item_ranges", "n_bootstrap", "bootstrap_seed", "grouping_var",
+                                "frequency_settings", "regression_settings", "logistic_settings", "rating_settings", "icc_type",
+                                "scale_sample", "hlm_settings", "meta_settings", "efa_fit", "cmv_fit",
+                                "rank_sample", "mc_method", "ancova_sample", "manova_sample",
+                                "correlation_sample", "moderation_sample", "bootstrap_method",
+                                "process_model", "mediation_sample") if k in saved}
+                    if m_id in ("cmv", "harman", "common_method_bias") and (
+                            not settings.get("cmv_fit") or not (settings.get("scale_sample") or {}).get("n")
+                            or not settings.get("missing_strategy")):
+                        warnings.append("缺少共同方法偏差的原题项、模型或样本依据，请从原分析重新导出。")
+                        raise ValueError("无法确认共同方法偏差检查的设置。")
+                    if m_id in ("efa", "exploratory_factor_analysis") and (
+                            not settings.get("efa_fit") or not (settings.get("scale_sample") or {}).get("n")
+                            or not settings.get("missing_strategy")):
+                        warnings.append("旧卡缺少因素提取、旋转或样本依据，请从原分析重新导出。")
+                        raise ValueError("无法确认原因素分析设置。")
+                    if key == "meta_settings" and not settings.get("meta_settings"):
+                        warnings.append("旧卡缺少元分析的标准误来源、汇总模型与置信水平，请从原分析重新导出。")
+                        raise ValueError("无法确认元分析原始设置。")
+                    if key == "hlm_settings" and not settings.get("hlm_settings"):
+                        warnings.append("旧卡没有多层模型的分组、中心化和随机斜率设置，请从原分析重新导出。")
+                        raise ValueError("不能从预测变量猜测分组列。")
+                    if m_id in ("omega", "mcdonald_omega", "mcdonalds_omega") and (
+                            not all(k in settings for k in ("n_bootstrap", "bootstrap_seed", "confidence_level", "missing_strategy"))
+                            or not (settings.get("scale_sample") or {}).get("n")):
+                        warnings.append("旧卡缺少 ω 的重抽次数、随机种子、置信水平或样本依据。请从原分析重新导出。")
+                        raise ValueError("不应为 ω 自动指定重抽参数。")
+                    if key == "gof_settings" and not settings.get("frequency_settings"):
+                        warnings.append("旧卡未保存拟合优度的期望比例与类别顺序，脚本默认按观测到的各类等比例计算。")
+                    elif key == "rank_settings" and not saved:
+                        warnings.append("旧卡未保存秩检验缺失筛选和分组顺序。请核对原表与脚本默认设置，多组事后比较默认使用 Holm 校正。")
+                    elif m_id in ("icc", "test_retest") and not settings.get("scale_sample"):
+                        warnings.append("旧卡缺少连续评分依据，请核对评分列、单次或均分模型、筛选范围和置信水平。")
+                    elif key == "rating_settings" and not settings.get("rating_settings"):
+                        warnings.append("旧卡缺少一致性复算设置，请核对评分者列、全体等级、权重、人数和置信水平。")
+                    elif key == "logistic_settings" and not settings.get("logistic_settings"):
+                        warnings.append("旧卡缺少分类回归的编码依据，请重新核对参照类别、等级顺序、阈值、插补范围和置信水平。")
+                    elif key == "mediation_settings" and not saved:
+                        warnings.append("旧卡未保存模型与重抽设置。请核对模型编号、样本、种子、重抽次数及区间方法。")
+                    elif not saved:
+                        warnings.append("旧结果卡未保存复现设置。脚本使用默认值，请确认置信水平、缺失处理和适用的检验值。")
+                if "frequency_sample" in provenance:
+                    settings["frequency_sample"] = provenance["frequency_sample"]
+                if key in ("within_settings", "mixed_settings"):
+                    if "wave_sample" in provenance:
+                        settings["wave_sample"] = provenance["wave_sample"]
+                    else:
+                        warnings.append("旧卡未保存测量样本筛选依据。请复核编号、测次、组别及完整被试数。")
+                if key == "t_settings":
+                    if "t_sample" in provenance:
+                        settings["t_sample"] = provenance["t_sample"]
+                    else:
+                        warnings.append("旧卡未保存 t 检验的原始筛选列与分组人数，复算前请核对样本。")
+                if key in ("oneway_settings", "factorial_settings"):
+                    if "between_sample" in provenance:
+                        settings["between_sample"] = provenance["between_sample"]
+                    else:
+                        warnings.append("旧卡未保存组间方差分析的分组和样本筛选依据，请核对原表列类型与人数。")
                 pseudo_plan = SimpleNamespace(
                     test_type=m_id,
                     dependent_vars=list(vars_dict.get("dependent", []) or []),
                     independent_vars=list(vars_dict.get("independent", []) or []),
                     covariates=list(vars_dict.get("covariates", []) or []),
+                    **settings,
                 )
                 code_bundle = generate_reproducible_code(pseudo_plan)
                 zf.writestr("reproduce/analysis.R", code_bundle["r"])

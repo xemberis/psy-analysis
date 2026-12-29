@@ -5,8 +5,20 @@ from typing import List, Optional, Dict, Any, Tuple
 import pandas as pd
 from difflib import SequenceMatcher
 
-from .tokenizer import tokenize, tokenize_keep_numbers
 from .keyword_dict import TEST_KEYWORDS, VARIABLE_ROLE_KEYWORDS
+
+
+def tokenize(text: str) -> list:
+    """仅自然语言请求需要词典，执行已有 AnalysisPlan 时不初始化分词器。"""
+    from .tokenizer import tokenize as segment
+
+    return segment(text)
+
+
+def tokenize_keep_numbers(text: str) -> list:
+    from .tokenizer import tokenize_keep_numbers as segment
+
+    return segment(text)
 
 
 @dataclass
@@ -58,6 +70,11 @@ class AnalysisPlan:
     centering: str = "none"
     meta_cols: Dict[str, Any] = field(default_factory=dict)
     longitudinal_waves: List[Any] = field(default_factory=list)
+    bootstrap_method: str = "bc"
+    reference_category: Optional[Any] = None
+    category_order: List[Any] = field(default_factory=list)
+    classification_threshold: float = .5
+    mc_method: str = "holm"
 
 
 def _score_test_types(tokens: list, col_types: dict) -> list:

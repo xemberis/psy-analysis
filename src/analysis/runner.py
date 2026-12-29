@@ -13,32 +13,37 @@ from typing import Dict, Any, Callable
 from src.parser.intent_resolver import AnalysisPlan
 from src.output.reasoning import generate_reasoning
 from src.utils.friendly_errors import friendly_explain
-from . import assumptions
-from . import descriptive
-from . import ttest
+from ._lazy_imports import deferred_module
 from .group_sample import grouped_sample, finite_measurement
-from . import anova
-from . import correlation
-from . import chi_square
-from . import nonparametric
-from . import regression
-from . import logistic_regression
-from . import manova as manova_mod
-from . import hlm as hlm_mod
-from . import sem as sem_mod
-from . import reliability
-from . import factor_analysis
-from . import advanced
-from . import validity
-from . import assumption_router
-from . import post_hoc_power as _post_hoc_power
 from .data_quality import (
-    data_quality_check, DataQualityReport, handle_missing, numeric_preprocessing_columns, MissingDataError,
+    data_quality_check, DataQualityReport as DataQualityReport, handle_missing, numeric_preprocessing_columns, MissingDataError,
     plan_columns,
 )
 from .contracts import AnalysisResult
 from .fingerprint import frame_digest
 from .method_catalog import get_method_definition, resolve_method_id
+
+
+# Keep legacy module attributes patchable. Importing the registry itself does
+# not load estimators for unrelated methods or optional plotting libraries.
+assumptions = deferred_module("src.analysis.assumptions")
+descriptive = deferred_module("src.analysis.descriptive")
+ttest = deferred_module("src.analysis.ttest")
+anova = deferred_module("src.analysis.anova")
+correlation = deferred_module("src.analysis.correlation")
+chi_square = deferred_module("src.analysis.chi_square")
+nonparametric = deferred_module("src.analysis.nonparametric")
+regression = deferred_module("src.analysis.regression")
+logistic_regression = deferred_module("src.analysis.logistic_regression")
+manova_mod = deferred_module("src.analysis.manova")
+hlm_mod = deferred_module("src.analysis.hlm")
+sem_mod = deferred_module("src.analysis.sem")
+reliability = deferred_module("src.analysis.reliability")
+factor_analysis = deferred_module("src.analysis.factor_analysis")
+advanced = deferred_module("src.analysis.advanced")
+validity = deferred_module("src.analysis.validity")
+assumption_router = deferred_module("src.analysis.assumption_router")
+_post_hoc_power = deferred_module("src.analysis.post_hoc_power")
 
 
 # ===========================================================================
@@ -119,6 +124,21 @@ def _run_one_sample_ttest(df, plan, output):
 
 # ==================== ANOVA ====================
 
+def _remember_between(output, frame, dv, factors, result):
+    """Only the fitted group sizes, ordering rule and numeric flags survive CSV export."""
+    from .group_sample import missing_group_mask
+    valid = finite_measurement(frame[dv]).notna()
+    for col in factors:
+        valid &= ~missing_group_mask(frame[col])
+    sizes = frame.loc[valid].groupby(factors, sort=False, observed=True).size()
+    output["between_sample"] = {
+        "sizes": sorted(map(int, sizes)),
+        "numeric": [pd.api.types.is_numeric_dtype(frame[c]) and not pd.api.types.is_bool_dtype(frame[c])
+                    for c in [dv, *factors]],
+        "order": getattr(result, "group_order", None) if len(factors) == 1 else None,
+    }
+
+
 @_register("one_way_anova")
 def _run_one_way_anova(df, plan, output):
     dv = plan.dependent_vars[0] if plan.dependent_vars else None
@@ -128,6 +148,7 @@ def _run_one_way_anova(df, plan, output):
         return
     clean, _, _ = grouped_sample(df, dv, iv)
     result = anova.one_way_anova(clean, dv, iv, confidence=plan.confidence_level)
+    _remember_between(output, df, dv, [iv], result)
     output["descriptive"] = descriptive.grouped_descriptive(clean, dv, iv)
     output["result"] = result
     output["assumptions"]["homogeneity"] = result.assumption_homogeneity
@@ -144,6 +165,7 @@ def _run_welch_anova(df, plan, output):
         return
     clean, _, _ = grouped_sample(df, dv, iv)
     result = anova.welch_anova(clean, dv, iv, confidence=plan.confidence_level)
+    _remember_between(output, df, dv, [iv], result)
     output["descriptive"] = descriptive.grouped_descriptive(clean, dv, iv)
     output["result"] = result
     output["assumptions"]["homogeneity"] = result.assumption_homogeneity
@@ -158,7 +180,8 @@ def _run_two_way_anova(df, plan, output):
     if not dv or len(ivs) < 2:
         output["errors"].append({"severity": "error", "message": "双因素方差分析需要指定一个因变量和两个自变量。"})
         return
-    result = anova.two_way_anova(df, dv, ivs[0], ivs[1])
+    result = anova.two_way_anova(df, dv, ivs[0], ivs[1], confidence=plan.confidence_level)
+    _remember_between(output, df, dv, ivs, result)
     output["result"] = result
     if result.assumption_homogeneity is not None:
         output["assumptions"]["homogeneity"] = result.assumption_homogeneity
@@ -170,26 +193,39 @@ def _run_repeated_anova(df, plan, output):
     if len(plan.dependent_vars) < 2:
         output["errors"].append({"severity": "error", "message": "重复测量方差分析需要至少2个测量时间点。"})
         return
-    result = anova.repeated_measures_anova(df, plan.dependent_vars)
+    result = anova.repeated_measures_anova(
+        df, plan.dependent_vars, bootstrap_ci=True, n_boot=getattr(plan, "n_bootstrap", 5000),
+        confidence=getattr(plan, "confidence_level", .95), seed=getattr(plan, "bootstrap_seed", 42),
+    )
+    if result.assumption_sphericity:
+        output["assumptions"]["sphericity"] = result.assumption_sphericity
+    output["charts_data"]["repeated_cols"] = list(plan.dependent_vars)
     output["result"] = result
     output["charts_data"]["paired_cols"] = (plan.dependent_vars[0], plan.dependent_vars[1])
 
 
+def _mixed_columns(plan):
+    fields = list(plan.independent_vars or [])
+    measures = list(plan.dependent_vars or [])
+    subject = getattr(plan, "grouping_var", None)
+    if len(fields) == 1 and len(measures) >= 2:
+        return measures, fields[0], None, subject or None
+    if len(fields) == 2 and len(measures) == 1:
+        return measures, fields[0], fields[1], subject or "subject"
+    raise MissingDataError("宽表需选多列测量和一个组间因素。长表需指定测量、组间因素、时点和编号。")
+
+
 @_register("mixed_anova")
 def _run_mixed_anova(df, plan, output):
-    dv = plan.dependent_vars[0] if plan.dependent_vars else None
-    ivs = plan.independent_vars
-    if not dv or len(ivs) < 2:
-        output["errors"].append({"severity": "error", "message": "混合设计ANOVA需要指定因变量、组间因子和组内因子。请用长格式数据，并指定 subject 列。"})
-        return
-    between = ivs[0]
-    within = ivs[1]
-    subject_col = plan.grouping_var or "subject"
-    if subject_col not in df.columns:
-        output["errors"].append({"severity": "error", "message": f"未找到被试ID列「{subject_col}」。请通过 grouping_var 指定被试标识列。"})
-        return
-    result = anova.mixed_anova(df, dv, within=within, subject=subject_col, between=between)
+    measures, between, within, subject = _mixed_columns(plan)
+    result = anova.mixed_anova(
+        df, measures, within=within, subject=subject, between=between,
+        confidence=getattr(plan, "confidence_level", .95),
+        n_boot=getattr(plan, "n_bootstrap", 5000), seed=getattr(plan, "bootstrap_seed", 42),
+    )
     output["result"] = result
+    if result.assumption_sphericity:
+        output["assumptions"]["sphericity"] = result.assumption_sphericity
 
 
 # ==================== 相关分析 ====================
@@ -232,7 +268,7 @@ def _correlation_charts(result):
 @_register("pearson_corr")
 def _run_correlation(df, plan, output):
     cols = plan.dependent_vars
-    result = correlation.correlation_matrix(df, cols, "pearson")
+    result = correlation.correlation_matrix(df, cols, "pearson", confidence=plan.confidence_level)
     output["result"] = result
     output["descriptive"] = descriptive.descriptive_stats(df[list(result.corr_matrix)].apply(finite_measurement))
     output["charts_data"].update(_correlation_charts(result))
@@ -241,7 +277,7 @@ def _run_correlation(df, plan, output):
 @_register("spearman_corr")
 def _run_spearman_corr(df, plan, output):
     cols = plan.dependent_vars
-    result = correlation.correlation_matrix(df, cols, "spearman")
+    result = correlation.correlation_matrix(df, cols, "spearman", confidence=plan.confidence_level)
     output["result"] = result
     output["descriptive"] = descriptive.descriptive_stats(df[list(result.corr_matrix)].apply(finite_measurement))
     output["charts_data"].update(_correlation_charts(result))
@@ -253,7 +289,7 @@ def _run_partial_corr(df, plan, output):
     if len(cols) < 3:
         output["errors"].append({"severity": "error", "message": "偏相关分析至少需要3个变量（2个分析变量 + 至少1个控制变量）。"})
         return
-    result = correlation.partial_correlation(df, cols)
+    result = correlation.partial_correlation(df, cols, confidence=plan.confidence_level)
     output["result"] = result
     output["descriptive"] = descriptive.descriptive_stats(df[cols].apply(finite_measurement).dropna())
     output["charts_data"].update(_correlation_charts(result))
@@ -266,7 +302,7 @@ def _run_point_biserial(df, plan, output):
     if not dv or not iv:
         output["errors"].append({"severity": "error", "message": "点二列相关需要指定一个连续变量和一个二分类变量。"})
         return
-    result = correlation.point_biserial_corr(df, dv, iv)
+    result = correlation.point_biserial_corr(df, dv, iv, confidence=plan.confidence_level)
     output["result"] = result
     sample, _, _ = grouped_sample(df, dv, iv)
     output["descriptive"] = descriptive.grouped_descriptive(sample, dv, iv)
@@ -354,40 +390,42 @@ def _run_hierarchical_regression(df, plan, output):
 
 # ==================== Logistic 回归 ====================
 
-@_register("binary_logistic")
-def _run_binary_logistic(df, plan, output):
-    dv = plan.dependent_vars[0] if plan.dependent_vars else None
-    ivs = plan.independent_vars
-    if not dv or not ivs:
-        output["errors"].append({"severity": "error", "message": "二元Logistic回归需要指定一个二分类因变量和至少一个自变量。"})
+_CATEGORICAL_METHODS = {"binary_logistic", "ordinal_logistic", "multinomial_logistic"}
+
+
+def _run_categorical(df, plan, output, fit):
+    if len(plan.dependent_vars) != 1 or not plan.independent_vars:
+        output["errors"].append({"severity":"error", "message":"请选择一个分类结局及至少一个预测变量。"})
         return
-    result = logistic_regression.binary_logistic(df, dv, ivs)
+    options = {"confidence": getattr(plan, "confidence_level", .95)}
+    if plan.test_type == "ordinal_logistic":
+        options["order"] = getattr(plan, "category_order", None)
+    else:
+        options["reference"] = getattr(plan, "reference_category", None)
+    if plan.test_type == "binary_logistic":
+        options["threshold"] = getattr(plan, "classification_threshold", .5)
+    dv, ivs = plan.dependent_vars[0], plan.independent_vars
+    result = fit(df, dv, ivs, **options)
+    meta = output.get("missing_meta") or {}
+    if meta.get("imputed_cells"):
+        result.warning += " 已按设置插补预测变量，常规标准误未计入插补的不确定性。"
     output["result"] = result
     output["descriptive"] = descriptive.descriptive_stats(df, ivs)
+
+
+@_register("binary_logistic")
+def _run_binary_logistic(df, plan, output):
+    _run_categorical(df, plan, output, logistic_regression.binary_logistic)
 
 
 @_register("ordinal_logistic")
 def _run_ordinal_logistic(df, plan, output):
-    dv = plan.dependent_vars[0] if plan.dependent_vars else None
-    ivs = plan.independent_vars
-    if not dv or not ivs:
-        output["errors"].append({"severity": "error", "message": "有序Logistic回归需要指定一个有序因变量和至少一个自变量。"})
-        return
-    result = logistic_regression.ordinal_logistic(df, dv, ivs)
-    output["result"] = result
-    output["descriptive"] = descriptive.descriptive_stats(df, ivs)
+    _run_categorical(df, plan, output, logistic_regression.ordinal_logistic)
 
 
 @_register("multinomial_logistic")
 def _run_multinomial_logistic(df, plan, output):
-    dv = plan.dependent_vars[0] if plan.dependent_vars else None
-    ivs = plan.independent_vars
-    if not dv or not ivs:
-        output["errors"].append({"severity": "error", "message": "多项Logistic回归需要指定一个多分类因变量和至少一个自变量。"})
-        return
-    result = logistic_regression.multinomial_logistic(df, dv, ivs)
-    output["result"] = result
-    output["descriptive"] = descriptive.descriptive_stats(df, ivs)
+    _run_categorical(df, plan, output, logistic_regression.multinomial_logistic)
 
 
 # ==================== MANOVA ====================
@@ -400,7 +438,12 @@ def _run_manova(df, plan, output):
         output["errors"].append({"severity": "error", "message": "MANOVA需要指定至少2个因变量和1个分组自变量。"})
         return
     covs = plan.covariates if plan.covariates else None
-    result = manova_mod.manova(df, dvs, iv, covariates=covs)
+    try:
+        result = manova_mod.manova(df, dvs, iv, covariates=covs,
+                                   confidence=getattr(plan, "confidence_level", .95))
+    except ValueError as exc:
+        output["errors"].append({"severity": "error", "message": str(exc)})
+        return
     output["result"] = result
     output["descriptive"] = result.descriptive
 
@@ -424,6 +467,9 @@ def _run_hlm(df, plan, output):
         random_slopes=list(getattr(plan, "random_slopes", None) or []) or None,
     )
     output["result"] = result
+    meta = output.get("missing_meta")
+    if meta is not None:
+        meta["description_zh"] += f" 多层模型实际使用 {result.n_total} 条有效观测，共 {result.n_groups} 组。"
 
 
 # ==================== SEM 结构方程模型 ====================
@@ -435,7 +481,14 @@ def _run_sem(df, plan, output):
     if not factor_structure or not structural_paths:
         output["errors"].append({"severity": "error", "message": "SEM 需要指定因子结构（factor_structure）和结构路径（structural_paths，如 ['焦虑 ~ 自尊', '孤独 ~ 焦虑']）。"})
         return
-    result = sem_mod.structural_equation_model(df, factor_structure, structural_paths)
+    result = sem_mod.structural_equation_model(
+        df, factor_structure, structural_paths,
+        n_bootstrap=getattr(plan, "n_bootstrap", 200),
+        bootstrap_seed=getattr(plan, "bootstrap_seed", 42),
+        confidence=getattr(plan, "confidence_level", .95),
+    )
+    if result.converged is False or (not result.fit_indices and result.warnings):
+        output["errors"].append({"severity": "error", "message": result.warnings[0]})
     output["result"] = result
 
 
@@ -448,7 +501,9 @@ def _run_cronbach_alpha(df, plan, output):
         output["errors"].append({"severity": "error", "message": "Cronbach's α 至少需要2道题目。"})
         return
     try:
-        result = reliability.cronbach_alpha(df, items)
+        result = reliability.cronbach_alpha(
+            df, items, confidence=plan.confidence_level, full_precision=True,
+        )
     except reliability.AlphaInputError as exc:
         output["errors"].append({"severity": "error", "message": str(exc)})
         return
@@ -466,7 +521,9 @@ def _run_split_half(df, plan, output):
     if len(items) < 4:
         output["errors"].append({"severity": "error", "message": "分半信度至少需要4道题目（每半至少2道）。"})
         return
-    result = reliability.split_half_reliability(df, items)
+    result = reliability.split_half_reliability(
+        df, items, confidence=plan.confidence_level, full_precision=True,
+    )
     output["result"] = result
 
 
@@ -477,7 +534,9 @@ def _run_mcdonald_omega(df, plan, output):
         output["errors"].append({"severity": "error", "message": "McDonald's ω 至少需要 3 道题目。"})
         return
     try:
-        result = reliability.mcdonald_omega(df, items)
+        result = reliability.mcdonald_omega(
+            df, items, n_bootstrap=plan.n_bootstrap, random_state=plan.bootstrap_seed,
+            confidence=plan.confidence_level)
         output["result"] = result
         output["descriptive"] = descriptive.descriptive_stats(df, items)
     except Exception as e:
@@ -510,7 +569,7 @@ def _run_icc(df, plan, output):
         output["errors"].append({"severity": "error", "message": "ICC 至少需要 2 个评分者列。"})
         return
     try:
-        result = reliability.intraclass_correlation(df, raters, icc_type=icc_type)
+        result = reliability.intraclass_correlation(df, raters, icc_type=icc_type, confidence=plan.confidence_level)
         output["result"] = result
     except Exception as e:
         output["errors"].append({"severity": "error", "message": f"ICC 计算失败：{e}"})
@@ -527,7 +586,7 @@ def _run_test_retest(df, plan, output):
         })
         return
     try:
-        result = reliability.test_retest_reliability(df, t1, t2)
+        result = reliability.test_retest_reliability(df, t1, t2, confidence=plan.confidence_level)
         output["result"] = result
     except Exception as e:
         output["errors"].append({"severity": "error", "message": f"重测信度计算失败：{e}"})
@@ -544,7 +603,9 @@ def _run_cohens_kappa(df, plan, output):
         })
         return
     try:
-        result = reliability.cohens_kappa(df, r1, r2, weights=plan.kappa_weights)
+        result = reliability.cohens_kappa(
+            df, r1, r2, weights=plan.kappa_weights,
+            confidence=plan.confidence_level, category_order=getattr(plan, "category_order", None))
         output["result"] = result
     except Exception as e:
         output["errors"].append({"severity": "error", "message": f"Cohen's κ 计算失败：{e}"})
@@ -603,7 +664,8 @@ def _run_ave(df, plan, output):
     try:
         from . import cfa as cfa_mod
         cfa_result = cfa_mod.confirmatory_factor_analysis(df, factor_structure)
-        if cfa_result.loadings is None:
+        if (cfa_result.is_fallback or cfa_result.converged is not True
+                or cfa_result.loadings is None or not cfa_result.ave_per_factor):
             output["errors"].append({
                 "severity": "error",
                 "message": "CFA 载荷估计失败，无法计算 AVE。请检查因子结构与样本量。",
@@ -629,12 +691,13 @@ def _run_discriminant_fl(df, plan, output):
     try:
         from . import cfa as cfa_mod
         cfa_result = cfa_mod.confirmatory_factor_analysis(df, factor_structure)
-        if cfa_result.fl_matrix is not None:
+        if (not cfa_result.is_fallback and cfa_result.converged is True
+                and cfa_result.fl_matrix is not None and cfa_result.discriminant_fl_pass is not None):
             result = validity.ValidityResult(
                 test_type="discriminant_fl",
                 main_value=1.0 if cfa_result.discriminant_fl_pass else 0.0,
                 detail=cfa_result.fl_matrix,
-                interpretation="对角线为 √AVE，下三角为因子相关。√AVE 应大于该行/列因子相关。",
+                interpretation="对角线为 √AVE，下三角为模型潜因子相关。两个因子的 √AVE 都应大于该相关的绝对值。",
                 warning="" if cfa_result.discriminant_fl_pass else "⚠ Fornell-Larcker 区分效度未通过。",
                 fornell_larcker_pass=cfa_result.discriminant_fl_pass,
                 n_cases=len(factor_structure),
@@ -643,7 +706,7 @@ def _run_discriminant_fl(df, plan, output):
         else:
             output["errors"].append({
                 "severity": "error",
-                "message": "Fornell-Larcker 矩阵生成失败，可能是 CFA 拟合失败。",
+                "message": "缺少收敛的 CFA、有效标准化载荷或完整因子相关，无法判断 Fornell-Larcker。",
             })
     except Exception as e:
         output["errors"].append({"severity": "error", "message": f"Fornell-Larcker 计算失败：{e}"})
@@ -677,9 +740,9 @@ def _run_criterion_validity(df, plan, output):
         })
         return
     try:
-        result = validity.criterion_validity(df, items, crit, kind=kind)
+        result = validity.criterion_validity(df, items, crit, kind=kind, confidence=plan.confidence_level)
         output["result"] = result
-        output["charts_data"]["scatter_cols"] = [items[0], crit] if items else []
+        output["charts_data"]["scatter_cols"] = [validity.criterion_score_label(crit), crit]
         output["charts_data"]["scatter_fit"] = False
     except Exception as e:
         output["errors"].append({"severity": "error", "message": f"效标效度计算失败：{e}"})
@@ -823,6 +886,7 @@ def _run_friedman(df, plan, output):
 
 # ==================== 因素分析 ====================
 
+@_register("exploratory_factor_analysis")
 @_register("efa")
 def _run_efa(df, plan, output):
     items = plan.dependent_vars
@@ -839,7 +903,8 @@ def _run_efa(df, plan, output):
 def _run_cfa(df, plan, output):
     """验证性因素分析（CFA）"""
     from . import cfa as cfa_mod
-    items = plan.dependent_vars
+    spec = getattr(plan, "factor_structure", None) or getattr(plan, "factor_names", None)
+    items = list(dict.fromkeys(item for cols in spec.values() for item in cols)) if isinstance(spec, dict) else plan.dependent_vars
     if len(items) < 3:
         output["errors"].append({"severity": "error", "message": "CFA至少需要3个观测变量（题目）。"})
         return
@@ -868,6 +933,9 @@ def _run_cfa(df, plan, output):
     try:
         result = cfa_mod.confirmatory_factor_analysis(df, factors)
         output["result"] = result
+        if result.fit_indices is None and not result.is_fallback:
+            output["errors"].append({"severity": "error", "message": result.fit_summary_zh or "无法估计因子模型。"})
+            return
         output["descriptive"] = descriptive.descriptive_stats(df, items)
     except ImportError as e:
         output["errors"].append({
@@ -893,9 +961,13 @@ def _run_ancova(df, plan, output):
     if not dv or not iv or not covs:
         output["errors"].append({"severity": "error", "message": "ANCOVA需要指定一个因变量、一个分组变量和至少一个协变量。"})
         return
-    result = advanced.ancova(df, dv, iv, covs)
+    try:
+        result = advanced.ancova(df, dv, iv, covs, confidence=getattr(plan, "confidence_level", .95))
+    except ValueError as exc:
+        output["errors"].append({"severity": "error", "message": str(exc)})
+        return
     output["result"] = result
-    output["descriptive"] = descriptive.grouped_descriptive(df, dv, iv)
+    output["descriptive"] = result.descriptive
 
 
 @_register("mediation")
@@ -917,8 +989,10 @@ def _run_mediation(df, plan, output):
     try:
         output["result"] = advanced.mediation_analysis(
             df, x, m_arg, y,
-            n_bootstrap=int(getattr(plan, "n_bootstrap", 5000) or 5000),
-            seed=int(getattr(plan, "bootstrap_seed", 42) or 42),
+            n_bootstrap=getattr(plan, "n_bootstrap", 5000),
+            seed=getattr(plan, "bootstrap_seed", 42),
+            confidence=getattr(plan, "confidence_level", .95),
+            method=getattr(plan, "bootstrap_method", "bc"),
             covariates=list(covs) if covs else None,
         )
         intervals = getattr(output["result"], "bootstrap_ci", None)
@@ -947,10 +1021,14 @@ def _run_moderation(df, plan, output):
         output["errors"].append({"severity": "error", "message": "调节分析需要两个自变量（预测变量和调节变量）。"})
         return
     covs = getattr(plan, "covariates", None)
-    result = advanced.moderation_analysis(
-        df, x, m, y,
-        covariates=list(covs) if covs else None,
-    )
+    try:
+        result = advanced.moderation_analysis(
+            df, x, m, y, covariates=list(covs) if covs else None,
+            confidence=getattr(plan, "confidence_level", .95),
+        )
+    except ValueError as exc:
+        output["errors"].append({"severity": "error", "message": str(exc)})
+        return
     output["result"] = result
     if getattr(result, "simple_slopes", None) is not None and not result.simple_slopes.empty:
         output.setdefault("charts_data", {})["simple_slopes"] = {
@@ -977,8 +1055,10 @@ def _run_serial_mediation(df, plan, output):
         res = advanced.serial_mediation_analysis(
             df, x, [m1, m2], y,
             covariates=list(covs) if covs else None,
-            n_bootstrap=int(getattr(plan, "n_bootstrap", 5000) or 5000),
-            seed=int(getattr(plan, "bootstrap_seed", 42) or 42),
+            n_bootstrap=getattr(plan, "n_bootstrap", 5000),
+            seed=getattr(plan, "bootstrap_seed", 42),
+            confidence=getattr(plan, "confidence_level", .95),
+            method=getattr(plan, "bootstrap_method", "bc"),
         )
         output["result"] = res
         if isinstance(res.bootstrap_ci, pd.DataFrame) and not res.bootstrap_ci.empty:
@@ -1012,8 +1092,10 @@ def _run_moderated_mediation(df, plan, output):
             df, x, m, y, w,
             model_type=getattr(plan, "process_model", "model7") or "model7",
             covariates=list(covs) if covs else None,
-            n_bootstrap=int(getattr(plan, "n_bootstrap", 5000) or 5000),
-            seed=int(getattr(plan, "bootstrap_seed", 42) or 42),
+            n_bootstrap=getattr(plan, "n_bootstrap", 5000),
+            seed=getattr(plan, "bootstrap_seed", 42),
+            confidence=getattr(plan, "confidence_level", .95),
+            method=getattr(plan, "bootstrap_method", "bc"),
         )
         output["result"] = res
         if isinstance(res.conditional_indirect, pd.DataFrame) and not res.conditional_indirect.empty:
@@ -1024,6 +1106,8 @@ def _run_moderated_mediation(df, plan, output):
         output["errors"].append({"severity": "error", "message": str(exc)})
 
 
+@_register("cmv")
+@_register("harman")
 @_register("common_method_bias")
 def _run_common_method_bias(df, plan, output):
     from . import cmv as cmv_mod
@@ -1060,12 +1144,21 @@ def _run_measurement_invariance(df, plan, output):
         output["errors"].append({"severity": "error", "message": f"测量不变性检验失败：{exc}"})
 
 
+def _study_sources(plan):
+    mc = getattr(plan, "meta_cols", None) or {}
+    effect_col = mc.get("effect_col") or (plan.dependent_vars[0] if plan.dependent_vars else "effect_size")
+    se_col = mc.get("se_col")
+    if not (se_col or mc.get("ci_lower_col") or mc.get("ci_upper_col")):
+        se_col = (plan.independent_vars[0] if plan.independent_vars else
+                  plan.dependent_vars[1] if len(plan.dependent_vars) > 1 else None)
+    return effect_col, se_col
+
+
 @_register("meta_analysis")
 def _run_meta_analysis(df, plan, output):
     from . import meta_analysis as meta_mod
     mc = getattr(plan, "meta_cols", None) or {}
-    effect_col = mc.get("effect_col") or (plan.dependent_vars[0] if plan.dependent_vars else "effect_size")
-    se_col = mc.get("se_col") or (plan.independent_vars[0] if plan.independent_vars else None)
+    effect_col, se_col = _study_sources(plan)
     label_col = mc.get("label_col") or plan.grouping_var
     effect_type = mc.get("effect_type", "d")
     model = mc.get("model", "random")
@@ -1079,9 +1172,11 @@ def _run_meta_analysis(df, plan, output):
             se_col=se_col,
             ci_lower_col=mc.get("ci_lower_col"),
             ci_upper_col=mc.get("ci_upper_col"),
+            input_confidence=mc.get("input_confidence"),
             label_col=label_col,
             effect_type=effect_type,
             model=model,
+            confidence=getattr(plan, 'confidence_level', .95),
             generate_plot=False,
         )
         output["result"] = res
@@ -1093,49 +1188,128 @@ def _run_meta_analysis(df, plan, output):
 
 @_register("clpm")
 def _run_clpm(df, plan, output):
-    from . import longitudinal as long_mod
-    waves = getattr(plan, "longitudinal_waves", None) or []
-    x_waves = list(plan.independent_vars or [])
-    y_waves = list(plan.dependent_vars or [])
-    if len(waves) == 2 and all(isinstance(w, (list, tuple)) for w in waves):
-        x_waves, y_waves = list(waves[0]), list(waves[1])
-    if len(x_waves) < 2 or len(x_waves) != len(y_waves):
-        output["errors"].append({
-            "severity": "error",
-            "message": "CLPM 需要等长的两组波次列（independent_vars=X波次, dependent_vars=Y波次，至少 2 波）。",
-        })
-        return
-    use_ri = bool((getattr(plan, "meta_cols", None) or {}).get("random_intercept", False))
+    from .longitudinal import cross_lagged_panel_model
+    from .panel_spec import from_plan
     try:
-        output["result"] = long_mod.cross_lagged_panel_model(df, x_waves, y_waves, random_intercept=use_ri)
-    except Exception as exc:
-        output["errors"].append({"severity": "error", "message": f"交叉滞后模型失败：{exc}"})
+        spec = from_plan(plan, "clpm")
+        output["result"] = cross_lagged_panel_model(
+            df, spec.x, spec.y, random_intercept=spec.random_intercept,
+            confidence=getattr(plan,"confidence_level",.95))
+    except (ValueError,ImportError) as exc:
+        output["errors"].append({"severity":"error","message":f"交叉滞后模型失败。{exc}"})
 
 
 @_register("lgcm")
 def _run_lgcm(df, plan, output):
-    from . import longitudinal as long_mod
-    waves = list(getattr(plan, "longitudinal_waves", None) or plan.dependent_vars or [])
-    if len(waves) < 3:
-        output["errors"].append({
-            "severity": "error",
-            "message": "潜增长曲线模型（LGCM）至少需要 3 个波次列。",
-        })
-        return
-    preds = list(plan.covariates or plan.independent_vars or []) or None
+    from .longitudinal import latent_growth_curve_model
+    from .panel_spec import from_plan
     try:
-        output["result"] = long_mod.latent_growth_curve_model(df, waves, predictors=preds)
-    except Exception as exc:
-        output["errors"].append({"severity": "error", "message": f"潜增长曲线模型失败：{exc}"})
+        spec = from_plan(plan, "lgcm")
+        output["result"] = latent_growth_curve_model(
+            df, spec.waves, time_scores=spec.times, predictors=spec.predictors,
+            confidence=getattr(plan,"confidence_level",.95))
+    except ValueError as exc:
+        output["errors"].append({"severity":"error","message":f"潜增长曲线模型失败。{exc}"})
 
 
 # ===========================================================================
 # 主调度函数
 # ===========================================================================
 
+def _latent_columns(plan):
+    factors = getattr(plan, "factor_structure", None) or getattr(plan, "factor_names", None)
+    if isinstance(factors, dict):
+        return list(dict.fromkeys(v for cols in factors.values() for v in cols))
+    return list(plan.dependent_vars or [])
+
+
+_LATENT_METHODS = {"sem", "structural_equation_model", "cfa", "confirmatory_factor_analysis"}
+
+
+_RATING_METHODS = {"cohens_kappa", "fleiss_kappa"}
+_CMV_METHODS = {"common_method_bias", "cmv", "harman"}
+_SCALE_METHODS = _CMV_METHODS | {"icc", "cronbach_alpha", "mcdonald_omega", "mcdonalds_omega", "omega",
+                  "split_half", "test_retest", "efa", "exploratory_factor_analysis"}
+
+
+def _scale_items(plan):
+    items = list(plan.dependent_vars or [])
+    if plan.test_type in _CMV_METHODS:
+        return list(plan.scale_items or items or dict.fromkeys(
+            name for group in (plan.factor_structure or {}).values() for name in group))
+    if plan.test_type in ("icc", "fleiss_kappa"):
+        return list(plan.rater_cols or items)
+    if plan.test_type == "cohens_kappa":
+        return [plan.rater1_col or (items[0] if items else None),
+                plan.rater2_col or (items[1] if len(items) > 1 else None)]
+    if plan.test_type == "test_retest":
+        return [plan.time1_col or (items[0] if items else None),
+                plan.time2_col or (items[1] if len(items) > 1 else None)]
+    return items
+
+
+def _criterion_columns(plan):
+    criterion = plan.criterion_col or next(iter(plan.independent_vars or []), None)
+    return [*plan.dependent_vars, criterion]
+
+
 def _prepare_analysis_input(df, plan):
+    if plan.test_type == "hlm" and getattr(plan, "missing_strategy", "") == "mean_imputation":
+        prepared = df.copy()
+        for name in list(plan.dependent_vars[:1]) + list(plan.independent_vars):
+            if name in prepared and name != plan.grouping_var:
+                prepared[name] = finite_measurement(df[name])
+        return prepared
+    if plan.test_type in ("ancova", "manova") and getattr(plan, "missing_strategy", "") == "mean_imputation":
+        names = list(plan.dependent_vars if plan.test_type == "manova" else plan.dependent_vars[:1])
+        names.extend(plan.covariates or [])
+        return reliability.prepare_scale_input(df, names)
+    if plan.test_type == "criterion_validity":
+        return reliability.prepare_scale_input(df, _criterion_columns(plan))
+    if plan.test_type == "repeated_anova":
+        names = list(plan.dependent_vars)
+        if not df.columns.is_unique or len(set(names)) != len(names) or not set(names).issubset(df.columns):
+            raise MissingDataError("测量列缺失或重复，请确认每个时间点只选择一次。")
+        result = df.copy()
+        for col in names:
+            result[col] = finite_measurement(df[col])
+        return result
+    if (plan.test_type in ("wilcoxon", "wilcoxon_signed_rank", "friedman", "mann_whitney",
+                          "mann_whitney_u", "kruskal_wallis")
+            and getattr(plan, "missing_strategy", "") == "mean_imputation"):
+        items = list(plan.dependent_vars or [])
+        if plan.test_type in ("mann_whitney", "mann_whitney_u", "kruskal_wallis"):
+            items = items[:1]
+        return reliability.prepare_scale_input(df, items)
+    if plan.test_type in _RATING_METHODS:
+        return reliability.prepare_ratings(df, _scale_items(plan))
+    if plan.test_type in _CATEGORICAL_METHODS:
+        if len(plan.dependent_vars) != 1:
+            raise MissingDataError("请选择一个分类结局。")
+        return logistic_regression.prepare_input(df, plan.dependent_vars[0], plan.independent_vars)
+    if plan.test_type in _LATENT_METHODS:
+        if not df.columns.is_unique:
+            raise MissingDataError("存在重名列，请先调整列名。")
+        variables = _latent_columns(plan)
+        if not variables or not set(variables).issubset(df.columns):
+            raise MissingDataError("请检查模型题目是否都存在。")
+        clean = df.copy()
+        for v in variables:
+            clean[v] = pd.to_numeric(df[v], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        return clean
+    if plan.test_type in ("moderation", "moderated_mediation"):
+        inputs = plan.independent_vars or []
+        pos = 1 if plan.test_type == "moderation" else 2
+        moderator = inputs[pos] if len(inputs) > pos else getattr(plan, "grouping_var", None)
+        if moderator in df and df.columns.is_unique:
+            blank = df[moderator].astype(object).map(lambda v: isinstance(v, str) and not v.strip())
+            if blank.any():
+                df = df.copy()
+                df[moderator] = df[moderator].mask(blank)
     if plan.test_type == "cronbach_alpha":
         return reliability.prepare_alpha_input(df, plan.dependent_vars)
+    if plan.test_type in _SCALE_METHODS:
+        return reliability.prepare_scale_input(df, _scale_items(plan))
     return _correlation_input(df, plan)
 
 
@@ -1145,16 +1319,23 @@ def _imputation_roles(plan):
     dvs = list(plan.dependent_vars or [])
     ivs = list(plan.independent_vars or [])
     if kind in ("independent_ttest", "one_way_anova", "welch_anova",
-                "mann_whitney", "kruskal_wallis", "point_biserial"):
+                "mann_whitney", "mann_whitney_u", "kruskal_wallis", "point_biserial"):
         return dvs[:1], ivs[:1]
+    if kind == "repeated_anova":
+        return dvs, []
     if kind == "two_way_anova":
         return dvs[:1], ivs[:2]
-    if kind == "mixed_anova":
-        return dvs[:1], ivs[:2] + [plan.grouping_var or "subject"]
     if kind in ("ancova", "manova"):
         return (dvs if kind == "manova" else dvs[:1]) + list(plan.covariates or []), ivs[:1]
     if kind == "known_groups_validity":
         return dvs, [plan.grouping_var] if plan.grouping_var else ivs[:1]
+    if kind in ("wilcoxon", "wilcoxon_signed_rank", "friedman",
+                "pearson_corr", "spearman_corr", "partial_corr"):
+        return dvs, []
+    if kind in _SCALE_METHODS:
+        return _scale_items(plan), []
+    if kind in _CATEGORICAL_METHODS:
+        return ivs, dvs[:1]
     if kind == "hlm":
         return dvs[:1] + ivs, [plan.grouping_var] if plan.grouping_var else []
     if kind == "chi_square_independence":
@@ -1165,18 +1346,85 @@ def _imputation_roles(plan):
 
 
 def _handle_plan_missing(prepared, plan, strategy, numeric_vars):
+    if plan.test_type == "meta_analysis" and strategy == "mean_imputation":
+        # Old plans can request imputation on a table which is already complete.
+        # Protect study estimates and variances, including out-of-range sentinels.
+        effect, se = _study_sources(plan)
+        mc = getattr(plan, "meta_cols", None) or {}
+        names = [effect, se] if se and se in prepared else [
+            effect, mc.get("ci_lower_col"), mc.get("ci_upper_col")]
+        numeric_vars = [name for name in names if name in prepared]
+    if plan.test_type == "mixed_anova":
+        from .mixed_sample import mixed_records
+        try:
+            data, meta = mixed_records(prepared, *_mixed_columns(plan), policy=strategy,
+                                       bounds=getattr(plan, "item_ranges", None))
+        except (ValueError, TypeError) as exc:
+            raise MissingDataError(str(exc)) from exc
+        meta["description_zh"] = (f"原表 {len(prepared)} 条，保留 {len(data)} 条，"
+                                  f"共 {meta['n_subjects']} 名测量完整的被试。")
+        if meta["imputed_cells"]:
+            meta["warnings"] = ["已按各测量时点均值插补，区间未计入插补的不确定性。"]
+        return data, meta
     groups = None
+    if plan.test_type in _RATING_METHODS:
+        numeric_vars = _scale_items(plan)
+        if strategy == "mean_imputation":
+            raise MissingDataError("分类评分不能使用均值插补，请使用完整评分。")
+    if strategy == "listwise" and plan.test_type in _CATEGORICAL_METHODS:
+        numeric_vars = [*plan.dependent_vars, *plan.independent_vars]
     if strategy == "mean_imputation":
         roles = _imputation_roles(plan)
         if roles is not None:
             measures, groups = roles
             numeric_vars = [name for name in numeric_vars if name in measures]
-    return handle_missing(
+        if plan.test_type in ("moderation", "moderated_mediation"):
+            ivs = list(plan.independent_vars or [])
+            pos = 1 if plan.test_type == "moderation" else 2
+            moderator = ivs[pos] if len(ivs) > pos else getattr(plan, "grouping_var", None)
+            if moderator in prepared and prepared[moderator].nunique(dropna=True) == 2:
+                groups = [moderator]
+                numeric_vars = [c for c in numeric_vars if c in plan_columns(plan) and c != moderator]
+    result, meta = handle_missing(
         prepared, numeric_cols=numeric_vars, strategy=strategy,
         item_ranges=getattr(plan, "item_ranges", None),
         selected_columns=plan_columns(plan) if strategy == "listwise" else None,
         group_columns=groups,
+        matrix_imputation=plan.test_type in (
+            'pearson_corr', 'spearman_corr', 'mann_whitney', 'mann_whitney_u', 'kruskal_wallis',
+            'wilcoxon', 'wilcoxon_signed_rank', 'friedman', 'split_half', 'cronbach_alpha',
+        ),
     )
+    if plan.test_type == "meta_analysis" and strategy == "pairwise":
+        meta["description_zh"] = "仅核对所选研究列。每项研究都需要有效的效应量和标准误或区间。"
+    if plan.test_type == "meta_analysis" and strategy == "mean_imputation" and (
+            meta.get("imputed_cells") or meta.get("unfilled_cells")):
+        raise MissingDataError("不能用其他研究的均值填补效应量、标准误或区间，请核对原研究或使用完整研究。")
+    if plan.test_type in ("moderation", "moderated_mediation"):
+        meta["moderator_filtered"] = bool(groups)
+    if plan.test_type in _CATEGORICAL_METHODS and strategy == "listwise":
+        meta["description_zh"] = meta["description_zh"].replace("个数值列", "个模型变量")
+    if strategy == "mean_imputation" and plan.test_type == "hlm":
+        from copy import deepcopy
+        names = list(plan.dependent_vars[:1]) + list(plan.independent_vars)
+        meta["hlm_bounds"] = deepcopy({name: pair for name, pair in (getattr(plan, "item_ranges", None) or {}).items()
+                                        if name in names})
+    if strategy == "mean_imputation" and (plan.test_type in ("icc", "test_retest", "omega", "mcdonald_omega",
+                                                            "mcdonalds_omega", "efa", "exploratory_factor_analysis")
+                                          or plan.test_type in _CATEGORICAL_METHODS | _CMV_METHODS):
+        from copy import deepcopy
+        if plan.test_type in _CATEGORICAL_METHODS:
+            meta["description_zh"] = meta["description_zh"].replace("分组或标识缺失", "结局缺失")
+            bounds_key, columns = "predictor_bounds", plan.independent_vars
+        else:
+            bounds_key, columns = "measurement_bounds", _scale_items(plan)
+        meta[bounds_key] = deepcopy({
+            col: pair for col, pair in (getattr(plan, "item_ranges", None) or {}).items()
+            if col in columns
+        })
+    if plan.test_type in _RATING_METHODS:
+        meta["description_zh"] = f"按所选评分者的完整评分计算，保留 {len(result)} 个评分对象。"
+    return result, meta
 
 
 def run_analysis(df: pd.DataFrame, plan: AnalysisPlan) -> AnalysisResult:
@@ -1197,8 +1445,21 @@ def run_analysis(df: pd.DataFrame, plan: AnalysisPlan) -> AnalysisResult:
         "data_quality": DataQualityReport | None,
     }
     """
+    if plan.test_type in ("repeated_measures_anova", "rm_anova"):
+        from copy import copy
+        plan = copy(plan)
+        plan.test_type = "repeated_anova"
+    if plan.test_type in ("pearson_correlation", "spearman_correlation", "partial_correlation",
+                          "independent_t_test", "paired_t_test", "factorial_anova"):
+        from copy import copy
+        plan = copy(plan)
+        plan.test_type = resolve_method_id(plan.test_type)
     # 确定缺失值处理策略（可从plan传入，默认listwise）
     missing_strategy = getattr(plan, "missing_strategy", "listwise") or "listwise"
+    if plan.test_type in (_LATENT_METHODS | _CATEGORICAL_METHODS | {"criterion_validity"}) and missing_strategy == "pairwise":
+        missing_strategy = "listwise"
+    if plan.test_type in _RATING_METHODS and missing_strategy in ("pairwise", "drop_column"):
+        missing_strategy = "listwise"
     analysis_df = df
 
     output = AnalysisResult({
@@ -1242,12 +1503,19 @@ def run_analysis(df: pd.DataFrame, plan: AnalysisPlan) -> AnalysisResult:
         if numeric_vars is None or prepared is not df:
             numeric_vars = _collect_numeric_vars(prepared, plan)
         analysis_df, missing_meta = _handle_plan_missing(prepared, plan, missing_strategy, numeric_vars)
+        if plan.test_type in ("independent_ttest", "paired_ttest", "one_sample_ttest"):
+            selected = list(plan.dependent_vars[:2 if plan.test_type == "paired_ttest" else 1])
+            if plan.test_type == "independent_ttest":
+                selected.extend(plan.independent_vars[:1])
+            output["t_numeric"] = [col in numeric_vars for col in selected]
+        if plan.test_type in (_LATENT_METHODS | _CATEGORICAL_METHODS | {"criterion_validity"}) and getattr(plan, "missing_strategy", None) == "pairwise":
+            missing_meta.setdefault("warnings", []).append("本模型要求完整个案，已按模型变量列表删除。")
         output["missing_meta"] = missing_meta
         for warning in missing_meta.get("warnings", []):
             output["errors"].append({"severity": "warning", "message": warning})
     except Exception as exc:
         # 预处理失败后直接使用原表，会把哨兵值或未处理的缺失送入检验。
-        reason = str(exc) if isinstance(exc, (MissingDataError, reliability.AlphaInputError)) else "请核对变量类型、缺失处理方式和题项范围。"
+        reason = str(exc) if isinstance(exc, (MissingDataError, reliability.AlphaInputError, logistic_regression.LogisticInputError)) else "请核对变量类型、缺失处理方式和题项范围。"
         message = "缺失值处理失败，已停止本次分析。" + reason
         output["missing_meta"] = {"strategy": missing_strategy, "failed": True, "description_zh": message}
         output["errors"].append({"severity": "error", "message": message})
@@ -1255,6 +1523,14 @@ def run_analysis(df: pd.DataFrame, plan: AnalysisPlan) -> AnalysisResult:
 
     # ====== 查找并执行注册的处理器 ======
     handler = AnalysisRegistry.get(plan.test_type)
+    if handler is None and plan.test_type in ("mann_whitney_u", "wilcoxon_signed_rank"):
+        handler = AnalysisRegistry.get(resolve_method_id(plan.test_type))
+    if handler is None and plan.test_type in ("mcdonalds_omega", "omega"):
+        handler = _run_mcdonald_omega
+    if handler is None and plan.test_type in _LATENT_METHODS:
+        handler = _run_sem if plan.test_type in ("sem", "structural_equation_model") else _run_cfa
+    if handler is None and plan.test_type in ("ri_clpm","cross_lagged","latent_growth"):
+        handler = AnalysisRegistry.get(resolve_method_id(plan.test_type))
     if handler is None:
         output["errors"].append({
             "severity": "warning",
@@ -1264,7 +1540,7 @@ def run_analysis(df: pd.DataFrame, plan: AnalysisPlan) -> AnalysisResult:
     else:
         try:
             handler(analysis_df, plan, output)
-        except (regression.RegressionInputError, nonparametric.NonParamInputError) as e:
+        except (regression.RegressionInputError, nonparametric.NonParamInputError, logistic_regression.LogisticInputError) as e:
             output["errors"].append({"severity": "error", "message": str(e)})
         except Exception as e:
             fe = friendly_explain(e)
@@ -1276,6 +1552,40 @@ def run_analysis(df: pd.DataFrame, plan: AnalysisPlan) -> AnalysisResult:
                 "friendly_action": fe.suggested_action,
                 "technical": fe.technical_detail,
             })
+
+    if plan.test_type in ("ancova", "manova", "moderation", "mediation", "serial_mediation", "moderated_mediation"):
+        result = output.get("result")
+        removed = missing_meta.get("rows_removed", 0)
+        if result is not None and removed:
+            explanation = f"预处理排除 {removed} 条，保留 {len(analysis_df)} 条。"
+            result.missing_warning = explanation + (getattr(result, "missing_warning", "") or "")
+
+    if plan.test_type in ("ancova", "manova") and output.get("result") is not None and missing_meta.get("imputed_cells"):
+        output["result"].missing_warning += "已按各测量列均值插补，常规标准误未计入插补的不确定性。"
+    if plan.test_type == "manova" and missing_strategy == "pairwise" and output.get("result") is not None:
+        missing_meta["description_zh"] = f"多元与逐项检验采用共同的完整观测（N = {output['result'].n_obs}）。"
+    if plan.test_type == "ancova" and missing_strategy == "pairwise" and output.get("result") is not None:
+        missing_meta["description_zh"] = f"协方差分析使用所选列均有效的完整观测（N = {output['result'].n_used}）。"
+    if plan.test_type == "partial_corr" and missing_strategy == "pairwise" and output.get("result") is not None:
+        n_used = output["result"].n_matrix.iat[0, 0]
+        missing_meta["description_zh"] = f"偏相关需要控制其余变量，各对均使用所选列的完整个案（N = {n_used}）。"
+    if (plan.test_type in _SCALE_METHODS and plan.test_type != "cronbach_alpha"
+            and missing_strategy == "pairwise" and output.get("result") is not None):
+        label = "探索性因素分析" if resolve_method_id(plan.test_type) == "efa" else "信度分析"
+        size = output["result"].n_obs if plan.test_type in _CMV_METHODS else output["result"].n_cases
+        if plan.test_type in _CMV_METHODS:
+            label = "共同方法偏差检查"
+        missing_meta["description_zh"] = (
+            f"{label}统一使用所选测量列的完整作答（N = {size}）。"
+        )
+    if resolve_method_id(plan.test_type) in ("clpm","lgcm") and output.get("result") is not None:
+        result = output["result"]
+        if missing_meta.get("rows_removed"):
+            result.warnings.insert(0, f"预处理排除 {missing_meta['rows_removed']} 条，保留 {len(analysis_df)} 条。")
+        if missing_strategy == "pairwise":
+            result.warnings.append("模型估计要求同一批完整个案，实际按全部所选波次和预测变量的完整记录拟合。")
+        if missing_meta.get("imputed_cells"):
+            result.warnings.append("已按所选策略插补，常规标准误未计入插补的不确定性。")
 
     # ====== Phase 1.3: 假设违反路由检查（仅计算建议，不切换检验） ======
     try:
@@ -1318,7 +1628,13 @@ def _test_name(test_type: str) -> str:
 
 
 def _collect_numeric_vars(df: pd.DataFrame, plan: AnalysisPlan) -> list:
-    """收集预处理检查的数值列（当前为整张数据表，而非仅计划变量）。"""
+    """潜变量、分类模型及效标相关按模型变量预处理。"""
+    if plan.test_type == "criterion_validity":
+        return [c for c in _criterion_columns(plan) if c in df]
+    if plan.test_type in _CATEGORICAL_METHODS:
+        return [c for c in plan.independent_vars if c in df and pd.api.types.is_numeric_dtype(df[c])]
+    if plan.test_type in _LATENT_METHODS:
+        return [c for c in _latent_columns(plan) if c in df and pd.api.types.is_numeric_dtype(df[c])]
     return numeric_preprocessing_columns(df)
 
 
@@ -1344,7 +1660,40 @@ def _analysis_settings(plan: AnalysisPlan) -> dict:
              "item_ranges", "factor_structure", "time1_col", "time2_col", "rater_cols",
              "rater1_col", "rater2_col", "icc_type", "kappa_weights", "criterion_col",
              "criterion_kind", "structural_paths")
-    return {name: getattr(plan, name, None) for name in names}
+    settings = {name: getattr(plan, name, None) for name in names}
+    if plan.test_type in ("mediation", "serial_mediation", "moderated_mediation"):
+        for field_name in ("n_bootstrap", "bootstrap_seed", "bootstrap_method"):
+            settings[field_name] = getattr(plan, field_name, None)
+        if plan.test_type == "moderated_mediation":
+            settings["process_model"] = getattr(plan, "process_model", "model7")
+    elif plan.test_type in _CATEGORICAL_METHODS:
+        settings["reference_category"] = getattr(plan,"reference_category",None)
+        settings["category_order"] = getattr(plan,"category_order",[])
+        settings["classification_threshold"] = getattr(plan,"classification_threshold",.5)
+    elif plan.test_type == "kruskal_wallis":
+        settings["mc_method"] = getattr(plan, "mc_method", "holm")
+    elif plan.test_type == "cohens_kappa":
+        settings["category_order"] = list(getattr(plan, "category_order", []) or [])
+    elif plan.test_type in ("mcdonald_omega", "mcdonalds_omega", "omega"):
+        settings["n_bootstrap"] = plan.n_bootstrap
+        settings["bootstrap_seed"] = plan.bootstrap_seed
+    elif plan.test_type in ("sem", "structural_equation_model"):
+        settings["n_bootstrap"] = getattr(plan, "n_bootstrap", 200)
+        settings["bootstrap_seed"] = getattr(plan, "bootstrap_seed", 42)
+    elif plan.test_type == "hlm":
+        settings["centering"] = getattr(plan, "centering", "none")
+        settings["random_slopes"] = list(getattr(plan, "random_slopes", None) or [])
+    elif plan.test_type == "meta_analysis":
+        meta = getattr(plan, "meta_cols", {}) or {}
+        settings["meta_cols"] = {field_name: meta[field_name] for field_name in (
+            "effect_col", "se_col", "ci_lower_col", "ci_upper_col", "input_confidence", "label_col", "effect_type", "model"
+        ) if field_name in meta}
+    elif plan.test_type in ("clpm","lgcm","ri_clpm","cross_lagged","latent_growth"):
+        settings["longitudinal_waves"] = getattr(plan,"longitudinal_waves",[])
+        meta = getattr(plan,"meta_cols",None) or {}
+        settings["random_intercept"] = meta.get("random_intercept",False)
+        settings["time_scores"] = meta.get("time_scores",getattr(plan,"time_scores",None))
+    return settings
 
 
 def _snapshot_prefix(df: pd.DataFrame, plan: AnalysisPlan) -> str:
@@ -1386,12 +1735,17 @@ def chart_frame(df: pd.DataFrame, output: dict) -> pd.DataFrame | None:
     meta = output.get("missing_meta")
     plan = output["plan"]
     strategy = output.get("missing_strategy")
+    expected_strategy = plan.missing_strategy or "listwise"
+    if plan.test_type in _RATING_METHODS and expected_strategy in ("pairwise", "drop_column"):
+        expected_strategy = "listwise"
+    if plan.test_type in (_LATENT_METHODS | _CATEGORICAL_METHODS | {"criterion_validity"}) and expected_strategy == "pairwise":
+        expected_strategy = "listwise"
     if (not isinstance(meta, dict) or strategy != meta.get("strategy")
-            or strategy != (plan.missing_strategy or "listwise") or meta.get("original_n") != len(df)):
+            or strategy != expected_strategy or meta.get("original_n") != len(df)):
         return None
     frame = df
     try:
-        if strategy in ("mean_imputation", "drop_column") or meta.get("rows_removed"):
+        if plan.test_type == "mixed_anova" or strategy in ("mean_imputation", "drop_column") or meta.get("rows_removed"):
             prepared = _prepare_analysis_input(df, plan)
             frame, actual = _handle_plan_missing(prepared, plan, strategy, _collect_numeric_vars(prepared, plan))
             for field in ("rows_removed", "n_missing_group", "removed_col_names", "oob_intercepted",
@@ -1400,12 +1754,32 @@ def chart_frame(df: pd.DataFrame, output: dict) -> pd.DataFrame | None:
                     return None
         if len(frame) != meta.get("n_after"):
             return None
-        if plan.test_type == "cronbach_alpha":
-            frame = reliability.prepare_alpha_input(frame, plan.dependent_vars).dropna(subset=plan.dependent_vars)
-            if len(frame) != getattr(output.get("result"), "n_cases", None):
+        if plan.test_type == "criterion_validity":
+            *items, criterion = _criterion_columns(plan)
+            frame = validity.criterion_pairs(frame, items, criterion)
+            if (len(frame) != getattr(output.get("result"), "n_cases", None)
+                    or list(frame.columns) != output.get("charts_data", {}).get("scatter_cols")):
+                return None
+        if plan.test_type == "mixed_anova" and actual["n_subjects"] != getattr(output.get("result"), "n_subjects", None):
+            return None
+        if plan.test_type in _SCALE_METHODS | _RATING_METHODS:
+            frame = _prepare_analysis_input(frame, plan).dropna(subset=_scale_items(plan))
+            count_field = "n_obs" if plan.test_type in _CMV_METHODS else "n_cases"
+            if len(frame) != getattr(output.get("result"), count_field, None):
                 return None
         # 分别丢弃各列空值会令配对箱线图两侧使用不同的观测。
         # 多元回归散点虽只画两个变量，行范围仍须考虑其他预测变量。
+        if plan.test_type == "manova":
+            frame, _, _ = manova_mod.manova_sample(frame, plan.dependent_vars, plan.independent_vars[0],
+                                                   plan.covariates or [])
+            if len(frame) != getattr(output.get("result"), "n_obs", None):
+                return None
+        if plan.test_type == "ancova":
+            from .ancova import ancova_sample
+            frame, _, _ = ancova_sample(frame, plan.dependent_vars[0], plan.independent_vars[0],
+                                        plan.covariates)
+            if len(frame) != getattr(output.get("result"), "n_used", None):
+                return None
         if plan.test_type in ("linear_regression", "multiple_regression"):
             ivs = list(plan.independent_vars)
             if plan.test_type == "linear_regression":
@@ -1415,7 +1789,7 @@ def chart_frame(df: pd.DataFrame, output: dict) -> pd.DataFrame | None:
             frame = regression.regression_sample(frame, plan.dependent_vars[0], ivs)
             if len(frame) != getattr(output.get("result"), "n_used", None):
                 return None
-        if plan.test_type in ("independent_ttest", "one_way_anova", "welch_anova", "mann_whitney", "kruskal_wallis"):
+        if plan.test_type in ("independent_ttest", "one_way_anova", "welch_anova", "mann_whitney", "mann_whitney_u", "kruskal_wallis"):
             dv, iv = plan.dependent_vars[0], plan.independent_vars[0]
             frame, _, _ = grouped_sample(frame, dv, iv)
             if plan.test_type == "independent_ttest" and len(frame) != getattr(output.get("result"), "n_used", None):
@@ -1427,9 +1801,9 @@ def chart_frame(df: pd.DataFrame, output: dict) -> pd.DataFrame | None:
             frame = frame.dropna()
             if len(frame) != getattr(output.get("result"), "n_used", None):
                 return None
-        if plan.test_type in ("wilcoxon", "friedman"):
+        if plan.test_type in ("wilcoxon", "wilcoxon_signed_rank", "friedman"):
             columns = list(plan.dependent_vars)
-            if plan.test_type == "wilcoxon":
+            if plan.test_type in ("wilcoxon", "wilcoxon_signed_rank"):
                 columns = columns[:2]
             frame = frame[columns].apply(finite_measurement).dropna()
         if plan.test_type in ("paired_ttest", "repeated_anova"):
@@ -1438,10 +1812,11 @@ def chart_frame(df: pd.DataFrame, output: dict) -> pd.DataFrame | None:
                 columns = columns[:2]
             keep = np.ones(len(frame), dtype=bool)
             for name in columns:
-                values = (finite_measurement(frame[name]) if plan.test_type == "paired_ttest"
-                          else pd.to_numeric(frame[name], errors="coerce"))
+                values = finite_measurement(frame[name])
                 keep &= values.notna().to_numpy()
             frame = frame.loc[keep] if not keep.all() else frame
+            if plan.test_type == "repeated_anova" and len(frame) != getattr(output.get("result"), "n_subjects", None):
+                return None
             if plan.test_type == "paired_ttest" and len(frame) != getattr(output.get("result"), "n_used", None):
                 return None
     except (KeyError, ValueError, TypeError, OverflowError):

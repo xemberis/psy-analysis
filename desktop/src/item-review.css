@@ -1,0 +1,80 @@
+.desk-review {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.desk-review summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.desk-review > p {
+  color: var(--muted);
+  margin: 10px 0 14px;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.desk-review fieldset,
+.desk-review label,
+.review-list {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.desk-review fieldset {
+  padding: 0;
+  border: 0;
+  margin: 0;
+}
+
+.desk-review label {
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+
+.desk-review fieldset :is(input, textarea, select) {
+  width: 100%;
+  min-width: 0;
+}
+
+.desk-review fieldset details label {
+  margin: 10px 0;
+}
+
+.desk-review small {
+  color: var(--muted);
+  display: block;
+}
+
+.review-list {
+  max-height: 290px;
+  overflow: auto;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  padding: 12px;
+  border-radius: var(--radius-md);
+}
+
+.review-list > div {
+  padding: 6px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.review-list > div:first-of-type {
+  border-top: 0;
+}
+
+.review-list p {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.desk-review > details {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}

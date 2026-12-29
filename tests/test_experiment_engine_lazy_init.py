@@ -25,6 +25,7 @@
 
 不改 src/、不改 app.py。
 """
+
 from __future__ import annotations
 
 import ast
@@ -44,6 +45,7 @@ GUARD_SOURCE = "if st.session_state.experiment_engine is None:"
 
 
 # ═══════════════ 手桩：SessionStateProxy（照搬真实语义） ═══════════════
+
 
 class _FakeSessionState:
     """最小 Streamlit SessionStateProxy 复刻。
@@ -112,6 +114,18 @@ class _FakeSessionState:
 class _FakeCtx:
     """可 with、可解包的容器桩（sidebar / expander / spinner / columns / tabs）。"""
 
+    def __init__(self, host):
+        self.host = host
+
+    def selectbox(self, *args, **kwargs):
+        return self.host.selectbox(*args, **kwargs)
+
+    def number_input(self, *args, **kwargs):
+        return self.host.number_input(*args, **kwargs)
+
+    def slider(self, *args, **kwargs):
+        return self.host.slider(*args, **kwargs)
+
     def __enter__(self):
         return self
 
@@ -130,27 +144,27 @@ class _FakeST:
     def __init__(self, session_state=None):
         object.__setattr__(self, "session_state", session_state or _FakeSessionState())
         object.__setattr__(self, "calls", [])
-        object.__setattr__(self, "sidebar", _FakeCtx())
+        object.__setattr__(self, "sidebar", _FakeCtx(self))
 
     # ── 容器 ──
     def columns(self, spec, **kwargs):
         n = spec if isinstance(spec, int) else len(spec)
-        return [_FakeCtx() for _ in range(n)]
+        return [_FakeCtx(self) for _ in range(n)]
 
     def tabs(self, labels, **kwargs):
-        return [_FakeCtx() for _ in labels]
+        return [_FakeCtx(self) for _ in labels]
 
     def expander(self, *args, **kwargs):
-        return _FakeCtx()
+        return _FakeCtx(self)
 
     def spinner(self, *args, **kwargs):
-        return _FakeCtx()
+        return _FakeCtx(self)
 
     def container(self, *args, **kwargs):
-        return _FakeCtx()
+        return _FakeCtx(self)
 
     def form(self, *args, **kwargs):
-        return _FakeCtx()
+        return _FakeCtx(self)
 
     # ── 布尔控件：默认 False ──
     def button(self, *args, **kwargs):
@@ -211,12 +225,13 @@ class _FakeST:
 
 # ═══════════════ 夹具 ═══════════════
 
+
 @pytest.fixture()
 def harness(monkeypatch):
     """UI 模块的 st 换成手桩；引擎构造装计数器。返回 (模块, fake_st, built)。"""
     from src.ui import experiment_design_ui
 
-    real_engine_cls = experiment_design_ui.ExperimentDesignEngine   # 打桩前抓住真实类
+    real_engine_cls = experiment_design_ui.ExperimentDesignEngine  # 打桩前抓住真实类
     fake_st = _FakeST()
     built: list = []
 
@@ -250,6 +265,7 @@ def _apply_defaults(state: _FakeSessionState) -> None:
 
 # ═══════════════ 一、必置前提：_defaults 必须有这个键 ═══════════════
 
+
 def test_app_defaults_seeds_experiment_engine_slot():
     """:19 的读点无外层守卫 ⇒ 唯一保险是 app.py 的 _defaults 无条件补种；补种没了就是整页红。"""
     defaults = _app_defaults()
@@ -257,7 +273,9 @@ def test_app_defaults_seeds_experiment_engine_slot():
         f"app.py 的 _defaults 少了 {STATE_KEY}：experiment_design_ui.py:19 的属性式读取"
         "会退化成 AttributeError（键不存在），而该读点没有外层守卫"
     )
-    assert defaults[STATE_KEY] is None, "初值必须是 None（懒初始化的触发值），否则首帧不会建引擎"
+    assert defaults[STATE_KEY] is None, (
+        "初值必须是 None（懒初始化的触发值），否则首帧不会建引擎"
+    )
 
     app_src = APP_PY_PATH.read_text(encoding="utf-8")
     assert "for key, val in _defaults.items():" in app_src and (
@@ -267,10 +285,11 @@ def test_app_defaults_seeds_experiment_engine_slot():
 
 # ═══════════════ 二、三态行为 ═══════════════
 
+
 def test_none_slot_builds_engine_and_writes_back(harness):
     """态①/③（生产首帧）：槽为 None → 建引擎、写回会话、只建一次。"""
     ui, fake_st, built, _real = harness
-    _apply_defaults(fake_st.session_state)          # 复刻 app.py 启动补种
+    _apply_defaults(fake_st.session_state)  # 复刻 app.py 启动补种
     assert fake_st.session_state.experiment_engine is None
 
     ui.render_experiment_design_ui()
@@ -287,8 +306,8 @@ def test_existing_engine_is_reused_by_identity(harness):
     """态②（承重用例）：槽里已有引擎 → 复用**同一对象**，不得每帧重建（会丢引擎内状态）。"""
     ui, fake_st, built, real_engine_cls = harness
     _apply_defaults(fake_st.session_state)
-    seeded = real_engine_cls()                       # 走真实实现，不经计数器
-    seeded.logs.append("sentinel-已在引擎里")         # 引擎内状态（logs）不得被重建冲掉
+    seeded = real_engine_cls()  # 走真实实现，不经计数器
+    seeded.logs.append("sentinel-已在引擎里")  # 引擎内状态（logs）不得被重建冲掉
     seeded.pin_sentinel = "跨帧存活标记"
     fake_st.session_state.experiment_engine = seeded
 
@@ -319,7 +338,7 @@ def test_none_slot_rebuild_is_once_across_frames(harness):
 def test_missing_key_without_seed_raises_attribute_error(harness):
     """态①的反面：键真缺失且未补种 → 按 Streamlit 真实语义抛 AttributeError（读点无外层守卫）。"""
     ui, fake_st, built, _real = harness
-    assert STATE_KEY not in fake_st.session_state          # 空会话，故意不跑 _defaults
+    assert STATE_KEY not in fake_st.session_state  # 空会话，故意不跑 _defaults
 
     with pytest.raises(AttributeError) as ei:
         ui.render_experiment_design_ui()
@@ -332,6 +351,7 @@ def test_missing_key_without_seed_raises_attribute_error(harness):
 
 
 # ═══════════════ 三、判别力自证 + 纯本地 ═══════════════
+
 
 def test_pin_discriminates_per_frame_rebuild_mutant(harness):
     """变异体：把守卫改成「每帧重建」，本套件的复用不变量必须判红（证明钉桩非空转）。"""
@@ -346,12 +366,18 @@ def test_pin_discriminates_per_frame_rebuild_mutant(harness):
     namespace["ExperimentDesignEngine"] = type(
         "MutantEngine", (ui.ExperimentDesignEngine,), {}
     )
-    exec(compile(source.replace(GUARD_SOURCE, "if True:  # 变异：每帧重建"),
-                 "<mutant:per-frame-rebuild>", "exec"), namespace)
+    exec(
+        compile(
+            source.replace(GUARD_SOURCE, "if True:  # 变异：每帧重建"),
+            "<mutant:per-frame-rebuild>",
+            "exec",
+        ),
+        namespace,
+    )
     mutant_render = namespace["render_experiment_design_ui"]
 
     _apply_defaults(fake_st.session_state)
-    seeded = real_engine_cls()                       # 不走计数器，built 只统计变异体建的对象
+    seeded = real_engine_cls()  # 不走计数器，built 只统计变异体建的对象
     fake_st.session_state.experiment_engine = seeded
 
     mutant_render()
@@ -372,7 +398,7 @@ def test_engine_construction_is_local_only(monkeypatch):
         raise AssertionError("ExperimentDesignEngine 构造触网了")
 
     psychopy_was_loaded = "psychopy" in sys.modules
-    sys.modules.pop("psychopy", None)                # 清掉他人可能留下的加载痕迹
+    sys.modules.pop("psychopy", None)  # 清掉他人可能留下的加载痕迹
     monkeypatch.setattr(socket, "socket", _no_network)
 
     eng = ExperimentDesignEngine()

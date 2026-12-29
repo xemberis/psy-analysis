@@ -26,15 +26,13 @@
   下载按钮出现、`data` 是**同一个字节对象**（`is` 护栏）、mime/key/文件名逐项对账，
   以及 :407-409 的缺省文件名分支。
 
-在册缺陷登记（本单只测不改）：真实设计点「📄 生成实验程序文档」**必然失败**——
-`src/output/docx_exporter.py:779` 把 `ethics`、`:807` 把 `notes`（数据类里是 `List[str]`）
-当字符串喂给 `_add_paragraph_with_inline_format` ⇒ TypeError ⇒ UI 走 :400 的 except。
-在册的 `tests/test_experiment_docx_export.py` 全部用 `SimpleNamespace(ethics="字符串")`，
-所以那条路在它面前是绿的、在真实对象前是死的（「静默失明的绿」）。
-本文件以 `xfail(strict=True)` 登记：修好那两行后本例会 XPASS 当场报警。
+实际设计的 ethics、analysis_plan 和 notes 列表现已支持逐项导出。
+成功路径通过 UI 生成下载字节，再用 python-docx 回读研究者、伦理与备注。
+失败路径单独注入生成异常，继续验证没有旧工件时不显示下载入口。
 
 只加测试，不改 src/、不改 app.py。
 """
+
 from __future__ import annotations
 
 import inspect
@@ -73,13 +71,14 @@ DESIGN_KWARGS = dict(
     design_type_hint="被试间",
     ivs=["情绪状态"],
     dvs=["反应时"],
-    n_subjects_hint=0,          # 0 = 走检验力分析 ⇒ power_result 非空（:287 真分支前提）
+    n_subjects_hint=0,  # 0 = 走检验力分析 ⇒ power_result 非空（:287 真分支前提）
     power=0.80,
     effect_size_expected="medium",
 )
 
 
 # ═══════════════ 手桩：带**容器路径**的记录器 ═══════════════
+
 
 class _Widget:
     """一次控件调用：api + 位置参数 + 关键字参数 + 当时所处的容器路径。"""
@@ -150,6 +149,15 @@ class _FakeCtx:
         if self._label:
             self._st._pop()
         return False
+
+    def selectbox(self, *args, **kwargs):
+        return self._st.selectbox(*args, **kwargs)
+
+    def number_input(self, *args, **kwargs):
+        return self._st.number_input(*args, **kwargs)
+
+    def slider(self, *args, **kwargs):
+        return self._st.slider(*args, **kwargs)
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -241,7 +249,9 @@ class _FakeST:
 
     def rerun(self, *args, **kwargs):
         self._record("rerun", args, kwargs)
-        raise AssertionError("design 非空分支里不该出现 st.rerun（:391-413 段没有重跑）")
+        raise AssertionError(
+            "design 非空分支里不该出现 st.rerun（:391-413 段没有重跑）"
+        )
 
     # ── 其余（title/markdown/info/metric/dataframe/...）：记录后 None ──
     def __getattr__(self, name):
@@ -258,7 +268,8 @@ class _FakeST:
     def of(self, api, *path_labels):
         """某 API 的调用；给了 path_labels 就只取**那些容器之内**的调用。"""
         return [
-            w for w in self.widgets
+            w
+            for w in self.widgets
             if w.api == api and all(p in w.path for p in path_labels)
         ]
 
@@ -269,8 +280,18 @@ class _FakeST:
         """某容器体内的全部字符串型首参拼接（展示 + 提示类都算）。"""
         parts = []
         for w in self.widgets:
-            if w.api in ("column", "tab", "expander", "spinner", "sidebar", "button",
-                         "download_button", "checkbox", "columns", "tabs"):
+            if w.api in (
+                "column",
+                "tab",
+                "expander",
+                "spinner",
+                "sidebar",
+                "button",
+                "download_button",
+                "checkbox",
+                "columns",
+                "tabs",
+            ):
                 continue
             if all(p in w.path for p in path_labels):
                 lab = w.label()
@@ -279,11 +300,13 @@ class _FakeST:
         return " \n ".join(parts)
 
     def any_text(self):
-        return " \n ".join(str(w.label()) for w in self.widgets
-                           if isinstance(w.label(), str))
+        return " \n ".join(
+            str(w.label()) for w in self.widgets if isinstance(w.label(), str)
+        )
 
 
 # ═══════════════ 夹具 ═══════════════
+
 
 @pytest.fixture(scope="module")
 def real_design():
@@ -359,17 +382,23 @@ def _run_mutant(fake_st, replacement):
 
     source = inspect.getsource(experiment_design_ui.render_experiment_design_ui)
     old, new = replacement
-    assert source.count(old) == 1, f"变异靶点认不准（命中 {source.count(old)} 处）：{old}"
+    assert source.count(old) == 1, (
+        f"变异靶点认不准（命中 {source.count(old)} 处）：{old}"
+    )
     namespace = dict(vars(experiment_design_ui))
     namespace["st"] = fake_st
-    exec(compile(source.replace(old, new), f"<mutant:{old.strip()[:26]}>", "exec"), namespace)
+    exec(
+        compile(source.replace(old, new), f"<mutant:{old.strip()[:26]}>", "exec"),
+        namespace,
+    )
     namespace["render_experiment_design_ui"]()
 
 
 # ═══════════════ 一、分支边界（对照组） ═══════════════
 
+
 def test_design_none_renders_no_detail_area_at_all(render):
-    """ :225 的守卫：design 为 None ⇒ :226-413 整块不执行（s922-133 只钉到这里为止）。"""
+    """:225 的守卫：design 为 None ⇒ :226-413 整块不执行（s922-133 只钉到这里为止）。"""
     fake_st = render(design=None)
 
     assert fake_st.of("subheader") == [], "design 为 None 却渲染了标题区"
@@ -384,13 +413,23 @@ def test_design_none_renders_no_detail_area_at_all(render):
 
 # ═══════════════ 二、概览与页签（:228-241） ═══════════════
 
-def test_overview_metrics_take_values_from_the_design_object_itself(render, real_design):
+
+def test_overview_metrics_take_values_from_the_design_object_itself(
+    render, real_design
+):
     """四枚 metric 的标签钉住，取值与对象自身字段比对——不写死任何数值。"""
     d = real_design
     fake_st = render(design=d)
 
-    metrics = {w.label(): w for w in fake_st.of("metric", )}
-    assert set(metrics) == {"设计类型", "模板", "样本量", "预计时长"}, f"概览 metric 变了：{list(metrics)}"
+    metrics = {
+        w.label(): w
+        for w in fake_st.of(
+            "metric",
+        )
+    }
+    assert set(metrics) == {"设计类型", "模板", "样本量", "预计时长"}, (
+        f"概览 metric 变了：{list(metrics)}"
+    )
     assert metrics["设计类型"].args[1] == d.design_type_zh
     assert metrics["模板"].args[1] == d.template_name
     expected_n = f"N = {d.n_subjects}" if d.power_solved else "未算出"
@@ -407,7 +446,10 @@ def test_overview_metrics_take_values_from_the_design_object_itself(render, real
 
 # ═══════════════ 三、研究框架页与被试页（:243-285） ═══════════════
 
-def test_research_framework_tab_renders_background_hypotheses_and_vars(render, real_design):
+
+def test_research_framework_tab_renders_background_hypotheses_and_vars(
+    render, real_design
+):
     """det1 体内必须真的有背景、每条假设、IV/DV/控制变量（按容器路径取，不做全局文本匹配）。"""
     d = real_design
     body = render(design=d).body(TAB_FRAME)
@@ -444,6 +486,7 @@ def test_subjects_tab_renders_criteria_and_only_real_group_sizes(render, real_de
 
 # ═══════════════ 四、统计检验力详情（:287-289） ═══════════════
 
+
 def test_power_detail_expander_body_is_the_full_power_report(render, real_design):
     """:287 真 → expander 出现，且**它的体内**就是 format_power_report 全文（不是别处的副本）。
 
@@ -454,7 +497,9 @@ def test_power_detail_expander_body_is_the_full_power_report(render, real_design
     from src.experiment_design import format_power_report
 
     d = real_design
-    assert d.power_result is not None, "夹具退化了：n_subjects_hint=0 应产出 power_result"
+    assert d.power_result is not None, (
+        "夹具退化了：n_subjects_hint=0 应产出 power_result"
+    )
     report = format_power_report(d.power_result)
 
     fake_st = render(design=d)
@@ -481,28 +526,39 @@ def test_power_report_text_also_lives_in_full_report_tab(render, real_design):
     report = format_power_report(d.power_result)
     fake_st = render(design=d)
 
-    assert report in fake_st.body(TAB_REPORT), "完整报告页不再内嵌效力段——本用例的失明面已变化"
-    assert report not in fake_st.body(TAB_FRAME), "效力段跑进了 📖 研究框架页？归属需复核"
+    assert report in fake_st.body(TAB_REPORT), (
+        "完整报告页不再内嵌效力段——本用例的失明面已变化"
+    )
+    assert report not in fake_st.body(TAB_FRAME), (
+        "效力段跑进了 📖 研究框架页？归属需复核"
+    )
 
 
-def test_power_detail_expander_absent_when_power_result_is_none(monkeypatch, real_design):
+def test_power_detail_expander_absent_when_power_result_is_none(
+    monkeypatch, real_design
+):
     """:287 假分支：引擎 :150-154（用户指定样本量）会置 power_result=None ⇒ 详情不出现。"""
     from src.experiment_design import ExperimentDesignEngine
 
     eng = ExperimentDesignEngine()
     d = eng.design_experiment(**{**DESIGN_KWARGS, "n_subjects_hint": 60})
-    assert d.power_result is None, "引擎行为已变（:154 不再置 None），本对照组失效——请复核"
+    assert d.power_result is None, (
+        "引擎行为已变（:154 不再置 None），本对照组失效——请复核"
+    )
     assert d.procedure is not None and d.n_subjects == 60
 
     fake_st = _render_with_engine_slot(monkeypatch, d)
     assert POWER_EXPANDER_LABEL not in fake_st.labels_of("expander"), (
         "power_result 为 None 却渲染了检验力详情 ⇒ :287 守卫失效"
     )
-    assert RANDOM_EXPANDER_LABEL in fake_st.labels_of("expander"), "对照：程序页应仍正常渲染"
+    assert RANDOM_EXPANDER_LABEL in fake_st.labels_of("expander"), (
+        "对照：程序页应仍正常渲染"
+    )
     assert f"N = {d.n_subjects}" in fake_st.body(TAB_SUBJECTS)
 
 
 # ═══════════════ 五、程序页与分析页（:291-350） ═══════════════
+
 
 def test_procedure_tab_renders_materials_timeline_table_and_phases(render, real_design):
     """:292-324：材料 / 设备 / 时间线表（行数 == timeline 长度）/ 各阶段 expander。"""
@@ -522,9 +578,11 @@ def test_procedure_tab_renders_materials_timeline_table_and_phases(render, real_
     for a in d.apparatus:
         assert a in body, f"设备未渲染：{a}"
     for phase in d.procedure.phases:
-        assert (f"阶段{phase['phase']}: {phase['name']}"
-                f"（{phase['duration_min']}分钟）") in fake_st.labels_of(
-            "expander", TAB_PROCEDURE), f"阶段 expander 未渲染：{phase['phase']} {phase['name']}"
+        assert (
+            f"阶段{phase['phase']}: {phase['name']}（{phase['duration_min']}分钟）"
+        ) in fake_st.labels_of("expander", TAB_PROCEDURE), (
+            f"阶段 expander 未渲染：{phase['phase']} {phase['name']}"
+        )
         assert phase["description"] in body, f"阶段说明未渲染：{phase['phase']}"
 
     assert RANDOM_EXPANDER_LABEL in fake_st.labels_of("expander", TAB_PROCEDURE)
@@ -543,11 +601,13 @@ def test_analysis_tab_and_full_report_tab_render_their_sources(render, real_desi
     report = eng.format_design_report()
 
     fake_st = render(design=d)
-    assert d.analysis_plan_detailed in fake_st.body(TAB_ANALYSIS), "📊 分析计划页未渲染详细计划"
-    assert report in fake_st.body(TAB_REPORT), "📄 完整报告页未渲染报告全文"
-    assert any("生成/刷新报告" in str(l) for l in fake_st.labels_of("button", TAB_REPORT)), (
-        ":354 的刷新按钮未出现在 📄 完整报告页内"
+    assert d.analysis_plan_detailed in fake_st.body(TAB_ANALYSIS), (
+        "📊 分析计划页未渲染详细计划"
     )
+    assert report in fake_st.body(TAB_REPORT), "📄 完整报告页未渲染报告全文"
+    assert any(
+        "生成/刷新报告" in str(l) for l in fake_st.labels_of("button", TAB_REPORT)
+    ), ":354 的刷新按钮未出现在 📄 完整报告页内"
 
 
 def test_markdown_download_link_uses_sanitized_title(render, real_design):
@@ -561,8 +621,11 @@ def test_markdown_download_link_uses_sanitized_title(render, real_design):
     report = eng.format_design_report()
 
     fake_st = render(design=real_design)
-    hrefs = [w for w in fake_st.of("markdown", TAB_REPORT)
-             if isinstance(w.label(), str) and "download=" in w.label()]
+    hrefs = [
+        w
+        for w in fake_st.of("markdown", TAB_REPORT)
+        if isinstance(w.label(), str) and "download=" in w.label()
+    ]
     assert len(hrefs) == 1, f"Markdown 导出链接应恰好一条，实际 {len(hrefs)}"
     href = hrefs[0].label()
     assert hrefs[0].kwargs.get("unsafe_allow_html") is True
@@ -571,10 +634,13 @@ def test_markdown_download_link_uses_sanitized_title(render, real_design):
     assert f'download="{title_safe}_实验设计方案.md"' in href
     assert "点击下载 Markdown 文件" in href
     payload = href.split("base64,", 1)[1].split('"', 1)[0]
-    assert base64.b64decode(payload) == report.encode("utf-8"), "data URI 里的正文与报告全文不一致"
+    assert base64.b64decode(payload) == report.encode("utf-8"), (
+        "data URI 里的正文与报告全文不一致"
+    )
 
 
 # ═══════════════ 六、Word 导出区（:366-389） ═══════════════
+
 
 def test_word_export_section_anchors_and_completeness_hint(render, real_design):
     """Word 区标题 / 说明 / 研究者输入框 key 在场；完整度提示走哪支由现场重算决定。"""
@@ -586,21 +652,35 @@ def test_word_export_section_anchors_and_completeness_hint(render, real_design):
     body = fake_st.body(TAB_REPORT)
     assert WORD_HEADING in body, "Word 区标题未渲染"
     captions = " ".join(str(w.label()) for w in fake_st.of("caption", TAB_REPORT))
-    assert ".docx" in captions and "预注册附件" in captions, f"Word 区说明文案变了：{captions}"
+    assert ".docx" in captions and "预注册附件" in captions, (
+        f"Word 区说明文案变了：{captions}"
+    )
 
-    researchers = [w for w in fake_st.of("text_input", TAB_REPORT) if w.kwargs.get("key") == RESEARCHER_KEY]
-    assert len(researchers) == 1, f"研究者姓名框（key={RESEARCHER_KEY}）缺席或重复：{len(researchers)}"
-    assert WORD_BUTTON_LABEL in fake_st.labels_of("button", TAB_REPORT), "生成按钮未出现"
+    researchers = [
+        w
+        for w in fake_st.of("text_input", TAB_REPORT)
+        if w.kwargs.get("key") == RESEARCHER_KEY
+    ]
+    assert len(researchers) == 1, (
+        f"研究者姓名框（key={RESEARCHER_KEY}）缺席或重复：{len(researchers)}"
+    )
+    assert WORD_BUTTON_LABEL in fake_st.labels_of("button", TAB_REPORT), (
+        "生成按钮未出现"
+    )
 
     # 提示文案里的待补项数必须与同一个函数重算的值同源——本用例不新增任何数值结论。
     n_missing = count_protocol_placeholders(d)
     warns = [str(w.label()) for w in fake_st.of("warning", TAB_REPORT)]
     oks = [str(w.label()) for w in fake_st.of("success", TAB_REPORT)]
     if n_missing >= 3:
-        assert any("待补充事项清单" in t for t in warns), f"应出 warning 分支：n_missing={n_missing}"
+        assert any("待补充事项清单" in t for t in warns), (
+            f"应出 warning 分支：n_missing={n_missing}"
+        )
         hint = warns
     else:
-        assert any("文档完整度良好" in t for t in oks), f"应出 success 分支：n_missing={n_missing}"
+        assert any("文档完整度良好" in t for t in oks), (
+            f"应出 success 分支：n_missing={n_missing}"
+        )
         hint = oks
     assert hint and str(n_missing) in hint[0], (
         f"提示文案与 count_protocol_placeholders 重算值不同源：{hint} vs {n_missing}"
@@ -608,6 +688,7 @@ def test_word_export_section_anchors_and_completeness_hint(render, real_design):
 
 
 # ═══════════════ 七、生成 / 下载两个入口（:391-413） ═══════════════
+
 
 def test_download_button_hidden_when_generation_fails(render, real_design, monkeypatch):
     from src.output import docx_exporter
@@ -629,8 +710,14 @@ def test_download_button_hidden_when_generation_fails(render, real_design, monke
 def test_download_button_uses_the_exact_artifact_object(render, real_design):
     """工件在会话里 ⇒ :404 出现，data 必须是**同一个字节对象**（`is` 护栏，防「另拷一份」）。"""
     artifact = b"PK\x03\x04fake-docx-bytes"
-    fake_st = render(design=real_design, extra_state={
-        ARTIFACT_KEY: artifact, FILENAME_KEY: "实验程序文档_测试.docx", ORIGIN_KEY: (real_design, "")})
+    fake_st = render(
+        design=real_design,
+        extra_state={
+            ARTIFACT_KEY: artifact,
+            FILENAME_KEY: "实验程序文档_测试.docx",
+            ORIGIN_KEY: (real_design, ""),
+        },
+    )
 
     btns = fake_st.of("download_button", TAB_REPORT)
     assert len(btns) == 1, f"下载按钮应恰好一枚，实际 {len(btns)}"
@@ -645,8 +732,10 @@ def test_download_button_uses_the_exact_artifact_object(render, real_design):
 
 def test_download_button_falls_back_to_default_filename(render, real_design):
     """:407-409 缺省分支：只有工件、没有文件名键时用「实验程序文档.docx」，且不偷偷写键。"""
-    fake_st = render(design=real_design, extra_state={
-        ARTIFACT_KEY: b"PK\x03\x04x", ORIGIN_KEY: (real_design, "")})
+    fake_st = render(
+        design=real_design,
+        extra_state={ARTIFACT_KEY: b"PK\x03\x04x", ORIGIN_KEY: (real_design, "")},
+    )
 
     btns = fake_st.of("download_button", TAB_REPORT)
     assert len(btns) == 1
@@ -656,15 +745,26 @@ def test_download_button_falls_back_to_default_filename(render, real_design):
     assert FILENAME_KEY not in fake_st.session_state, "缺省分支不该写入文件名键"
 
 
-def test_real_design_can_actually_be_exported_to_docx(real_design):
-    """A design created by the real engine must produce a downloadable Word file."""
-    from src.output.docx_exporter import build_experiment_protocol_docx
+def test_real_design_can_actually_be_exported_to_docx(render, real_design):
+    """真实设计通过生成按钮成为下载工件，并回读其实际段落。"""
+    import io
+    from docx import Document
 
-    docx_bytes = build_experiment_protocol_docx(real_design, researcher="张三")
+    fake_st = render(design=real_design, pressed=(WORD_BUTTON_LABEL,))
+    assert not fake_st.of("error", TAB_REPORT)
+    docx_bytes = fake_st.session_state[ARTIFACT_KEY]
     assert isinstance(docx_bytes, bytes) and docx_bytes[:2] == b"PK"
+    downloads = fake_st.of("download_button", TAB_REPORT)
+    assert len(downloads) == 1 and downloads[0].kwargs["data"] is docx_bytes
+    paragraphs = [p.text for p in Document(io.BytesIO(docx_bytes)).paragraphs]
+    assert real_design.title in paragraphs
+    assert real_design.notes and real_design.ethics
+    for item in real_design.notes + real_design.ethics:
+        assert item.replace("**", "") in "\n".join(paragraphs)
 
 
 # ═══════════════ 八、判别力自证：两种「静默失明的绿」必须被抓住 ═══════════════
+
 
 def test_pin_discriminates_emptied_power_report_mutant(monkeypatch, real_design):
     """变异①：expander 标签仍在、体内换成空串 ⇒ 标签断言会假绿，本套件的**体内**断言判红。"""
@@ -673,9 +773,9 @@ def test_pin_discriminates_emptied_power_report_mutant(monkeypatch, real_design)
     report = format_power_report(real_design.power_result)
 
     fake_st = _render_with_engine_slot(monkeypatch, real_design)
-    assert report in fake_st.body(TAB_SUBJECTS, POWER_EXPANDER_LABEL)     # 真实实现通过
+    assert report in fake_st.body(TAB_SUBJECTS, POWER_EXPANDER_LABEL)  # 真实实现通过
 
-    empty_st = _slot_st(real_design)                                       # 变异体专用新桩
+    empty_st = _slot_st(real_design)  # 变异体专用新桩
     _run_mutant(empty_st, MUTANT_POWER_BODY_EMPTIED)
 
     assert POWER_EXPANDER_LABEL in empty_st.labels_of("expander", TAB_SUBJECTS), (
@@ -686,15 +786,17 @@ def test_pin_discriminates_emptied_power_report_mutant(monkeypatch, real_design)
     )
 
 
-def test_pin_discriminates_regenerated_artifact_download_mutant(monkeypatch, real_design):
+def test_pin_discriminates_regenerated_artifact_download_mutant(
+    monkeypatch, real_design
+):
     """变异②：下载 data 换成「内容相同的另一份字节」⇒ `==` 仍绿，本套件的 `is` 护栏判红。"""
     artifact = b"PK\x03\x04fake-docx-bytes"
 
     state = {ARTIFACT_KEY: artifact, ORIGIN_KEY: (real_design, "")}
     ok_st = _render_with_engine_slot(monkeypatch, real_design, state)
-    assert ok_st.of("download_button")[0].kwargs["data"] is artifact      # 真实实现通过
+    assert ok_st.of("download_button")[0].kwargs["data"] is artifact  # 真实实现通过
 
-    copy_st = _slot_st(real_design, state)                                 # 变异体专用新桩
+    copy_st = _slot_st(real_design, state)  # 变异体专用新桩
     _run_mutant(copy_st, MUTANT_DOWNLOAD_DATA_RECOPIED)
 
     btns = copy_st.of("download_button")

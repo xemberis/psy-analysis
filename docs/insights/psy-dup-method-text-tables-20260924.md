@@ -45,7 +45,7 @@ for i in A.walk(fn):
 
 | # | 表 | 锚点（文件:行，HEAD `cf3eaa4` 快照） | 键数 | 装的是什么 |
 |---|---|---|---|---|
-| T1 | `config/settings.py::TEST_NAMES_ZH` | `config/settings.py:11-65` | 48 | 中文短标签 |
+| T1 | `config/settings.py::TEST_NAMES_ZH` | `config/settings.py` | 55 | 中文短标签。2026-12-27 复核，和 106 个中文翻译键重合 24 个，另有 31 个仅在设置表。其余段落保留 9 月盘点原始读数 |
 | T2 | `src/utils/i18n.py::TRANSLATIONS["zh"]` | `src/utils/i18n.py:14-129` | 106（其中 24 个是方法键） | 中文短标签＋符号 |
 | T3 | `src/utils/i18n.py::TRANSLATIONS["en"]` | `src/utils/i18n.py:130-245` | 106（同上 24） | 英文短标签 |
 | T4 | `app_pages_text._generate_method_description` 的 `descriptions`（en 分支） | `src/ui/app_pages_text.py:168-192` | 12 | 英文长句方法说明 |

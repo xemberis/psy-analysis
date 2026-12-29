@@ -1,331 +1,187 @@
-"""纵向追踪心理统计模型：交叉滞后面板模型（CLPM / RI-CLPM）与潜增长曲线模型（LGCM）。
-
-基于 semopy 实现，配合精确 Bentler SRMR 与非中心卡方 RMSEA 90% CI。
-参考文献：
-- Hamaker, E. L., Kuiper, R. M., & Grasman, R. P. P. P. (2015). Psychological Methods, 20(1), 102–116.
-- Bollen, K. A., & Curran, P. J. (2006). Latent Curve Models: A Structural Equation Perspective.
-"""
-
+"""完整个案的交叉滞后面板模型和线性潜增长曲线模型。"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from importlib.util import find_spec
+from numbers import Real
 from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
-from src.analysis.cfa import compute_rmsea_ci, compute_srmr
+from .cfa import compute_rmsea_ci
+from .group_sample import group_number
+from .growth_stats import linear_growth
+from .panel_spec import growth_spec, growth_syntax, panel_spec
+from .panel_stats import gaussian_panel, panel_syntax
 
-try:
-    import semopy
-    SEMOPY_AVAILABLE = True
-except ImportError:
-    SEMOPY_AVAILABLE = False
+SEMOPY_AVAILABLE = find_spec("semopy") is not None
 
 
 @dataclass
 class LongitudinalResult:
-    """纵向模型（CLPM / RI-CLPM / LGCM）分析结果。"""
-    test_type: str = "clpm"  # "clpm" | "lgcm"
-    subtype: str = "CLPM"    # "CLPM" | "RI-CLPM" | "LGCM"
+    test_type: str = "clpm"
+    subtype: str = "CLPM"
     n_obs: int = 0
     n_waves: int = 0
-    fit_indices: Dict[str, float] = field(default_factory=dict)
+    fit_indices: Dict[str,float] = field(default_factory=dict)
     path_table: pd.DataFrame = field(default_factory=pd.DataFrame)
     growth_params: Optional[pd.DataFrame] = None
     model_syntax: str = ""
     apa_text_zh: str = ""
     warnings: List[str] = field(default_factory=list)
+    confidence_level: float = .95
+    time_scores: List[float] = field(default_factory=list)
+    column_map: Dict[str,str] = field(default_factory=dict)
 
 
-def _extract_fit_dict(model, n_obs: int) -> Dict[str, float]:
-    from scipy import stats as sp_stats
+def _sample(df, spec, confidence):
+    if (isinstance(confidence,bool) or not isinstance(confidence,Real)
+            or not 0 < confidence < 1):
+        raise ValueError("置信水平须在 0 和 1 之间。")
+    for name in spec.columns:
+        if name not in df or not isinstance(df[name],pd.Series):
+            raise ValueError(f"波次列或预测变量缺失或重名，请核对「{name}」。")
+    clean = df[spec.columns].apply(pd.to_numeric,errors="coerce").dropna().astype(float)
+    n = len(clean)
+    if n < 30:
+        raise ValueError(f"完整个案只有 {n} 条，纵向模型至少需要 30 条完整记录。")
+    if not np.isfinite(clean.to_numpy()).all() or (clean.nunique()<2).any():
+        raise ValueError("纵向模型选列存在无穷值或恒定列。")
+    notes = []
+    if n < len(df):
+        notes.append(f"纵向模型另排除 {len(df)-n} 条不完整个案，最终保留 {n} 条。")
+    return clean,notes
 
-    fit: Dict[str, float] = {}
-    try:
-        stats_df = semopy.calc_stats(model)
-        for key in ("chi2", "DoF", "chi2 p-value", "CFI", "TLI", "RMSEA", "AIC", "BIC"):
-            if key in stats_df.columns:
-                val = float(stats_df[key].iloc[0])
-                if np.isfinite(val):
-                    fit[key] = round(val, 4) if key == "chi2 p-value" else round(val, 3)
-    except Exception:
-        # RI-CLPM 将观测题项残差固定为 0 时，semopy 内部基线模型无自由参数会触发 bounds=[] 错误；
-        # 直接基于 model.calc_sigma() 与 model.mx_cov 计算精确 ML 拟合指标。
-        try:
-            sigma, _ = model.calc_sigma()
-            S = np.asarray(model.mx_cov, dtype=float)
-            sigma = np.asarray(sigma, dtype=float)
-            p = S.shape[0]
-            _, ld_s = np.linalg.slogdet(S)
-            _, ld_sig = np.linalg.slogdet(sigma)
-            f_ml = max(0.0, float(ld_sig - ld_s + np.trace(np.linalg.solve(sigma, S)) - p))
-            chi2 = float(n_obs * f_ml)
-            n_free = len(getattr(model, "param_vals", []))
-            dof = max(1, (p * (p + 1) // 2) - n_free)
-            p_val = float(sp_stats.chi2.sf(chi2, dof))
 
-            chi2_null = float(n_obs * max(0.0, float(np.sum(np.log(np.maximum(np.diag(S), 1e-12)))) - ld_s))
-            dof_null = max(1, p * (p - 1) // 2)
-            cfi = float(np.clip(1.0 - max(0.0, chi2 - dof) / max(1e-12, chi2_null - dof_null), 0.0, 1.0))
-            tli = float(((chi2_null / dof_null) - (chi2 / dof)) / max(1e-12, (chi2_null / dof_null) - 1.0))
-            rmsea = float(np.sqrt(max(0.0, chi2 - dof) / max(1.0, dof * (n_obs - 1))))
-            fit.update({
-                "chi2": round(chi2, 3),
-                "DoF": float(dof),
-                "chi2 p-value": round(p_val, 4),
-                "CFI": round(cfi, 3),
-                "TLI": round(float(np.clip(tli, 0.0, 1.05)), 3),
-                "RMSEA": round(rmsea, 3),
-            })
-        except Exception:
-            pass
-
-    if "chi2" in fit and "DoF" in fit and fit["DoF"] > 0:
-        fit["chi2/df"] = round(fit["chi2"] / fit["DoF"], 3)
-        ci_lo, ci_hi = compute_rmsea_ci(fit["chi2"], int(round(fit["DoF"])), n_obs)
-        if np.isfinite(ci_lo) and np.isfinite(ci_hi):
-            fit["RMSEA 90% CI (LB)"] = round(float(ci_lo), 3)
-            fit["RMSEA 90% CI (UB)"] = round(float(ci_hi), 3)
-    srmr = compute_srmr(model)
-    if srmr is not None and np.isfinite(srmr):
-        fit["SRMR"] = round(float(srmr), 3)
+def _fit_values(out, sample, regressors=None):
+    """Conditional likelihood when growth predictors are fixed. RMSEA uses N-1."""
+    n,k = sample.shape
+    df,chi = out["df"],out["chi2"]
+    q = 0 if regressors is None else regressors.shape[1]
+    centered = sample-sample.mean(0)
+    if q:
+        controls = regressors-regressors.mean(0)
+        controls = controls/controls.std(0)
+        centered = centered-controls@np.linalg.lstsq(controls,centered,rcond=None)[0]
+    log_det = 2*np.log(np.diag(np.linalg.cholesky(centered.T@centered/n))).sum()
+    parameters = k*(k+1)//2 + k*(q+1) - df
+    deviance = n*(k*(1+np.log(2*np.pi))+log_det)+chi
+    fit = {"chi2":chi,"DoF":df,"df":df,"SRMR":out["srmr"],
+           "AIC":float(deviance+2*parameters),"BIC":float(deviance+np.log(n)*parameters)}
+    if df<=0 or out.get("boundary",False):
+        return fit
+    p = float(stats.chi2.sf(chi,df))
+    fit.update({"p":p,"chi2 p-value":p,"chi2/df":chi/df,
+                "RMSEA":float(np.sqrt(max(0.,chi-df)/(df*(n-1))))})
+    null, null_df = out["baseline"],out["baseline_df"]
+    if null>null_df and null_df>0:
+        num = max(0.,chi-df)
+        fit["CFI"] = 1-num/max(num,null-null_df)
+        fit["TLI"] = (null/null_df-chi/df)/(null/null_df-1)
+    lo,hi = compute_rmsea_ci(chi,df,n)
+    if np.isfinite([lo,hi]).all() and 0<=lo<=hi and hi>0:
+        fit["RMSEA 90% CI (LB)"] = lo
+        fit["RMSEA 90% CI (UB)"] = hi
     return fit
 
 
-def cross_lagged_panel_model(
-    df: pd.DataFrame,
-    x_waves: List[str],
-    y_waves: List[str],
-    *,
-    random_intercept: bool = False,
-) -> LongitudinalResult:
-    """估计交叉滞后面板模型（CLPM）或随机截距交叉滞后模型（RI-CLPM）。
+def _fit_summary(fit):
+    if fit["df"]==0:
+        return "该模型为饱和模型，自由度为 0，不能用全局拟合优度评价模型。"
+    text = [f"χ²({fit['df']}) = {group_number(fit['chi2'])}"]
+    for key in ("CFI","TLI","RMSEA","SRMR"):
+        if key in fit:
+            text.append(f"{key} = {group_number(fit[key])}")
+    return "，".join(text)+"。"
 
-    参数：
-        df: 宽表数据框
-        x_waves: 变量 X 按时间顺序排列的各波次列名，如 ['X1', 'X2', 'X3']
-        y_waves: 变量 Y 按时间顺序排列的各波次列名，如 ['Y1', 'Y2', 'Y3']
-        random_intercept: False 为经典 CLPM（≥2 波）；True 为 Hamaker (2015) RI-CLPM（≥3 波）
-    """
-    if not SEMOPY_AVAILABLE:
-        raise ImportError("纵向模型需要 semopy，请先安装 semopy。")
-    if len(x_waves) != len(y_waves) or len(x_waves) < 2:
-        raise ValueError("x_waves 与 y_waves 必须等长且至少包含 2 个波次。")
-    if random_intercept and len(x_waves) < 3:
-        raise ValueError("随机截距交叉滞后模型（RI-CLPM）至少需要 3 个测量波次。")
 
-    all_cols = list(x_waves) + list(y_waves)
-    missing = [c for c in all_cols if c not in df.columns]
-    if missing:
-        raise ValueError(f"以下波次列不在数据表中：{', '.join(missing)}")
+def _inference(b, se, confidence):
+    if not np.isfinite([b,se]).all() or se<=0:
+        raise ValueError("模型参数或标准误无效。")
+    width = stats.norm.isf((1-confidence)/2)*se
+    return {"SE":float(se),"p":float(2*stats.norm.sf(abs(b/se))),
+            "CI下限":float(b-width),"CI上限":float(b+width),"置信水平":f"{100*confidence:g}%"}
 
-    clean = df[all_cols].apply(pd.to_numeric, errors="coerce").dropna()
-    n_obs = len(clean)
-    k = len(x_waves)
-    if n_obs < 30:
-        raise ValueError(f"有效完整样本过少（N={n_obs}），纵向模型至少建议 30 个完整追踪被试。")
 
-    warns: List[str] = []
-    if not random_intercept:
-        lines = []
-        for t in range(1, k):
-            lines.append(f"{x_waves[t]} ~ {x_waves[t - 1]} + {y_waves[t - 1]}")
-            lines.append(f"{y_waves[t]} ~ {y_waves[t - 1]} + {x_waves[t - 1]}")
-        for t in range(k):
-            lines.append(f"{x_waves[t]} ~~ {y_waves[t]}")
-        syntax = "\n".join(lines)
-        subtype = "CLPM"
+def cross_lagged_panel_model(df, x_waves, y_waves, *, random_intercept=False, confidence=.95):
+    """相邻两波的双向预测。随机截距模型仅报告个体内的结构路径。"""
+    spec = panel_spec(x_waves,y_waves,random_intercept)
+    clean,notes = _sample(df,spec,confidence)
+    sample = clean.to_numpy()
+    n,k = len(clean),len(spec.x)
+    try:
+        out = gaussian_panel(sample,random_intercept)
+        fit = _fit_values(out,sample)
+    except ImportError as exc:
+        raise ImportError("随机截距交叉滞后模型需要 semopy。") from exc
+    except (ValueError,np.linalg.LinAlgError) as exc:
+        raise ValueError(f"交叉滞后模型不可估计，需复核共线性、收敛和方差边界。{exc}") from exc
+    names = (spec.x,spec.y)
+    rows = []
+    for (j,to,source),(b,se,beta) in sorted(out["paths"].items()):
+        rows.append({"路径":f"{names[source][j-1]} → {names[to][j]}",
+                     "类型":"自回归 (AR)" if source==to else "交叉滞后 (CL)",
+                     "B":b,"β":beta,**_inference(b,se,confidence)})
+    if random_intercept:
+        notes.append("表中仅列个体内的滞后路径，随机截距与固定测量载荷不计入路径数。")
     else:
-        # Hamaker et al. (2015) RI-CLPM
-        lines = [
-            f"RI_X =~ {' + '.join(f'1*{c}' for c in x_waves)}",
-            f"RI_Y =~ {' + '.join(f'1*{c}' for c in y_waves)}",
-            "RI_X ~~ RI_Y",
-        ]
-        for t in range(k):
-            lines.append(f"wX{t + 1} =~ 1*{x_waves[t]}")
-            lines.append(f"wY{t + 1} =~ 1*{y_waves[t]}")
-            lines.append(f"{x_waves[t]} ~~ 0*{x_waves[t]}")
-            lines.append(f"{y_waves[t]} ~~ 0*{y_waves[t]}")
-        # 随机截距与第 1 波个体内状态正交
-        lines.extend([
-            "RI_X ~~ 0*wX1", "RI_X ~~ 0*wY1",
-            "RI_Y ~~ 0*wX1", "RI_Y ~~ 0*wY1",
-            "wX1 ~~ wY1",
-        ])
-        for t in range(1, k):
-            lines.append(f"wX{t + 1} ~ wX{t} + wY{t}")
-            lines.append(f"wY{t + 1} ~ wY{t} + wX{t}")
-            lines.append(f"wX{t + 1} ~~ wY{t + 1}")
-        syntax = "\n".join(lines)
-        subtype = "RI-CLPM"
-
-    model = semopy.Model(syntax)
-    model.fit(clean, obj="MLW")
-    fit_indices = _extract_fit_dict(model, n_obs)
-
-    insp = model.inspect(std_est=True)
-    reg_df = insp[insp["op"] == "~"].copy()
-    path_rows = []
-    for _, r in reg_df.iterrows():
-        lval, rval = str(r["lval"]), str(r["rval"])
-        # 区分自回归与交叉滞后
-        is_ar = (lval[0] == rval[0]) if not random_intercept else (lval[:2] == rval[:2])
-        kind = "自回归 (AR)" if is_ar else "交叉滞后 (CL)"
-        est = float(r["Estimate"])
-        std_v = pd.to_numeric(r.get("Est. Std"), errors="coerce")
-        se_v = pd.to_numeric(r.get("Std. Err"), errors="coerce")
-        p_v = pd.to_numeric(r.get("p-value"), errors="coerce")
-        path_rows.append({
-            "路径": f"{rval} → {lval}",
-            "类型": kind,
-            "B": round(est, 3),
-            "β": round(float(std_v), 3) if pd.notna(std_v) else "-",
-            "SE": round(float(se_v), 3) if pd.notna(se_v) else "-",
-            "p": round(float(p_v), 4) if pd.notna(p_v) else "-",
-        })
-    path_table = pd.DataFrame(path_rows)
-
-    cfi = fit_indices.get("CFI")
-    rmsea = fit_indices.get("RMSEA")
-    srmr = fit_indices.get("SRMR")
-    fit_str = ", ".join(
-        part for part in (
-            f"χ²({int(fit_indices['DoF'])}) = {fit_indices['chi2']:.3f}" if "chi2" in fit_indices and "DoF" in fit_indices else "",
-            f"CFI = {cfi:.3f}" if cfi is not None else "",
-            f"RMSEA = {rmsea:.3f}" if rmsea is not None else "",
-            f"SRMR = {srmr:.3f}" if srmr is not None else "",
-        ) if part
-    )
-    apa_text = (
-        f"采用 {subtype} 对 {k} 个波次纵向数据（N = {n_obs}）检验跨时间双向预测关系。"
-        + (f"模型拟合指标：{fit_str}。" if fit_str else "")
-    )
-    if not random_intercept:
-        warns.append("方法学提示：经典 CLPM 混合了个体内与个体间变异，若拥有 ≥3 波次数据，建议对照拟合 RI-CLPM（Hamaker et al., 2015）。")
-
+        notes.append("经典 CLPM 混合了个体内和个体间的变异，不能直接作个体内因果解释。")
+    subtitle = "RI-CLPM" if random_intercept else "CLPM"
+    mapping = {f"{name}{j+1}":col for j in range(k) for name,col in zip("xy",[spec.x[j],spec.y[j]])}
     return LongitudinalResult(
-        test_type="clpm",
-        subtype=subtype,
-        n_obs=n_obs,
-        n_waves=k,
-        fit_indices=fit_indices,
-        path_table=path_table,
-        model_syntax=syntax,
-        apa_text_zh=apa_text,
-        warnings=warns,
-    )
+        test_type="clpm", subtype=subtitle,n_obs=n,n_waves=k,
+        fit_indices=fit,path_table=pd.DataFrame(rows),model_syntax=panel_syntax(k,random_intercept),
+        column_map=mapping,confidence_level=confidence,warnings=notes,
+        apa_text_zh=f"{subtitle} 检验 {k} 波双向预测关系（N = {n}），路径报告 {100*confidence:g}% 置信区间。"
+                    +_fit_summary(fit))
 
 
-def latent_growth_curve_model(
-    df: pd.DataFrame,
-    waves: List[str],
-    *,
-    time_scores: Optional[List[float]] = None,
-    predictors: Optional[List[str]] = None,
-) -> LongitudinalResult:
-    """估计线性潜增长曲线模型（LGCM：截距因子 I 与斜率因子 S，可选时间不变协变量）。"""
-    if not SEMOPY_AVAILABLE:
-        raise ImportError("潜增长曲线模型需要 semopy，请先安装 semopy。")
-    if not waves or len(waves) < 3:
-        raise ValueError("潜增长曲线模型（LGCM）至少需要 3 个测量波次。")
-
-    t_scores = list(time_scores) if time_scores is not None else [float(i) for i in range(len(waves))]
-    if len(t_scores) != len(waves):
-        raise ValueError("time_scores 长度必须与 waves 一致。")
-
-    pred_cols = [c for c in (predictors or []) if c in df.columns and c not in waves]
-    all_cols = list(waves) + pred_cols
-    missing = [c for c in waves if c not in df.columns]
-    if missing:
-        raise ValueError(f"以下波次列不在数据表中：{', '.join(missing)}")
-
-    clean = df[all_cols].apply(pd.to_numeric, errors="coerce").dropna()
-    n_obs = len(clean)
-    if n_obs < 30:
-        raise ValueError(f"有效完整样本过少（N={n_obs}），LGCM 至少建议 30 个完整追踪被试。")
-
-    lines = [
-        f"I =~ {' + '.join(f'1*{c}' for c in waves)}",
-        f"S =~ {' + '.join(f'{t:g}*{c}' for t, c in zip(t_scores, waves))}",
-        "I ~~ S",
-    ]
-    if pred_cols:
-        rhs = " + ".join(pred_cols)
-        lines.append(f"I ~ {rhs}")
-        lines.append(f"S ~ {rhs}")
-    syntax = "\n".join(lines)
-
-    model = semopy.Model(syntax)
-    model.fit(clean, obj="MLW")
-    fit_indices = _extract_fit_dict(model, n_obs)
-
-    # 通过观测各波次均值与时间负荷做 GLS/OLS 估计潜截距均值与潜斜率均值
-    obs_means = clean[waves].mean().to_numpy(dtype=float)
-    T_mat = np.column_stack([np.ones(len(waves)), np.asarray(t_scores, dtype=float)])
-    mean_i, mean_s = np.linalg.lstsq(T_mat, obs_means, rcond=None)[0]
-
-    # 从 semopy.inspect 提取 I/S 方差与协方差，以及协变量路径
-    insp = model.inspect(std_est=True)
-    var_i = var_s = cov_is = np.nan
-    for _, r in insp[insp["op"] == "~~"].iterrows():
-        lv, rv = str(r["lval"]), str(r["rval"])
-        if lv == "I" and rv == "I":
-            var_i = float(r["Estimate"])
-        elif lv == "S" and rv == "S":
-            var_s = float(r["Estimate"])
-        elif {lv, rv} == {"I", "S"}:
-            cov_is = float(r["Estimate"])
-
-    growth_rows = [
-        {"参数": "初始水平均值 (Mean I)", "估计值": round(float(mean_i), 3), "说明": "T1 时刻平均起点"},
-        {"参数": "线性变化率均值 (Mean S)", "估计值": round(float(mean_s), 3), "说明": "每单位时间的平均变化量"},
-        {"参数": "初始水平方差 (Var I)", "估计值": round(float(var_i), 3) if np.isfinite(var_i) else "-", "说明": "起点个体差异"},
-        {"参数": "变化率方差 (Var S)", "估计值": round(float(var_s), 3) if np.isfinite(var_s) else "-", "说明": "变化速度个体差异"},
-        {"参数": "起点-斜率协方差 (Cov I,S)", "估计值": round(float(cov_is), 3) if np.isfinite(cov_is) else "-", "说明": "起点高低与变化速度关系"},
-    ]
-    growth_df = pd.DataFrame(growth_rows)
-
-    path_rows = []
-    for _, r in insp[insp["op"] == "~"].iterrows():
-        std_v = pd.to_numeric(r.get("Est. Std"), errors="coerce")
-        se_v = pd.to_numeric(r.get("Std. Err"), errors="coerce")
-        p_v = pd.to_numeric(r.get("p-value"), errors="coerce")
-        path_rows.append({
-            "路径": f"{r['rval']} → {r['lval']}",
-            "B": round(float(r["Estimate"]), 3),
-            "β": round(float(std_v), 3) if pd.notna(std_v) else "-",
-            "SE": round(float(se_v), 3) if pd.notna(se_v) else "-",
-            "p": round(float(p_v), 4) if pd.notna(p_v) else "-",
-        })
-    path_table = pd.DataFrame(path_rows) if path_rows else growth_df
-
-    cfi = fit_indices.get("CFI")
-    rmsea = fit_indices.get("RMSEA")
-    srmr = fit_indices.get("SRMR")
-    fit_str = ", ".join(
-        part for part in (
-            f"CFI = {cfi:.3f}" if cfi is not None else "",
-            f"RMSEA = {rmsea:.3f}" if rmsea is not None else "",
-            f"SRMR = {srmr:.3f}" if srmr is not None else "",
-        ) if part
-    )
-    apa_text = (
-        f"线性潜增长曲线模型（LGCM，{len(waves)} 波次，N = {n_obs}）显示，"
-        f"初始水平均值 I = {mean_i:.3f}，线性增长斜率均值 S = {mean_s:.3f}"
-        + (f"（拟合指标：{fit_str}）" if fit_str else "")
-        + "。"
-    )
-
+def latent_growth_curve_model(df, waves, *, time_scores=None, predictors=None, confidence=.95):
+    """同时估计增长均值、协变量效应和方差。截距为在时间零、协变量均值处的水平。"""
+    spec = growth_spec(waves,time_scores,predictors)
+    clean,notes = _sample(df,spec,confidence)
+    y = clean[list(spec.waves)].to_numpy()
+    x = clean[list(spec.predictors)].to_numpy()
+    try:
+        out = linear_growth(y,spec.times,x)
+        fit = _fit_values(out,y,x)
+    except (ValueError,np.linalg.LinAlgError) as exc:
+        raise ValueError(f"潜增长模型无法得到有效估计，需复核时间、共线性和协方差。{exc}") from exc
+    coef,se,H = out["coef"],out["se"],out["latent"]
+    k,n = len(spec.waves),len(clean)
+    if spec.times[0]!=0:
+        notes.append(f"首波在时间 {spec.times[0]:g}。截距为时间 0 的估计，不等于首波观测均值。")
+    if spec.predictors:
+        notes.append("预测变量以样本均值为中心。表中方差与协方差为控制预测变量后的残余个体差异。")
+    if out["boundary"]:
+        notes.append("方差参数到达边界。常规整体拟合检验不适用，固定效应的正态近似区间应谨慎解读。")
+    notes.append("SRMR 按协方差残差计算。拟合优度包含对线性均值轨迹的约束。")
+    rows = []
+    for j,(name,meaning) in enumerate([("截距均值 (Mean I)","时间 0 的平均水平"),
+                                      ("线性变化率均值 (Mean S)","每单位时间的平均变化量")]):
+        rows.append({"参数":name,"估计值":float(coef[0,j]),"说明":meaning,
+                     **_inference(coef[0,j],se[0,j],confidence)})
+    for name,value,meaning in [("截距方差 (Var I)",H[0,0],"水平差异"),
+                               ("斜率方差 (Var S)",H[1,1],"变化速度差异"),
+                               ("截距与斜率协方差 (Cov I,S)",H[0,1],"水平与变化速度的关系")]:
+        rows.append({"参数":name,"估计值":float(value),"说明":meaning})
+    paths = []
+    for j,c in enumerate(spec.predictors):
+        for col,tag in enumerate("IS"):
+            b = coef[j+1,col]
+            variance = out["latent_total"][col,col]
+            std = float(b*x[:,j].std()/np.sqrt(variance)) if variance>0 else None
+            paths.append({"路径":f"{c} → {tag}","B":float(b),"β":std,
+                          **_inference(b,se[j+1,col],confidence)})
+    mapping = {f"z{i+1}":c for i,c in enumerate(spec.waves)}
+    mapping.update({f"c{i+1}":c for i,c in enumerate(spec.predictors)})
     return LongitudinalResult(
-        test_type="lgcm",
-        subtype="LGCM",
-        n_obs=n_obs,
-        n_waves=len(waves),
-        fit_indices=fit_indices,
-        path_table=path_table,
-        growth_params=growth_df,
-        model_syntax=syntax,
-        apa_text_zh=apa_text,
-    )
+        test_type="lgcm",subtype="LGCM",n_obs=n,n_waves=k,fit_indices=fit,
+        path_table=pd.DataFrame(paths),growth_params=pd.DataFrame(rows),
+        model_syntax=growth_syntax(spec),time_scores=list(spec.times),column_map=mapping,
+        confidence_level=confidence,warnings=notes,
+        apa_text_zh=f"线性潜增长曲线模型（LGCM，{k} 波，N = {n}）估计时间 0 的平均水平 "
+                    f"I = {group_number(coef[0,0])}，每单位时间的平均变化 S = {group_number(coef[0,1])}。"
+                    f"固定效应报告 {100*confidence:g}% 置信区间。"+_fit_summary(fit))

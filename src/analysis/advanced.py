@@ -3,6 +3,9 @@ import logging
 import pandas as pd
 import numpy as np
 from scipy import stats
+from .bootstrap_interval import interval, excludes_zero
+from .group_sample import group_number, group_interval
+from .moderation import compute_johnson_neyman as compute_johnson_neyman, fit_moderation
 from dataclasses import dataclass, field
 from typing import Optional, List, Callable
 
@@ -25,104 +28,97 @@ class AdvancedResult:
     conditional_indirect: Optional[pd.DataFrame] = None  # 条件间接效应表
     missing_warning: str = ""
     warning: str = ""
+    confidence_level: float = .95
+    bootstrap_method: str = "bc"
+    bootstrap_seed: int = 42
+    interaction_b: Optional[float] = None
+    interaction_p: Optional[float] = None
+    interaction_ci: Optional[tuple[float, float]] = None
+    r2_change: Optional[float] = None
+    f_change: Optional[float] = None
+    moderator_name: Optional[str] = None
+    mediated_proportion: Optional[float] = None
+    proportion_reason: str = ""
+    mediation_n: Optional[int] = None
+    mediation_columns: tuple = ()
+    moderator_text: bool = False
 
 
-def ancova(
-    df: pd.DataFrame,
-    dv: str,
-    iv: str,
-    covs: List[str],
-) -> AdvancedResult:
-    """
-    协方差分析（ANCOVA）。
-    在控制协变量的影响下，比较分组之间的因变量均值差异。
+@dataclass(kw_only=True)
+class AncovaResult(AdvancedResult):
+    f_statistic: float
+    p_value: float
+    df_between: int
+    df_within: int
+    n_used: int
+    covariate_means: dict
+    descriptive: pd.DataFrame
 
-    参数：
-        dv: 因变量
-        iv: 自变量（分组变量，分类）
-        covs: 协变量列表（连续变量）
-    """
-    import statsmodels.api as sm
-    from statsmodels.formula.api import ols
+    @property
+    def partial_eta2(self):
+        return self.effect_size
 
-    cols = [dv, iv] + covs
-    clean = df[cols].copy()
-    clean[dv] = pd.to_numeric(clean[dv], errors="coerce")
-    for c in covs:
-        clean[c] = pd.to_numeric(clean[c], errors="coerce")
-    clean = clean.dropna()
-    clean[iv] = clean[iv].astype(str)
-
-    cov_str = " + ".join(covs)
-    formula = f"Q('{dv}') ~ C(Q('{iv}')) + {cov_str}"
-
-    model = ols(formula, data=clean).fit()
-    anova_table = sm.stats.anova_lm(model, typ=3)
-
-    rows = []
-    for source in anova_table.index:
-        row_data = anova_table.loc[source]
-        rows.append({
-            "来源": source,
-            "平方和(SS)": round(float(row_data["sum_sq"]), 3),
-            "df": int(row_data["df"]),
-            "均方(MS)": round(float(row_data["sum_sq"] / row_data["df"]), 3) if row_data["df"] > 0 else 0,
-            "F": round(float(row_data["F"]), 3) if not np.isnan(row_data["F"]) else "-",
-            "p": round(float(row_data["PR(>F)"]), 4) if not np.isnan(row_data["PR(>F)"]) else "-",
-        })
-
-    ss_resid = model.ssr
-    ss_iv = 0
-    for source in anova_table.index:
-        if source == f"C(Q('{iv}'))":
-            ss_iv = anova_table.loc[source, "sum_sq"]
-    eta_sq_p = ss_iv / (ss_iv + ss_resid) if (ss_iv + ss_resid) > 0 else 0.0
-
-    # 调整后均值
-    adj_means = _adjusted_means(clean, dv, iv, covs)
-
-    return AdvancedResult(
-        test_type="ancova",
-        model_summary=pd.DataFrame(rows),
-        coef_table=adj_means,
-        effect_size=round(eta_sq_p, 3),
-        effect_size_name="η²p (偏eta²)",
-    )
+    @property
+    def adjusted_means(self):
+        return self.coef_table
 
 
-def _adjusted_means(clean, dv, iv, covs):
-    """计算调整后均值"""
-    import statsmodels.api as sm
+def ancova(df: pd.DataFrame, dv: str, iv: str, covs: List[str], *, confidence=.95) -> AncovaResult:
+    """One-factor ANCOVA with slopes shared across all observed groups."""
+    from .ancova import fit_ancova
 
-    groups = clean[iv].unique()
-    rows = []
-    for g in groups:
-        g_data = clean[clean[iv] == g]
-        X = sm.add_constant(g_data[covs])
-        y = g_data[dv]
-        try:
-            model = sm.OLS(y, X).fit()
-            X_mean = sm.add_constant(pd.DataFrame([clean[covs].mean()], columns=covs))
-            adj_mean = model.predict(X_mean).iloc[0]
-        except Exception as exc:
-            logger.debug("OLS 调整均值失败，回退组均值: %s", exc)
-            adj_mean = g_data[dv].mean()
-
-        rows.append({
-            "组别": str(g),
-            "N": len(g_data),
-            "原始均值": round(g_data[dv].mean(), 2),
-            "调整后均值": round(adj_mean, 2),
-        })
-    return pd.DataFrame(rows)
+    return AncovaResult(test_type="ancova", **fit_ancova(df, dv, iv, covs, confidence))
 
 
 # ===========================================================================
-# 中介效应分析（Bootstrap法，仅用偏差校正Bootstrap CI判断）
+# 中介效应分析（对每条路径及总效应分别估计 Bootstrap 区间）
 # ===========================================================================
 
 class MediationInputError(ValueError):
     """中介计算无法完成，消息可直接显示给操作人。"""
+
+
+def _bootstrap_options(n_bootstrap, seed, confidence, method):
+    if isinstance(n_bootstrap, bool) or not isinstance(n_bootstrap, (int, np.integer)) or n_bootstrap < 2:
+        raise MediationInputError("Bootstrap 次数须为至少 2 的整数。")
+    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)) or seed < 0:
+        raise MediationInputError("随机种子须为非负整数。")
+    if not isinstance(confidence, (float, np.floating)) or not 0 < confidence < 1:
+        raise MediationInputError("置信水平须在 0 和 1 之间。")
+    if method not in ("bc", "percentile"):
+        raise MediationInputError("请选择偏差校正法或百分位法。")
+    return f"{100*confidence:g}%", "偏差校正" if method == "bc" else "百分位"
+
+
+def _interval_details(frame, level, label, valid, attempted):
+    frame["Bootstrap n"] = valid
+    frame["尝试次数"] = attempted
+    frame["置信水平"] = level
+    frame["区间方法"] = label
+
+
+def _resampling_note(valid, attempts, confidence):
+    if valid < 2:
+        raise MediationInputError("有效重抽样不足两次，无法估计区间。")
+    note = f"已排除 {attempts-valid} 次无效重抽样。" if valid < attempts else ""
+    if valid * (1-confidence) / 2 < 5 - 1e-12:
+        note += "当前每侧名义尾部预期不足 5 次重抽样，区间端点可能不稳定。"
+    return note
+
+
+def _check_path_design(design):
+    matrix = np.asarray(design, dtype=float)
+    if (not np.isfinite(matrix).all() or matrix.shape[0] <= matrix.shape[1]
+            or np.linalg.matrix_rank(matrix) < matrix.shape[1]):
+        raise MediationInputError("路径回归缺少残差自由度或存在完全共线性。")
+
+
+def _identified_ols(design, outcome):
+    """A minimum-norm solution cannot identify separate paths in a singular draw."""
+    coefficients, _, rank, _ = np.linalg.lstsq(design, outcome, rcond=None)
+    if rank < design.shape[1]:
+        raise np.linalg.LinAlgError("重抽样中的预测变量完全共线。")
+    return coefficients
 
 
 def _bootstrap_paths(values, n_bootstrap, seed, progress_callback):
@@ -152,7 +148,10 @@ def _bootstrap_paths(values, n_bootstrap, seed, progress_callback):
                     sm.OLS(sample[:, j], design[:, :2], hasconst=True).fit().params[1]
                     for j in range(1, width - 1)
                 ]
-                coefficients = sm.OLS(sample[:, -1], design, hasconst=True).fit().params[2:]
+                joint = sm.OLS(sample[:, -1], design, hasconst=True).fit()
+                if joint.model.rank < design.shape[1]:
+                    continue
+                coefficients = joint.params[2:]
                 effects = np.multiply(a, coefficients)
                 if np.isfinite(effects).all() and np.isfinite(sum(effects)):
                     samples.append(effects)
@@ -175,11 +174,12 @@ def mediation_analysis(
     seed: int = 42,
     progress_callback: Optional[Callable] = None,
     covariates: Optional[List[str]] = None,
+    *, confidence: float = .95, method: str = "bc",
 ) -> AdvancedResult:
     """
     中介效应分析（Bias-Corrected Bootstrap）。
 
-    仅用Bootstrap直接检验间接效应a*b的95%偏差校正置信区间，
+    用 Bootstrap 估计间接效应 a*b 的双侧区间，默认 95% 偏差校正法，
     不再报告Baron & Kenny逐步法或Sobel Z检验。
 
     参数：
@@ -192,6 +192,7 @@ def mediation_analysis(
     """
     import statsmodels.api as sm
 
+    level, label = _bootstrap_options(n_bootstrap, seed, confidence, method)
     # 标准化 m 为列表
     if isinstance(m, str):
         mediators = [m]
@@ -204,8 +205,6 @@ def mediation_analysis(
         raise MediationInputError("中介分析需要分别指定不同的自变量、中介变量和因变量。")
     if any(c not in df.columns or not isinstance(df[c], pd.Series) for c in all_vars):
         raise MediationInputError("中介分析所选列缺失或列名重复。请核对当前数据和变量。")
-    if isinstance(n_bootstrap, bool) or not isinstance(n_bootstrap, (int, np.integer)) or n_bootstrap < 1:
-        raise MediationInputError("Bootstrap 次数需为正整数。")
     clean = df[all_vars].apply(pd.to_numeric, errors="coerce").astype(float)
 
     n_before = len(clean)
@@ -251,6 +250,7 @@ def mediation_analysis(
 
     # 完整模型: Y ~ X + M_1 + ... + M_k (+ covariates)
     X_b = sm.add_constant(z_clean[[x] + mediators + cov_list])
+    _check_path_design(X_b)
     model_b = sm.OLS(z_clean[y], X_b).fit()
 
     path_b = {}
@@ -278,41 +278,17 @@ def mediation_analysis(
     boot_indirect_per_med = dict(zip(mediators, paths.T))
     boot_indirect = sum(paths.T)
     n_valid = len(paths)
-    if n_valid < n_bootstrap:
-        missing_warning += (
-            f" Bootstrap 尝试 {n_bootstrap} 次，排除 {n_bootstrap - n_valid} 次无效重采样。"
-            f"区间基于 {n_valid} 次有效结果，请核对数据。"
-        )
-
-    # 偏差校正 95% CI
-    def bc_ci(boot_array, point_est):
-        """Bias-corrected percentile CI"""
-        boot_sorted = np.sort(boot_array)
-        # 偏差校正因子 z0
-        p_less = np.mean(boot_array < point_est)
-        z0 = stats.norm.ppf(max(0.001, min(0.999, p_less)))
-        # 校正后的百分位
-        z_alpha_2 = stats.norm.ppf(0.025)
-        p_lower = stats.norm.cdf(2 * z0 + z_alpha_2)
-        p_upper = stats.norm.cdf(2 * z0 - z_alpha_2)
-        idx_lower = int(np.clip(p_lower * len(boot_sorted), 0, len(boot_sorted) - 1))
-        idx_upper = int(np.clip(p_upper * len(boot_sorted), 0, len(boot_sorted) - 1))
-        return boot_sorted[idx_lower], boot_sorted[idx_upper], z0
-
-    total_ci_low, total_ci_high, _ = bc_ci(boot_indirect, total_indirect)
-    intervals = {med: bc_ci(boot_indirect_per_med[med], indirect_effects[med])[:2] for med in mediators}
-
-    def bound(value):
-        # 非零端点接近零时保留有效位，避免表格显成 0 而判断基于非零值。
-        rounded = round(float(value), 3)
-        return float(f"{value:.3g}") if rounded == 0 and value else rounded
+    missing_warning += _resampling_note(n_valid, n_bootstrap, confidence)
+    total_ci_low, total_ci_high = interval(boot_indirect, total_indirect, confidence, method)
+    intervals = {med: interval(boot_indirect_per_med[med], indirect_effects[med], confidence, method)
+                 for med in mediators}
 
     # 构建系数表（标准化 β）
     coef_rows = []
     # 总效应
     coef_rows.append({
         "路径": "c (总效应 X→Y)",
-        "β": round(c_total, 3),
+        "β": float(c_total),
         "SE": round(float(model_c.bse[x]), 3),
         "t": round(float(model_c.tvalues[x]), 3),
         "p": round(float(model_c.pvalues[x]), 4),
@@ -320,7 +296,7 @@ def mediation_analysis(
     # 直接效应
     coef_rows.append({
         "路径": "c' (直接效应 X→Y)",
-        "β": round(direct_effect, 3),
+        "β": float(direct_effect),
         "SE": round(float(model_b.bse[x]), 3),
         "t": round(float(model_b.tvalues[x]), 3),
         "p": round(float(model_b.pvalues[x]), 4),
@@ -348,21 +324,21 @@ def mediation_analysis(
         ci_l, ci_h = intervals[med]
         coef_rows.append({
             "路径": f"间接效应 (X→{med}→Y)",
-            "β": round(ie_val, 3),
+            "β": float(ie_val),
             "SE": "-",
             "t": "-",
             "p": "-",
-            "CI95": f"[{bound(ci_l)}, {bound(ci_h)}]",
+            f"CI{level[:-1]}": group_interval(ci_l, ci_h),
         })
 
     if len(mediators) > 1:
         coef_rows.append({
             "路径": "总间接效应 (Σ a*b)",
-            "β": round(total_indirect, 3),
+            "β": float(total_indirect),
             "SE": "-",
             "t": "-",
             "p": "-",
-            "CI95": f"[{bound(total_ci_low)}, {bound(total_ci_high)}]",
+            f"CI{level[:-1]}": group_interval(total_ci_low, total_ci_high),
         })
 
     # Bootstrap CI 表
@@ -370,12 +346,12 @@ def mediation_analysis(
     for med in mediators:
         ie_val = indirect_effects[med]
         ci_l, ci_h = intervals[med]
-        sig = "✅ 显著" if ci_l * ci_h > 0 else "⚠ 不显著"
+        sig = "✅ 显著" if excludes_zero(ci_l, ci_h) else "⚠ 不显著"
         ci_rows.append({
             "效应": f"X→{med}→Y",
-            "β": round(ie_val, 3),
-            "CI下限": bound(ci_l),
-            "CI上限": bound(ci_h),
+            "β": float(ie_val),
+            "CI下限": ci_l,
+            "CI上限": ci_h,
             "Bootstrap n": n_valid,
             "尝试次数": n_bootstrap,
             "判断": sig,
@@ -384,38 +360,48 @@ def mediation_analysis(
     if len(mediators) > 1:
         ci_rows.append({
             "效应": "总间接效应",
-            "β": round(total_indirect, 3),
-            "CI下限": bound(total_ci_low),
-            "CI上限": bound(total_ci_high),
+            "β": float(total_indirect),
+            "CI下限": total_ci_low,
+            "CI上限": total_ci_high,
             "Bootstrap n": n_valid,
             "尝试次数": n_bootstrap,
-            "判断": "✅ 显著" if total_ci_low * total_ci_high > 0 else "⚠ 不显著",
+            "判断": "✅ 显著" if excludes_zero(total_ci_low, total_ci_high) else "⚠ 不显著",
         })
     bootstrap_ci = pd.DataFrame(ci_rows)
+    _interval_details(bootstrap_ci, level, label, n_valid, n_bootstrap)
 
     # 模型拟合摘要
-    effect_proportion = total_indirect / c_total if c_total != 0 else 0.0
+    from .mediation_share import mediation_share, share_note
+    effect_proportion, reason = mediation_share(
+        total_indirect, c_total, direct=direct_effect,
+        paths=list(indirect_effects.values()), standardized=True,
+    )
+    share_display = "不适用" if effect_proportion is None else f"{effect_proportion:.1%}"
+    if reason:
+        share_display += "。" + share_note(reason)
     model_summary = pd.DataFrame([
         {"指标": "R²_Y~X+M", "值": round(model_b.rsquared, 3)},
-        {"指标": "总效应 (c)", "值": round(c_total, 3)},
-        {"指标": "直接效应 (c')", "值": round(direct_effect, 3)},
-        {"指标": "总间接效应", "值": round(total_indirect, 3)},
-        {"指标": "中介效应占比", "值": f"{round(effect_proportion * 100, 1)}%"},
-        {"指标": "Bootstrap", "值": f"有效 {n_valid} / 尝试 {n_bootstrap} 次（偏差校正）"},
+        {"指标": "总效应 (c)", "值": float(c_total)},
+        {"指标": "直接效应 (c')", "值": float(direct_effect)},
+        {"指标": "总间接效应", "值": float(total_indirect)},
+        {"指标": "中介效应占比", "值": share_display},
+        {"指标": "Bootstrap", "值": f"有效 {n_valid} / 尝试 {n_bootstrap} 次（{level} {label}法）"},
     ])
 
     # 判断
-    if total_ci_low * total_ci_high > 0:
-        warning = "✅ Bootstrap偏差校正CI不包含0，中介效应显著。"
+    if excludes_zero(total_ci_low, total_ci_high):
+        warning = f"✅ {level} Bootstrap {label}区间不包含0，中介效应显著。"
     else:
-        warning = "⚠ Bootstrap偏差校正CI包含0，中介效应不显著。"
+        warning = f"⚠ {level} Bootstrap {label}区间包含0，中介效应不显著。"
 
     return AdvancedResult(
-        test_type="mediation",
+        test_type="mediation", confidence_level=confidence, bootstrap_method=method, bootstrap_seed=seed,
+        mediation_n=n, mediation_columns=tuple(all_vars),
         model_summary=model_summary,
         coef_table=pd.DataFrame(coef_rows),
-        effect_size=round(effect_proportion, 3),
-        effect_size_name="中介效应占比",
+        effect_size=float(total_indirect) if effect_proportion is None else effect_proportion,
+        effect_size_name="总间接效应" if effect_proportion is None else "中介效应占比",
+        mediated_proportion=effect_proportion, proportion_reason=reason,
         bootstrap_ci=bootstrap_ci,
         missing_warning=missing_warning,
         warning=warning,
@@ -427,214 +413,11 @@ def mediation_analysis(
 # ===========================================================================
 
 def moderation_analysis(
-    df: pd.DataFrame,
-    x: str,
-    m: str,
-    y: str,
-    covariates: Optional[List[str]] = None,
+    df: pd.DataFrame, x: str, m: str, y: str, covariates: Optional[List[str]] = None,
+    *, confidence: float = .95,
 ) -> AdvancedResult:
-    """
-    调节效应分析（交互项检验 + 简单斜率分析 + Johnson-Neyman 显著域解析）。
-
-    参数：
-        x: 自变量
-        m: 调节变量（支持连续变量或二分类变量）
-        y: 因变量
-        covariates: 可选控制变量列表
-    """
-    import statsmodels.api as sm
-
-    cov_list = [c for c in (covariates or []) if c and c not in (x, m, y) and c in df.columns]
-    cols = [x, m, y] + cov_list
-    clean = df[cols].copy()
-    # 若调节变量为二分类文本（如 "男"/"女"），自动编码为 0/1
-    if not pd.api.types.is_numeric_dtype(clean[m]):
-        uniq = sorted(clean[m].dropna().astype(str).unique().tolist())
-        if len(uniq) == 2:
-            clean[m] = clean[m].astype(str).map({uniq[0]: 0.0, uniq[1]: 1.0})
-    for c in cols:
-        clean[c] = pd.to_numeric(clean[c], errors="coerce")
-    clean = clean.dropna()
-
-    x_mean = clean[x].mean()
-    m_mean = clean[m].mean()
-    clean["X_c"] = clean[x] - x_mean
-    clean["M_c"] = clean[m] - m_mean
-    clean["XM"] = clean["X_c"] * clean["M_c"]
-
-    pred_cols = ["X_c", "M_c", "XM"] + cov_list
-    X_mat = sm.add_constant(clean[pred_cols])
-    model = sm.OLS(clean[y], X_mat).fit()
-
-    coef_rows = [
-        {"变量": "截距", "B": round(float(model.params["const"]), 3),
-         "SE": round(float(model.bse["const"]), 3),
-         "t": round(float(model.tvalues["const"]), 3),
-         "p": round(float(model.pvalues["const"]), 4)},
-        {"变量": f"{x} (中心化)", "B": round(float(model.params["X_c"]), 3),
-         "SE": round(float(model.bse["X_c"]), 3),
-         "t": round(float(model.tvalues["X_c"]), 3),
-         "p": round(float(model.pvalues["X_c"]), 4)},
-        {"变量": f"{m} (中心化)", "B": round(float(model.params["M_c"]), 3),
-         "SE": round(float(model.bse["M_c"]), 3),
-         "t": round(float(model.tvalues["M_c"]), 3),
-         "p": round(float(model.pvalues["M_c"]), 4)},
-        {"变量": f"{x} × {m}", "B": round(float(model.params["XM"]), 3),
-         "SE": round(float(model.bse["XM"]), 3),
-         "t": round(float(model.tvalues["XM"]), 3),
-         "p": round(float(model.pvalues["XM"]), 4)},
-    ]
-    for cov in cov_list:
-        coef_rows.append({
-            "变量": f"{cov} (控制变量)",
-            "B": round(float(model.params[cov]), 3),
-            "SE": round(float(model.bse[cov]), 3),
-            "t": round(float(model.tvalues[cov]), 3),
-            "p": round(float(model.pvalues[cov]), 4),
-        })
-    coef_table = pd.DataFrame(coef_rows)
-
-    simple_slopes = _simple_slopes(clean, x, m, y, x_mean, m_mean, cov_list=cov_list)
-    jn_result = compute_johnson_neyman(model, clean[m], m_mean=float(m_mean), alpha=0.05)
-
-    interact_p = float(model.pvalues["XM"])
-    # Cohen's f² for the interaction term
-    X_no_interact = sm.add_constant(clean[["X_c", "M_c"] + cov_list])
-    model_no_interact = sm.OLS(clean[y], X_no_interact).fit()
-    f2_interact = (model.rsquared - model_no_interact.rsquared) / (1 - model.rsquared) if model.rsquared < 1 else 0.0
-
-    warning = ""
-    if interact_p < 0.05:
-        warning = f"✅ 交互项显著（p={interact_p:.4f}），{m}对{x}→{y}的路径存在调节效应。Cohen's f²={f2_interact:.3f}（交互效应量：0.02小/0.15中/0.35大）。"
-    else:
-        warning = f"⚠ 交互项不显著（p={interact_p:.4f}），调节效应不成立。"
-
-    model_summary = pd.DataFrame([
-        {"指标": "R²", "值": round(model.rsquared, 3)},
-        {"指标": "调整R²", "值": round(model.rsquared_adj, 3)},
-        {"指标": "F", "值": round(float(model.fvalue), 3)},
-        {"指标": "p", "值": round(float(model.f_pvalue), 4)},
-        {"指标": "Cohen's f² (交互项)", "值": round(f2_interact, 3)},
-    ])
-
-    return AdvancedResult(
-        test_type="moderation",
-        model_summary=model_summary,
-        coef_table=coef_table,
-        effect_size=round(model.rsquared, 3),
-        effect_size_name="R²",
-        simple_slopes=simple_slopes,
-        jn_result=jn_result,
-        warning=warning,
-    )
-
-
-def _simple_slopes(clean, x_name, m_name, y_name, x_mean, m_mean, cov_list=None):
-    """简单斜率分析：在调节变量的低(-1SD)、均值和高(+1SD)水平上检验X→Y的简单斜率"""
-    import statsmodels.api as sm
-
-    cov_list = list(cov_list or [])
-    m_sd = clean["M_c"].std()
-    levels = {
-        "低 (-1SD)": -m_sd,
-        "均值": 0,
-        "高 (+1SD)": m_sd,
-    }
-
-    rows = []
-    df_resid = max(1, len(clean) - 4 - len(cov_list))
-    for label, m_level in levels.items():
-        clean_temp = clean.copy()
-        clean_temp["M_shifted"] = clean_temp["M_c"] - m_level
-        clean_temp["XM_shifted"] = clean_temp["X_c"] * clean_temp["M_shifted"]
-        X_s = sm.add_constant(clean_temp[["X_c", "M_shifted", "XM_shifted"] + cov_list])
-        model_s = sm.OLS(clean_temp[y_name], X_s).fit()
-
-        b_x = float(model_s.params["X_c"])
-        se_x = float(model_s.bse["X_c"])
-        t_x = b_x / se_x if se_x > 0 else 0
-        p_x = 2 * stats.t.sf(abs(t_x), df_resid)
-
-        rows.append({
-            f"{m_name}的水平": label,
-            f"{m_name}实际值": round(m_mean + m_level, 2),
-            "简单斜率": round(b_x, 3),
-            "SE": round(se_x, 3),
-            "t": round(t_x, 3),
-            "p": round(p_x, 4),
-        })
-
-    return pd.DataFrame(rows)
-
-
-def compute_johnson_neyman(
-    ols_model,
-    m_series: pd.Series,
-    *,
-    m_mean: float,
-    alpha: float = 0.05,
-    n_grid: int = 41,
-) -> dict:
-    """精确求解调节效应 Johnson-Neyman 显著域（中心化参数空间转回原尺度）。"""
-    b1 = float(ols_model.params["X_c"])
-    b3 = float(ols_model.params["XM"])
-    cov = ols_model.cov_params()
-    v11 = float(cov.loc["X_c", "X_c"])
-    v33 = float(cov.loc["XM", "XM"])
-    v13 = float(cov.loc["X_c", "XM"])
-    df_resid = max(1, int(ols_model.df_resid))
-    t_crit = float(stats.t.ppf(1.0 - alpha / 2.0, df_resid))
-    t2 = t_crit ** 2
-
-    # 解 (b1 + b3*w)^2 = t^2 * (v11 + 2*v13*w + v33*w^2)
-    a_coef = b3 ** 2 - t2 * v33
-    b_coef = 2.0 * (b1 * b3 - t2 * v13)
-    c_coef = b1 ** 2 - t2 * v11
-
-    roots_orig: List[float] = []
-    if abs(a_coef) > 1e-12:
-        disc = b_coef ** 2 - 4.0 * a_coef * c_coef
-        if disc >= 0.0:
-            sq = float(np.sqrt(disc))
-            for r_c in sorted([(-b_coef - sq) / (2.0 * a_coef), (-b_coef + sq) / (2.0 * a_coef)]):
-                roots_orig.append(round(float(r_c + m_mean), 4))
-    elif abs(b_coef) > 1e-12:
-        roots_orig.append(round(float(-c_coef / b_coef + m_mean), 4))
-
-    m_min, m_max = float(m_series.min()), float(m_series.max())
-    in_range_roots = [r for r in roots_orig if m_min <= r <= m_max]
-
-    grid_orig = np.linspace(m_min, m_max, n_grid)
-    grid_rows = []
-    for w_orig in grid_orig:
-        w_c = float(w_orig - m_mean)
-        slope = b1 + b3 * w_c
-        se = float(np.sqrt(max(0.0, v11 + 2.0 * v13 * w_c + v33 * (w_c ** 2))))
-        ci_lo = slope - t_crit * se
-        ci_hi = slope + t_crit * se
-        grid_rows.append({
-            "W": round(float(w_orig), 4),
-            "slope": round(float(slope), 4),
-            "se": round(se, 4),
-            "ci_lower": round(float(ci_lo), 4),
-            "ci_upper": round(float(ci_hi), 4),
-            "significant": bool(ci_lo * ci_hi > 0),
-        })
-
-    # 样本中落入显著区的比例
-    w_c_obs = m_series.to_numpy(dtype=float) - m_mean
-    slopes_obs = b1 + b3 * w_c_obs
-    se_obs = np.sqrt(np.maximum(0.0, v11 + 2.0 * v13 * w_c_obs + v33 * (w_c_obs ** 2)))
-    sig_obs = np.abs(slopes_obs) > (t_crit * se_obs)
-    pct_sig = round(float(np.mean(sig_obs) * 100.0), 1) if len(sig_obs) else 0.0
-
-    return {
-        "bounds_in_range": in_range_roots,
-        "all_roots": roots_orig,
-        "m_range": (round(m_min, 4), round(m_max, 4)),
-        "pct_significant": pct_sig,
-        "jn_table": pd.DataFrame(grid_rows),
-    }
+    """调节效应分析。二分类变量给出两组斜率，连续变量另给出逐点显著域。"""
+    return AdvancedResult(test_type="moderation", **fit_moderation(df, x, m, y, covariates, confidence))
 
 
 def _bootstrap_paths_with_covs(values, n_med, n_cov, n_bootstrap, seed, progress_callback):
@@ -656,15 +439,15 @@ def _bootstrap_paths_with_covs(values, n_med, n_cov, n_bootstrap, seed, progress
             xa = np.hstack([ones, s[:, [0]], s[:, cov_slice]])
             a_vals = []
             for j in range(1, 1 + n_med):
-                beta_a, *_ = np.linalg.lstsq(xa, s[:, j], rcond=None)
+                beta_a = _identified_ols(xa, s[:, j])
                 a_vals.append(beta_a[1])
             xb = np.hstack([ones, s[:, :1 + n_med], s[:, cov_slice]])
-            beta_b, *_ = np.linalg.lstsq(xb, s[:, y_col], rcond=None)
+            beta_b = _identified_ols(xb, s[:, y_col])
             b_vals = beta_b[2:2 + n_med]
             eff = np.multiply(a_vals, b_vals)
             if np.isfinite(eff).all():
                 samples.append(eff)
-        except Exception:
+        except (np.linalg.LinAlgError, FloatingPointError):
             continue
         finally:
             if progress_callback is not None and b % 500 == 0:
@@ -675,18 +458,9 @@ def _bootstrap_paths_with_covs(values, n_med, n_cov, n_bootstrap, seed, progress
 
 
 def _bc_ci(boot_array: np.ndarray, point_est: float) -> tuple[float, float]:
-    boot_sorted = np.sort(boot_array)
-    p_less = float(np.mean(boot_array < point_est))
-    z0 = stats.norm.ppf(max(0.001, min(0.999, p_less)))
-    z_a = stats.norm.ppf(0.025)
-    lo_i = int(np.clip(stats.norm.cdf(2 * z0 + z_a) * len(boot_sorted), 0, len(boot_sorted) - 1))
-    hi_i = int(np.clip(stats.norm.cdf(2 * z0 - z_a) * len(boot_sorted), 0, len(boot_sorted) - 1))
-    return float(boot_sorted[lo_i]), float(boot_sorted[hi_i])
+    """兼容旧调用。"""
+    return interval(boot_array, point_est)
 
-
-# ===========================================================================
-# 链式中介分析（PROCESS Model 6: X → M1 → M2 → Y）
-# ===========================================================================
 
 def serial_mediation_analysis(
     df: pd.DataFrame,
@@ -696,24 +470,28 @@ def serial_mediation_analysis(
     covariates: Optional[List[str]] = None,
     n_bootstrap: int = 5000,
     seed: int = 42,
+    *, confidence: float = .95, method: str = "bc",
 ) -> AdvancedResult:
     """PROCESS Model 6 链式中介（X → M1 → M2 → Y），含 3 条具体间接路径、总间接效应与路径差值对比。"""
     import statsmodels.api as sm
 
+    level, label = _bootstrap_options(n_bootstrap, seed, confidence, method)
+
     if not isinstance(mediators, (list, tuple)) or len(mediators) != 2:
         raise MediationInputError("链式中介（Model 6）需要按顺序指定 2 个中介变量 [M1, M2]。")
     m1, m2 = mediators[0], mediators[1]
-    cov_list = [c for c in (covariates or []) if c and c not in (x, m1, m2, y) and c in df.columns]
+    cov_list = [c for c in (covariates or []) if c and c not in (x, m1, m2, y)]
     cols = [x, m1, m2, y] + cov_list
-    if len(set(cols)) != len(cols) or any(c not in df.columns for c in cols):
+    if len(set(cols)) != len(cols) or any(c not in df.columns or not isinstance(df[c], pd.Series) for c in cols):
         raise MediationInputError("链式中介所选变量存在重复或缺失，请核对列名。")
 
     clean = df[cols].apply(pd.to_numeric, errors="coerce").dropna().astype(float)
     n = len(clean)
-    if n < 10 or (clean.nunique() < 2).any():
+    if n < 10 or not np.isfinite(clean.to_numpy()).all() or (clean.nunique() < 2).any():
         raise MediationInputError("有效样本不足或存在恒定列，无法执行链式中介分析。")
 
     z = (clean - clean.mean()) / clean.std(ddof=1)
+    _check_path_design(sm.add_constant(z[[x, m1, m2] + cov_list]))
     m_a1 = sm.OLS(z[m1], sm.add_constant(z[[x] + cov_list])).fit()
     m_a2 = sm.OLS(z[m2], sm.add_constant(z[[x, m1] + cov_list])).fit()
     m_y = sm.OLS(z[y], sm.add_constant(z[[x, m1, m2] + cov_list])).fit()
@@ -742,32 +520,36 @@ def serial_mediation_analysis(
         s -= s.mean(axis=0)
         s /= np.sqrt(np.sum(s * s, axis=0) / (n - 1))
         try:
-            ba1 = np.linalg.lstsq(np.hstack([ones, s[:, [0]], s[:, cov_sl]]), s[:, 1], rcond=None)[0][1]
-            ba2_full = np.linalg.lstsq(np.hstack([ones, s[:, [0, 1]], s[:, cov_sl]]), s[:, 2], rcond=None)[0]
+            ba1 = _identified_ols(np.hstack([ones, s[:, [0]], s[:, cov_sl]]), s[:, 1])[1]
+            ba2_full = _identified_ols(np.hstack([ones, s[:, [0, 1]], s[:, cov_sl]]), s[:, 2])
             ba2, bd21 = ba2_full[1], ba2_full[2]
-            by_full = np.linalg.lstsq(np.hstack([ones, s[:, [0, 1, 2]], s[:, cov_sl]]), s[:, 3], rcond=None)[0]
+            by_full = _identified_ols(np.hstack([ones, s[:, [0, 1, 2]], s[:, cov_sl]]), s[:, 3])
             bb1, bb2 = by_full[2], by_full[3]
             i1, i2, i3 = ba1 * bb1, ba2 * bb2, ba1 * bd21 * bb2
             row = (i1, i2, i3, i1 + i2 + i3, i1 - i2, i1 - i3, i2 - i3)
             if np.isfinite(row).all():
                 boot_rows.append(row)
-        except Exception:
+        except (np.linalg.LinAlgError, FloatingPointError):
             continue
     if not boot_rows:
         raise MediationInputError("链式中介 Bootstrap 未获得有效重采样。")
     boot_arr = np.asarray(boot_rows, dtype=float)
     n_valid = len(boot_arr)
+    note = _resampling_note(n_valid, n_bootstrap, confidence)
+    if n < len(df):
+        note += f"删除缺失行 {len(df)-n} 条，保留 {n} 条。"
+
 
     def _ci_row(label: str, pt: float, col_i: int) -> dict:
-        lo, hi = _bc_ci(boot_arr[:, col_i], pt)
+        lo, hi = interval(boot_arr[:, col_i], pt, confidence, method)
         return {
             "效应": label,
-            "β": round(pt, 3),
+            "β": float(pt),
             "Bootstrap SE": round(float(np.std(boot_arr[:, col_i], ddof=1)), 3),
-            "CI下限": round(lo, 3),
-            "CI上限": round(hi, 3),
+            "CI下限": lo,
+            "CI上限": hi,
             "Bootstrap n": n_valid,
-            "判断": "✅ 显著" if lo * hi > 0 else "⚠ 不显著",
+            "判断": "✅ 显著" if excludes_zero(lo, hi) else "⚠ 不显著",
         }
 
     bootstrap_ci = pd.DataFrame([
@@ -791,27 +573,38 @@ def serial_mediation_analysis(
         {"路径": f"c' (直接效应 {x}→{y})", "β": round(c_prime, 3), "SE": round(float(m_y.bse[x]), 3), "t": round(float(m_y.tvalues[x]), 3), "p": round(float(m_y.pvalues[x]), 4)},
     ])
 
-    prop = total_ind / c_total if c_total != 0 else 0.0
+    from .mediation_share import mediation_share, share_note
+    prop, reason = mediation_share(total_ind, c_total, direct=c_prime,
+                                   paths=[ind1, ind2, ind3], standardized=True)
+    share = "不适用" if prop is None else f"{prop:.1%}"
     model_summary = pd.DataFrame([
         {"指标": "模型", "值": "PROCESS Model 6（链式中介）"},
         {"指标": "有效样本 N", "值": n},
         {"指标": "R² (Y)", "值": round(float(m_y.rsquared), 3)},
-        {"指标": "总效应 (c)", "值": round(c_total, 3)},
-        {"指标": "直接效应 (c')", "值": round(c_prime, 3)},
-        {"指标": "总间接效应", "值": round(total_ind, 3)},
-        {"指标": "链式路径 Ind3", "值": round(ind3, 3)},
+        {"指标": "总效应 (c)", "值": c_total},
+        {"指标": "直接效应 (c')", "值": c_prime},
+        {"指标": "总间接效应", "值": total_ind},
+        {"指标": "链式路径 Ind3", "值": ind3},
+        {"指标": "总中介占比", "值": share if not reason else share + "。" + share_note(reason)},
     ])
 
+    for frame in (bootstrap_ci, contrasts):
+        _interval_details(frame, level, label, n_valid, n_bootstrap)
     chain_sig = bootstrap_ci.iloc[2]["判断"] == "✅ 显著"
+    verdict = "不包含 0，链式中介显著。" if chain_sig else "包含 0，链式中介未达显著。"
     return AdvancedResult(
-        test_type="serial_mediation",
+        test_type="serial_mediation", confidence_level=confidence, bootstrap_method=method,
+        mediation_n=n, mediation_columns=tuple(cols),
+        bootstrap_seed=seed, missing_warning=note,
         model_summary=model_summary,
         coef_table=coef_table,
-        effect_size=round(prop, 3),
-        effect_size_name="总中介占比",
+        effect_size=total_ind if prop is None else prop,
+        effect_size_name="总间接效应" if prop is None else "总中介占比",
+        mediated_proportion=prop, proportion_reason=reason,
         bootstrap_ci=bootstrap_ci,
         contrasts=contrasts,
-        warning="✅ 链式中介路径 Ind3 95% Bootstrap CI 不包含 0，链式中介显著。" if chain_sig else "⚠ 链式中介路径 Ind3 95% Bootstrap CI 包含 0。",
+        warning=("✅ " if chain_sig else "⚠ ") + f"链式中介路径 Ind3 {level} Bootstrap {label}区间 "
+                + verdict + share_note(reason),
     )
 
 
@@ -829,9 +622,12 @@ def moderated_mediation_analysis(
     covariates: Optional[List[str]] = None,
     n_bootstrap: int = 5000,
     seed: int = 42,
+    *, confidence: float = .95, method: str = "bc",
 ) -> AdvancedResult:
-    """PROCESS 有调节的中介分析（Model 7/8/14/15/58/59），输出 IMM 指数与条件间接效应 95% Bootstrap CI。"""
+    """PROCESS 有调节的中介分析（Model 7/8/14/15/58/59），输出 IMM 指数与条件间接效应 Bootstrap CI。"""
     import statsmodels.api as sm
+
+    level, label = _bootstrap_options(n_bootstrap, seed, confidence, method)
 
     mt = str(model_type or "model7").lower().strip()
     if mt not in ("model7", "model8", "model14", "model15", "model58", "model59"):
@@ -841,46 +637,74 @@ def moderated_mediation_analysis(
     mod_b = mt in ("model14", "model15", "model58", "model59")
     mod_c = mt in ("model8", "model15", "model59")
 
-    cov_list = [c for c in (covariates or []) if c and c not in (x, m, y, w) and c in df.columns]
+    cov_list = [c for c in (covariates or []) if c and c not in (x, m, y, w)]
     cols = [x, m, y, w] + cov_list
-    if len(set(cols)) != len(cols) or any(c not in df.columns for c in cols):
+    if len(set(cols)) != len(cols) or any(c not in df.columns or not isinstance(df[c], pd.Series) for c in cols):
         raise MediationInputError("有调节的中介所选变量存在重复或缺失，请核对列名。")
 
     clean = df[cols].copy()
+    binary_labels = None
     # 若调节变量为二分类文本（如 "男"/"女"），自动编码为 0/1
     if not pd.api.types.is_numeric_dtype(clean[w]):
-        uniq = clean[w].dropna().unique()
+        raw = clean[w].astype(object)
+        clean[w] = raw.mask(raw.map(lambda v: isinstance(v, str) and not v.strip()))
+        uniq = sorted(clean[w].dropna().unique(), key=str)
         if len(uniq) == 2:
-            clean[w] = (clean[w] == uniq[1]).astype(float)
+            binary_labels = [str(item) for item in uniq]
+            if len(set(binary_labels)) != 2:
+                raise MediationInputError("调节变量的两个标签无法区分，请先统一编码。")
+            clean[w] = clean[w].map({uniq[0]: 0., uniq[1]: 1.})
+        elif len(uniq) > 2:
+            numeric = pd.to_numeric(clean[w], errors="coerce")
+            if (numeric.isna() & clean[w].notna()).any() or numeric.nunique() < len(uniq):
+                raise MediationInputError("调节变量包含多个文本组或混合编码，请先选择明确的对比。")
     clean = clean.apply(pd.to_numeric, errors="coerce").dropna().astype(float)
     n = len(clean)
-    if n < 15 or (clean.nunique() < 2).any():
+    if n < 15 or not np.isfinite(clean.to_numpy()).all() or (clean.nunique() < 2).any():
         raise MediationInputError("有效样本不足或存在恒定列，无法执行有调节的中介分析。")
 
     # 标准化连续变量以稳定交互项并输出标准口径
     z = (clean - clean.mean()) / clean.std(ddof=1)
-    z["XW"] = z[x] * z[w]
-    z["MW"] = z[m] * z[w]
+    xw, mw = "XW", "MW"
+    while xw in z.columns:
+        xw = "_" + xw
+    while mw in z.columns:
+        mw = "_" + mw
+    z[xw] = z[x] * z[w]
+    z[mw] = z[m] * z[w]
 
-    m_preds = [x] + ([w, "XW"] if mod_a else []) + cov_list
-    y_preds = [x, m] + ([w] if (mod_b or mod_c) else []) + (["MW"] if mod_b else []) + (["XW"] if mod_c else []) + cov_list
+    m_preds = [x] + ([w, xw] if mod_a else []) + cov_list
+    y_preds = [x, m] + ([w] if (mod_b or mod_c) else []) + ([mw] if mod_b else []) + ([xw] if mod_c else []) + cov_list
 
+    _check_path_design(sm.add_constant(z[m_preds]))
+    _check_path_design(sm.add_constant(z[y_preds]))
     fit_m = sm.OLS(z[m], sm.add_constant(z[m_preds])).fit()
     fit_y = sm.OLS(z[y], sm.add_constant(z[y_preds])).fit()
 
     a1 = float(fit_m.params[x])
-    a3 = float(fit_m.params["XW"]) if mod_a else 0.0
+    a3 = float(fit_m.params[xw]) if mod_a else 0.0
     b1 = float(fit_y.params[m])
-    b2 = float(fit_y.params["MW"]) if mod_b else 0.0
+    b2 = float(fit_y.params[mw]) if mod_b else 0.0
 
     def _cond_ind(w_val: float, pa1: float, pa3: float, pb1: float, pb2: float) -> float:
         return (pa1 + pa3 * w_val) * (pb1 + pb2 * w_val)
 
     w_levels = [("低 (-1SD)", -1.0), ("均值 (M)", 0.0), ("高 (+1SD)", 1.0)]
+    binary = clean[w].nunique() == 2
+    if binary:
+        low_w, high_w = float(z[w].min()), float(z[w].max())
+        pair = binary_labels or [str(clean[w].min()), str(clean[w].max())]
+        w_levels = [(pair[0], low_w), (pair[1], high_w)]
     pt_cond = [_cond_ind(wv, a1, a3, b1, b2) for _, wv in w_levels]
     # IMM（Model 7/8: a3 * b1；Model 14/15: a1 * b2；Model 58/59 为二次函数，另报高低差）
-    has_linear_imm = mt in ("model7", "model8", "model14", "model15")
-    pt_imm = (a3 * b1) if mt in ("model7", "model8") else ((a1 * b2) if mt in ("model14", "model15") else (pt_cond[2] - pt_cond[0]))
+    has_linear_imm = not binary and mt in ("model7", "model8", "model14", "model15")
+    def index_or_contrast(pa1, pa3, pb1, pb2, conditional):
+        # Binary W uses the actual contrast, not a change of one sample SD.
+        if not has_linear_imm:
+            return conditional[-1] - conditional[0]
+        return pa3 * pb1 if mod_a else pa1 * pb2
+
+    pt_imm = index_or_contrast(a1, a3, b1, b2, pt_cond)
 
     # 向量化 Bootstrap
     vals = clean.to_numpy(dtype=float)
@@ -902,7 +726,7 @@ def moderated_mediation_analysis(
         scov = s[:, cov_sl]
         try:
             Xm = np.hstack([ones, sx] + ([sw, sxw] if mod_a else []) + ([scov] if cov_list else []))
-            bm = np.linalg.lstsq(Xm, s[:, 1], rcond=None)[0]
+            bm = _identified_ols(Xm, s[:, 1])
             ba1 = float(bm[1])
             ba3 = float(bm[3]) if mod_a else 0.0
 
@@ -916,16 +740,17 @@ def moderated_mediation_analysis(
             if cov_list:
                 y_parts.append(scov)
             Xy = np.hstack(y_parts)
-            by = np.linalg.lstsq(Xy, sy, rcond=None)[0]
+            by = _identified_ols(Xy, sy)
             bb1 = float(by[2])
             bb2 = float(by[4]) if mod_b else 0.0
 
-            c_vals = [_cond_ind(wv, ba1, ba3, bb1, bb2) for _, wv in w_levels]
-            imm_v = (ba3 * bb1) if mt in ("model7", "model8") else ((ba1 * bb2) if mt in ("model14", "model15") else (c_vals[2] - c_vals[0]))
+            levels = (float(sw.min()), float(sw.max())) if binary else (-1., 0., 1.)
+            c_vals = [_cond_ind(wv, ba1, ba3, bb1, bb2) for wv in levels]
+            imm_v = index_or_contrast(ba1, ba3, bb1, bb2, c_vals)
             if np.isfinite(c_vals).all() and np.isfinite(imm_v):
                 boot_cond.append(c_vals)
                 boot_imm.append(imm_v)
-        except Exception:
+        except (np.linalg.LinAlgError, FloatingPointError):
             continue
 
     if not boot_imm:
@@ -933,33 +758,45 @@ def moderated_mediation_analysis(
     bc_arr = np.asarray(boot_cond, dtype=float)
     bi_arr = np.asarray(boot_imm, dtype=float)
     n_valid = len(bi_arr)
+    note = _resampling_note(n_valid, n_bootstrap, confidence)
+    if n < len(df):
+        note += f"删除缺失行 {len(df)-n} 条，保留 {n} 条。"
 
     cond_rows = []
     for i, (lbl, wv) in enumerate(w_levels):
-        lo, hi = _bc_ci(bc_arr[:, i], pt_cond[i])
+        lo, hi = interval(bc_arr[:, i], pt_cond[i], confidence, method)
         cond_rows.append({
             f"{w} 水平": lbl,
-            "条件间接效应 (β)": round(pt_cond[i], 3),
+            "条件间接效应 (β)": float(pt_cond[i]),
             "Bootstrap SE": round(float(np.std(bc_arr[:, i], ddof=1)), 3),
-            "CI下限": round(lo, 3),
-            "CI上限": round(hi, 3),
-            "判断": "✅ 显著" if lo * hi > 0 else "⚠ 不显著",
+            "CI下限": lo,
+            "CI上限": hi,
+            "判断": "✅ 显著" if excludes_zero(lo, hi) else "⚠ 不显著",
         })
     conditional_indirect = pd.DataFrame(cond_rows)
 
-    imm_lo, imm_hi = _bc_ci(bi_arr, pt_imm)
-    imm_sig = imm_lo * imm_hi > 0
+    imm_lo, imm_hi = interval(bi_arr, pt_imm, confidence, method)
+    imm_sig = excludes_zero(imm_lo, imm_hi)
     imm_label = "IMM (有调节中介指数)" if has_linear_imm else "条件间接效应差 (+1SD - -1SD)"
+    if binary:
+        imm_label = f"条件间接效应差 ({pair[1]} - {pair[0]})"
+    finding = "显著" if imm_sig else "未达显著"
+    what = "有调节中介指数" if has_linear_imm else "条件间接效应差"
+    detail = f"{imm_label} 的 {level} Bootstrap {label}区间" + ("不含 0。" if imm_sig else "含 0。")
+    if not has_linear_imm and not binary:
+        detail += "本对比仅检验正负一个标准差两点之差，不能据此判断整条二次曲线的整体调节效应。"
     imm_table = pd.DataFrame([{
         "指标": imm_label,
-        "估计值": round(pt_imm, 3),
+        "估计值": float(pt_imm),
         "Bootstrap SE": round(float(np.std(bi_arr, ddof=1)), 3),
-        "CI下限": round(imm_lo, 3),
-        "CI上限": round(imm_hi, 3),
+        "CI下限": imm_lo,
+        "CI上限": imm_hi,
         "Bootstrap n": n_valid,
-        "判断": "✅ 有调节中介成立" if imm_sig else "⚠ 不显著",
+        "判断": f"{what}{finding}",
     }])
 
+    for frame in (conditional_indirect, imm_table):
+        _interval_details(frame, level, label, n_valid, n_bootstrap)
     coef_rows = []
     for pname in m_preds:
         coef_rows.append({"方程": f"M ({m})", "变量": pname, "β": round(float(fit_m.params[pname]), 3), "SE": round(float(fit_m.bse[pname]), 3), "t": round(float(fit_m.tvalues[pname]), 3), "p": round(float(fit_m.pvalues[pname]), 4)})
@@ -971,17 +808,19 @@ def moderated_mediation_analysis(
         {"指标": "有效样本 N", "值": n},
         {"指标": f"R² ({m})", "值": round(float(fit_m.rsquared), 3)},
         {"指标": f"R² ({y})", "值": round(float(fit_y.rsquared), 3)},
-        {"指标": imm_label, "值": f"{pt_imm:.3f}, 95% CI [{imm_lo:.3f}, {imm_hi:.3f}]"},
+        {"指标": imm_label, "值": f"{group_number(pt_imm)}, {level} CI {group_interval(imm_lo, imm_hi)}"},
     ])
 
     return AdvancedResult(
-        test_type="moderated_mediation",
+        test_type="moderated_mediation", confidence_level=confidence, bootstrap_method=method,
+        mediation_n=n, mediation_columns=tuple(cols), moderator_text=binary_labels is not None,
+        bootstrap_seed=seed, missing_warning=note, moderator_name=w,
         model_summary=model_summary,
         coef_table=pd.DataFrame(coef_rows),
-        effect_size=round(pt_imm, 3),
+        effect_size=float(pt_imm),
         effect_size_name=imm_label,
         bootstrap_ci=conditional_indirect,
         imm_table=imm_table,
         conditional_indirect=conditional_indirect,
-        warning=f"✅ {imm_label} 的 95% Bootstrap CI 不包含 0，有调节的中介效应显著。" if imm_sig else f"⚠ {imm_label} 的 95% Bootstrap CI 包含 0，有调节的中介效应不显著。",
+        warning=("✅ " if imm_sig else "⚠ ") + detail,
     )

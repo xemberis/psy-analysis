@@ -4,6 +4,7 @@
 未找到的键直接返回键名本身（便于开发时定位）。
 """
 
+import sys
 from typing import Dict
 
 # 默认语言
@@ -257,9 +258,10 @@ def t(key: str, lang: str = None) -> str:
         翻译后的文本；若未找到则返回键名
     """
     if lang is None:
+        # 桌面计算进程没有 Streamlit 会话，不为读取默认语言启动旧界面。
+        st = sys.modules.get("streamlit")
         try:
-            import streamlit as st
-            lang = st.session_state.get("language", DEFAULT_LANG)
+            lang = st.session_state.get("language", DEFAULT_LANG) if st is not None else DEFAULT_LANG
         except Exception:
             lang = DEFAULT_LANG
 

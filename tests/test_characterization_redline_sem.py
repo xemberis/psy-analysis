@@ -89,15 +89,30 @@ def _make_med_df(y_constant=False, n=150):
 
 
 class TestRedline5MediationBootstrap:
-    """◆5 保留正常数据的原区间，对无法计算的输入显式报错。"""
+    """◆5 对标准化中介的偏差校正区间使用独立相关矩阵公式。"""
 
     def test_normal_run_pinned(self):
         r = mediation_analysis(_make_med_df(), "X", "M", "Y",
                                n_bootstrap=50, seed=42)
         ci = r.bootstrap_ci.iloc[0].to_dict()
         assert ci["β"] == pytest.approx(0.184, abs=1e-3)
-        assert ci["CI下限"] == pytest.approx(0.117, abs=1e-3)
-        assert ci["CI上限"] == pytest.approx(0.252, abs=1e-3)
+        from statistics import NormalDist
+
+        def indirect(sample):
+            corr = np.corrcoef(sample.T)
+            a = corr[0, 1]
+            b = (corr[1, 2] - a * corr[0, 2]) / (1 - a**2)
+            return a * b
+
+        data = _make_med_df().to_numpy()
+        indices = np.random.default_rng(42).choice(len(data), size=(50, len(data)))
+        draws = np.array([indirect(data[i]) for i in indices])
+        normal = NormalDist()
+        bias = normal.inv_cdf(float(np.mean(draws < indirect(data))))
+        probs = [normal.cdf(2 * bias + normal.inv_cdf(q)) for q in (.025, .975)]
+        lower, upper = np.quantile(draws, probs)
+        assert ci["CI下限"] == pytest.approx(lower, abs=1e-10)
+        assert ci["CI上限"] == pytest.approx(upper, abs=1e-10)
         assert ci["Bootstrap n"] == 50
         assert ci["判断"] == "✅ 显著"
 

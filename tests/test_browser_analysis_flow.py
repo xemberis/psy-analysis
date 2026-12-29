@@ -4,7 +4,7 @@
 也可直接运行 python scripts/browser_smoke.py，离线核验分析与工作区。
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import csv
 from http.client import HTTPException
 import io
@@ -20,6 +20,8 @@ from urllib.request import ProxyHandler, build_opener
 from zipfile import ZipFile
 
 import pytest
+
+from tests.legacy_browser import settled
 
 
 pytestmark = [
@@ -133,7 +135,12 @@ def analysis_page(tmp_path, width, height):
             try:
                 yield page
             except Exception:
-                page.screenshot(path=tmp_path / "failure.png")
+                # 后面的测试组会轮换 pytest 临时目录。发布检查在自己的报告目录保留现场。
+                proof = os.environ.get("PSY_LEGACY_PROOF")
+                folder = Path(proof) / "analysis" / tmp_path.name if proof else tmp_path
+                with suppress(OSError, playwright.Error):
+                    folder.mkdir(parents=True, exist_ok=True)
+                    page.screenshot(path=folder / "failure.png", animations="disabled")
                 raise
         finally:
             browser.close()
@@ -151,6 +158,22 @@ def _download(page, folder, label):
     return saved
 
 
+def _download_workbook(page, folder):
+    from playwright.sync_api import expect
+
+    # 结果摘要早于整页渲染完成。重绘时上一轮的控件可能仍在页面上。
+    settled(page)
+    tab = page.get_by_role("tab", name=re.compile("解读与导出"))
+    if tab.get_attribute("aria-selected") != "true":
+        tab.click()
+    expect(tab).to_have_attribute("aria-selected", "true")
+    _button(page, "导出 Excel 工作簿").click()
+    _button(page, "下载 Excel 工作簿").wait_for()
+    settled(page)
+    expect(tab).to_have_attribute("aria-selected", "true")
+    return _download(page, folder, "下载 Excel 工作簿")
+
+
 def _start(page):
     page.get_by_role("heading", name=re.compile("隐私声明"), level=1).wait_for()
     _button(page, "我已阅读并同意").click()
@@ -159,15 +182,23 @@ def _start(page):
 
 
 @pytest.mark.parametrize("width,height", [(1366, 820), (360, 800)])
-def test_keyboard_upload_preview_analyze_and_read_back_downloads(tmp_path, width, height):
+def test_keyboard_upload_preview_analyze_and_read_back_downloads(
+    tmp_path, width, height
+):
     import json
     from openpyxl import load_workbook
 
     with analysis_page(tmp_path, width, height) as page:
+
         def collect_bar_chart():
+            page.get_by_role("tab", name=re.compile("论文图表")).click()
             panel = page.locator("summary").filter(has_text="加入论文图表集").first
             panel.wait_for()
-            save = page.locator('[data-testid="stButton"] button').filter(has_text="加入论文图表集").first
+            save = (
+                page.locator('[data-testid="stButton"] button')
+                .filter(has_text="加入论文图表集")
+                .first
+            )
             if not save.is_visible():
                 panel.click()
             save.click()
@@ -183,31 +214,43 @@ def test_keyboard_upload_preview_analyze_and_read_back_downloads(tmp_path, width
         page.keyboard.press("Enter")
         page.wait_for_function("document.activeElement.id === 'psy-main-content'")
         upload = page.locator('input[type="file"][accept*=".csv"]')
-        dropzone = page.locator('[data-testid="stFileUploaderDropzone"]').filter(has=upload)
+        dropzone = page.locator('[data-testid="stFileUploaderDropzone"]').filter(
+            has=upload
+        )
         assert "50MB" in dropzone.inner_text().replace(" ", "")
         input_file = "合成数据-" + "long-label-" * 8 + ".csv"
-        upload.set_input_files({
-            "name": input_file, "mimeType": "text/csv",
-            "buffer": b"group,score,other\nA,10,1\nA,13,2\nA,16,\nB,18,4\nB,15,5\nB,12,6\n",
-        })
+        upload.set_input_files(
+            {
+                "name": input_file,
+                "mimeType": "text/csv",
+                "buffer": b"group,score,other\nA,10,1\nA,13,2\nA,16,\nB,18,4\nB,15,5\nB,12,6\n",
+            }
+        )
         status = page.get_by_role("status", name="当前数据")
         status.wait_for()
         assert input_file in status.inner_text()
         assert status.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
-        page.get_by_role("textbox", name=re.compile("输入您的分析需求")).fill("对 score 做描述统计")
+        page.get_by_role("textbox", name=re.compile("输入您的分析需求")).fill(
+            "对 score 做描述统计"
+        )
         _button(page, "预览缺失影响").click()
         page.get_by_text("预处理后保留", exact=True).first.wait_for()
         analyze = _button(page, "开始分析")
         assert analyze.bounding_box()["height"] >= 44
         analyze.focus()
         page.keyboard.press("Enter")
+        page.get_by_role("tab", name=re.compile("解读与导出")).click()
         _button(page, "导出 Excel 工作簿").wait_for()
-        assert "核对结果" in page.locator(".psy-analysis-flow [aria-current=step]").inner_text()
+        assert (
+            "核对结果"
+            in page.locator(".psy-analysis-flow [aria-current=step]").inner_text()
+        )
         assert page.evaluate("document.body.scrollWidth <= innerWidth")
-        assert page.locator("[data-testid=stMain]").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        assert page.locator("[data-testid=stMain]").evaluate(
+            "el => el.scrollWidth <= el.clientWidth + 1"
+        )
         page.screenshot(path=tmp_path / f"analysis-{width}.png", animations="disabled")
-        _button(page, "导出 Excel 工作簿").click()
-        workbook = load_workbook(_download(page, tmp_path, "下载 Excel 工作簿"))
+        workbook = load_workbook(_download_workbook(page, tmp_path))
         record = list(workbook["分析记录"].values)
         assert list(record[1][-3:]) == [6, 1, 5]
         assert list(workbook["逐列缺失记录"].values)[1] == (3, "否", 1, 1, 0)
@@ -219,7 +262,9 @@ def test_keyboard_upload_preview_analyze_and_read_back_downloads(tmp_path, width
         assert snapshot in report and "预处理后保留：5 行" in report
         assert "1 行仅因计划未列出的数值列缺失" in report
         _button(page, "导出数据 (CSV)").click()
-        raw_csv = _download(page, tmp_path, "下载汇总 CSV").read_text(encoding="utf-8-sig")
+        raw_csv = _download(page, tmp_path, "下载汇总 CSV").read_text(
+            encoding="utf-8-sig"
+        )
         rows = list(csv.reader(io.StringIO(raw_csv)))
         assert rows[2][0] == snapshot and rows[2][-3:] == ["6", "1", "5"]
         assert ["3", "否", "1", "1", "0"] in rows
@@ -234,8 +279,11 @@ def test_keyboard_upload_preview_analyze_and_read_back_downloads(tmp_path, width
         page.get_by_text(re.compile("从原表 3 列中选取了 1 列")).wait_for()
         _button(page, "下载汇总 CSV").wait_for(state="hidden")
         analyze.click()
+        page.get_by_role("tab", name=re.compile("解读与导出")).click()
         _button(page, "导出数据 (CSV)").click()
-        updated = _download(page, tmp_path, "下载汇总 CSV").read_text(encoding="utf-8-sig")
+        updated = _download(page, tmp_path, "下载汇总 CSV").read_text(
+            encoding="utf-8-sig"
+        )
         new_rows = list(csv.reader(io.StringIO(updated)))
         assert new_rows[2][0] != snapshot and new_rows[2][-3:] == ["6", "0", "6"]
         assert "逐列缺失记录" not in updated
@@ -245,12 +293,18 @@ def test_keyboard_upload_preview_analyze_and_read_back_downloads(tmp_path, width
             if not sidebar.get_by_text(re.compile("导入项目快照")).first.is_visible():
                 sidebar.locator("summary").filter(has_text="项目 · 工作区").click()
             _button(page, "导出项目快照").click()
-            saved = json.loads(_download(page, tmp_path, "下载快照文件").read_text(encoding="utf-8"))
+            saved = json.loads(
+                _download(page, tmp_path, "下载快照文件").read_text(encoding="utf-8")
+            )
             figures = saved["figure_collection"]
             assert [f["snapshot_id"] for f in figures] == [snapshot, new_rows[2][0]]
             assert [f["test_type"] for f in figures] == ["descriptive", "descriptive"]
-            assert [json.loads(f["fig_json"])["data"][0]["y"][0] for f in figures] == [13.6, 14.0]
+            assert [json.loads(f["fig_json"])["data"][0]["y"][0] for f in figures] == [
+                13.6,
+                14.0,
+            ]
             from src.utils.workspace_transfer import read_snapshot
+
             sidebar.get_by_text(re.compile("快照包含收藏图表")).first.click()
             _button(page, "下载快照文件").wait_for(state="hidden")
             sidebar.get_by_text("压缩项目快照（ZIP）", exact=True).click()
@@ -259,14 +313,23 @@ def test_keyboard_upload_preview_analyze_and_read_back_downloads(tmp_path, width
             assert archive.suffix == ".zip"
             packed = read_snapshot(archive.read_bytes())
             assert "figure_collection" not in packed
-            assert packed["df_schema"] == saved["df_schema"] and packed["df_b64"] == saved["df_b64"]
-            sidebar.locator('input[type="file"][accept*=".json"]').first.set_input_files(archive)
+            assert (
+                packed["df_schema"] == saved["df_schema"]
+                and packed["df_b64"] == saved["df_b64"]
+            )
+            sidebar.locator(
+                'input[type="file"][accept*=".json"]'
+            ).first.set_input_files(archive)
             _button(page, "导入为新项目").click()
             page.get_by_text(re.compile("已核对快照编号中的数据")).wait_for()
             _button(page, "导出已存汇总 CSV").click()
-            assert _download(page, tmp_path, "下载汇总 CSV").read_text(encoding="utf-8-sig") == updated
+            assert (
+                _download(page, tmp_path, "下载汇总 CSV").read_text(
+                    encoding="utf-8-sig"
+                )
+                == updated
+            )
         assert not page.locator("[data-testid=stException]").count()
-
 
 def test_paper_methods_to_verified_draft_and_preview_downloads(tmp_path):
     from docx import Document
@@ -382,7 +445,9 @@ def test_first_visit_demo_reaches_wizard_with_the_actual_input_count(tmp_path):
         toggle.click()
         page.locator(".psy-analysis-hero").wait_for()
         toggle.click()
-        page.get_by_text(re.compile("输入 200 行数据，预处理后保留 183 行")).first.wait_for()
+        page.locator('[data-testid="stMarkdownContainer"] p:visible').filter(
+            has_text="输入 200 行数据，预处理后保留 183 行"
+        ).first.wait_for()
         assert "写入论文" in steps.locator('[aria-current="step"]').inner_text()
         assert title.input_value() == "新的测试题目"
         expect(_button(page, "生成 Word 初稿")).to_have_count(1, timeout=30000)
@@ -394,6 +459,7 @@ def test_first_visit_demo_reaches_wizard_with_the_actual_input_count(tmp_path):
 
 
 def test_rename_and_duplicate_project_then_switch_back_with_the_original_table(tmp_path):
+    expect = pytest.importorskip("playwright.sync_api").expect
     with analysis_page(tmp_path, 1366, 820) as page:
         _start(page)
         _button(page, "直接开始").click()
@@ -411,6 +477,10 @@ def test_rename_and_duplicate_project_then_switch_back_with_the_original_table(t
         sidebar.get_by_text("当前项目 · 原始练习", exact=True).wait_for()
         _button(page, "另存为独立副本").click()
         sidebar.get_by_text("当前项目 · 原始练习 (副本)", exact=True).wait_for()
+        expect(page.get_by_test_id("stApp")).to_have_attribute(
+            "data-test-script-state", "notRunning", timeout=30000
+        )
+        status.get_by_text("sample_ttest.csv").wait_for()
         page.locator('input[type="file"][accept*=".csv"]').set_input_files({
             "name": "second.csv", "mimeType": "text/csv", "buffer": b"score\n1\n2\n3\n",
         })
@@ -484,6 +554,7 @@ def test_import_snapshot_and_return_to_project_with_current_csv(tmp_path):
         instruction = "分析 score 与 other 的 Pearson 相关"
         request.fill(instruction)
         _button(page, "开始分析").click()
+        page.get_by_role("tab", name=re.compile("解读与导出")).click()
         _button(page, "导出数据 (CSV)").click()
         before = _download(page, tmp_path, "下载汇总 CSV").read_bytes()
         tables = before.decode("utf-8-sig")
@@ -513,6 +584,7 @@ def test_import_snapshot_and_return_to_project_with_current_csv(tmp_path):
         assert report == next((tmp_path / "archive").glob("*/report.md")).read_bytes()
         assert "original.csv" in status.inner_text()
         expect(request).to_have_value(instruction)
+        page.get_by_role("tab", name=re.compile("解读与导出")).click()
         _button(page, "导出数据 (CSV)").click()
         assert _download(page, tmp_path, "下载汇总 CSV").read_bytes() == before
         snapshot = {
@@ -551,6 +623,7 @@ def test_import_snapshot_and_return_to_project_with_current_csv(tmp_path):
 
 def test_ttest_confidence_change_invalidates_previous_interval_and_download(tmp_path):
     from openpyxl import load_workbook
+    expect = pytest.importorskip("playwright.sync_api").expect
 
     with analysis_page(tmp_path, 1366, 820) as page:
         _start(page)
@@ -561,22 +634,31 @@ def test_ttest_confidence_change_invalidates_previous_interval_and_download(tmp_
             "buffer": ("group,score\n" + "\n".join(rows) + "\n,10\n").encode(),
         })
         page.get_by_role("status", name="当前数据").get_by_text("groups.csv").wait_for()
+        settled(page)
         page.get_by_role("textbox", name=re.compile("输入您的分析需求")).fill(
             "对 score 进行独立样本t检验，分组变量为 group"
         )
         page.get_by_text("t 检验区间设置", exact=True).click()
         choice = page.locator(".st-key-ttest_confidence")
-        for level, lower in [("90%", -3.006), ("99%", -5.906)]:
+        snapshots = set()
+        # A − B = 0.6，合并方差 9.4，df=8。工作簿保留底层精度。
+        for level, critical in [("90%", 1.85954803752), ("99%", 3.35538733133)]:
             choice.get_by_text(level, exact=True).click()
+            expect(choice.get_by_role("radio", name=level, exact=True)).to_be_checked()
             if level == "99%":
                 page.get_by_text(re.compile("置信水平已修改")).wait_for()
+            settled(page)
             _button(page, "开始分析").click()
             page.get_by_text(re.compile(f"均值差（A − B）的 {level} 置信区间")).wait_for()
             page.get_by_text(re.compile("进入检验 11 行，实际使用 10 行")).wait_for()
-            _button(page, "导出 Excel 工作簿").click()
-            book = load_workbook(_download(page, tmp_path, "下载 Excel 工作簿"))
+            book = load_workbook(_download_workbook(page, tmp_path))
+            snapshot = book["分析记录"]["A2"].value
+            assert snapshot.startswith("snap_") and snapshot not in snapshots
+            snapshots.add(snapshot)
             table = list(book["t 检验结果"].values)
-            assert table[1][table[0].index("均值差区间下限")] == lower
+            margin = critical * (9.4 * (1 / 5 + 1 / 5)) ** 0.5
+            assert table[1][table[0].index("均值差区间下限")] == pytest.approx(0.6 - margin, abs=1e-9)
+            assert table[1][table[0].index("均值差区间上限")] == pytest.approx(0.6 + margin, abs=1e-9)
             assert table[1][table[0].index("置信水平")] == level
             assert tuple(list(book["检验样本记录"].values)[1][:4]) == (11, 1, 0, 10)
         assert not page.locator("[data-testid=stException]").count()
@@ -598,6 +680,7 @@ def test_keep_csv_ids_then_export_snapshot_and_restore_inference(tmp_path):
         request = page.get_by_role("textbox", name=re.compile("输入您的分析需求"))
         request.fill("对 score 做描述统计")
         _button(page, "开始分析").click()
+        page.get_by_role("tab", name=re.compile("解读与导出")).click()
         _button(page, "导出 Excel 工作簿").wait_for()
         option = page.get_by_text("按文本保留编号等列", exact=True)
         option.click()
@@ -608,7 +691,7 @@ def test_keep_csv_ids_then_export_snapshot_and_restore_inference(tmp_path):
         page.get_by_role("option", name="code", exact=True).click()
         select.press("Escape")
         _button(page, "按列设置重新加载").wait_for()
-        assert _button(page, "导出 Excel 工作簿").is_visible()
+        _button(page, "导出 Excel 工作簿").wait_for()
         _button(page, "按列设置重新加载").click()
         marker = page.get_by_text("已按文本保留 · code", exact=True)
         marker.wait_for()

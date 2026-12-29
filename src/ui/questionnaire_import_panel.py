@@ -23,6 +23,33 @@ from src.data.loader import load_data
 _CLEANED_KEY = "questionnaire_cleaned_result"
 _DIMENSIONS_KEY = "questionnaire_dimensions"
 _RAW_DF_KEY = "questionnaire_raw_df"
+_CLEANED_INPUTS_KEY = "_q_cleaned_inputs"
+
+
+def _invalidate_cleaning(session_state: dict) -> None:
+    """输入变化只撤下问卷清洗产物，不影响尚未替换的主分析数据。"""
+    if session_state.pop(_CLEANED_KEY, None) is not None:
+        session_state["_q_cleaning_stale"] = True
+    session_state.pop(_CLEANED_INPUTS_KEY, None)
+
+
+def _cleaning_source(session_state: dict):
+    from src.analysis.fingerprint import frame_digest
+
+    df = session_state.get(_RAW_DF_KEY)
+    if not isinstance(df, pd.DataFrame):
+        return None
+    dimensions = session_state.get(_DIMENSIONS_KEY, [])
+    return frame_digest(df), repr(dimensions)
+
+
+def _validate_cleaning_inputs(session_state: dict) -> None:
+    bound = session_state.get(_CLEANED_INPUTS_KEY)
+    if bound is not None and (
+        bound["source"] != _cleaning_source(session_state)
+        or bound["rules"] != session_state.get("_q_cleaning_rules")
+    ):
+        _invalidate_cleaning(session_state)
 
 
 def render_questionnaire_import_panel(session_state: dict | None = None):
@@ -49,10 +76,18 @@ def _render_upload(session_state: dict):
     uploaded = st.file_uploader("上传问卷数据", type=["csv", "tsv", "xlsx", "xls", "sav"])
     if uploaded:
         try:
-            df, meta = load_data(uploaded, uploaded.name)
-            session_state[_RAW_DF_KEY] = df
-            session_state["_q_raw_filename"] = uploaded.name
-            st.success(f"已加载 {len(df)} 行 x {len(df.columns)} 列（{meta.get('source_type', '').upper()}）")
+            from src.ui.upload_state import uploaded_file_identity
+
+            identity = uploaded_file_identity(uploaded)
+            if identity != session_state.get("_q_upload_identity") or not isinstance(session_state.get(_RAW_DF_KEY), pd.DataFrame):
+                df, _meta = load_data(uploaded)
+                # 校验通过后再替换。失败上传保留上次成功的数据与清洗产物。
+                _invalidate_cleaning(session_state)
+                session_state[_RAW_DF_KEY] = df
+                session_state["_q_raw_filename"] = uploaded.name
+                session_state["_q_upload_identity"] = identity
+            df = session_state[_RAW_DF_KEY]
+            st.success(f"已加载 {len(df)} 行 x {len(df.columns)} 列")
             st.dataframe(df.head(5))
         except Exception as e:
             st.error(f"读取失败: {e}")
@@ -124,6 +159,8 @@ def _render_column_config(session_state: dict):
             ))
 
     if st.button("保存维度配置"):
+        if new_dims != dims:
+            _invalidate_cleaning(session_state)
         session_state[_DIMENSIONS_KEY] = new_dims
         st.success(f"已保存 {len(new_dims)} 个维度")
 
@@ -165,17 +202,21 @@ def _render_cleaning(session_state: dict):
         if attn_col != "(不使用)" and attn_val.strip():
             attention_checks.append((attn_col, attn_val.strip()))
 
+    rules = {
+        "duration_column": duration_col,
+        "min_duration_seconds": min_duration,
+        "max_identical_ratio": max_identical,
+        "attention_checks": attention_checks or None,
+        "max_longstring": int(max_longstring) if max_longstring > 0 else None,
+    }
+    session_state["_q_cleaning_rules"] = rules
+    _validate_cleaning_inputs(session_state)
+
     if st.button("执行清洗与计分", type="primary"):
-        result = run_questionnaire_cleaning(
-            df,
-            dimensions=dims if dims else None,
-            duration_column=duration_col,
-            min_duration_seconds=min_duration,
-            max_identical_ratio=max_identical,
-            attention_checks=attention_checks or None,
-            max_longstring=int(max_longstring) if max_longstring > 0 else None,
-        )
+        result = run_questionnaire_cleaning(df, dimensions=dims if dims else None, **rules)
         session_state[_CLEANED_KEY] = result
+        session_state[_CLEANED_INPUTS_KEY] = {"source": _cleaning_source(session_state), "rules": dict(rules)}
+        session_state.pop("_q_cleaning_stale", None)
         st.success(
             f"清洗完成: {result.summary['valid_n']}/{result.summary['original_n']} 有效, "
             f"剔除 {result.summary['invalid_n']} 无效样本"
@@ -184,9 +225,12 @@ def _render_cleaning(session_state: dict):
 
 def _render_results(session_state: dict):
     """展示清洗结果和导出。"""
-    result: CleaningResult | None = session_state.get(_CLEANED_KEY)
+    result: CleaningResult | None = get_cleaned_result(session_state)
     if result is None:
-        st.info("请先执行清洗")
+        if session_state.get("_q_cleaning_stale"):
+            st.info("问卷数据或计分、清洗规则已变化，请重新执行清洗与计分后查看或送入分析。")
+        else:
+            st.info("请先执行清洗")
         return
 
     st.markdown("### 清洗摘要")
@@ -271,12 +315,13 @@ def _render_results(session_state: dict):
 
 def get_cleaned_result(session_state: dict) -> CleaningResult | None:
     """获取清洗结果（供外部使用）。"""
+    _validate_cleaning_inputs(session_state)
     return session_state.get(_CLEANED_KEY)
 
 
 def get_cleaning_log_for_deliverable(session_state: dict) -> list[dict]:
     """获取清洗日志用于交付包。"""
-    result = session_state.get(_CLEANED_KEY)
+    result = get_cleaned_result(session_state)
     if result is None:
         return []
     return [{"step": e.step, "action": e.action, "affected_rows": e.affected_rows,

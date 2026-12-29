@@ -164,38 +164,19 @@ class TestGoldenTwoWayAnova:
     def setup(self):
         self.df, self.expected = _load_fixture("anova", "two_way_anova")
 
-    def test_main_effect_a_significant(self):
+    @pytest.mark.parametrize("role,expected", [
+        ("A", "main_effect_a"), ("B", "main_effect_b"), ("AB", "interaction"),
+    ])
+    def test_type_iii_terms(self, role, expected):
         from src.analysis.anova import two_way_anova
         result = two_way_anova(self.df, dv="score", iv1="factor_a", iv2="factor_b")
-        table = result.table.reset_index()
-        idx_col = table.columns[0]
-        table[idx_col] = table[idx_col].astype(str)
-        factor_a_row = table[table[idx_col].str.contains("factor_a", case=False)]
-        if len(factor_a_row) > 0:
-            p_val = float(factor_a_row["p"].iloc[0])
-            assert p_val < 0.01, f"Main effect A: p={p_val}"
-
-    def test_main_effect_b_significant(self):
-        from src.analysis.anova import two_way_anova
-        result = two_way_anova(self.df, dv="score", iv1="factor_a", iv2="factor_b")
-        table = result.table.reset_index()
-        idx_col = table.columns[0]
-        table[idx_col] = table[idx_col].astype(str)
-        factor_b_row = table[table[idx_col].str.contains("factor_b", case=False)]
-        if len(factor_b_row) > 0:
-            p_val = float(factor_b_row["p"].iloc[0])
-            assert p_val < 0.05, f"Main effect B: p={p_val}"
-
-    def test_interaction_not_significant(self):
-        from src.analysis.anova import two_way_anova
-        result = two_way_anova(self.df, dv="score", iv1="factor_a", iv2="factor_b")
-        table = result.table.reset_index()
-        idx_col = table.columns[0]
-        table[idx_col] = table[idx_col].astype(str)
-        interaction_row = table[table[idx_col].str.contains(":", case=False)]
-        if len(interaction_row) > 0:
-            p_val = float(interaction_row["p"].iloc[0])
-            assert p_val > 0.05, f"Interaction should be ns, p={p_val}"
+        rows = result.table.loc[result.table["效应"] == role]
+        assert len(rows) == 1
+        row = rows.iloc[0]
+        target = self.expected["expected"]
+        assert bool(row["p"] < .05) == target[expected + "_significant"]
+        if expected + "_f_min" in target:
+            assert row["F"] >= target[expected + "_f_min"]
 
 
 # ============================================================

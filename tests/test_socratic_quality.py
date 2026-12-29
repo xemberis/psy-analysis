@@ -1,4 +1,4 @@
-"""反问质量测试：3 例中 2 例为 LLM 基准（--run-benchmark 才跑，不进常规 CI），1 例离线回放默认跑。
+"""反问质量测试。数据检查和离线回放默认运行，在线基准需显式启用。
 
 跑法：`pytest tests/test_socratic_quality.py --run-benchmark -v`
 
@@ -22,7 +22,7 @@ import pytest
 # 标记口径（s924 收口）：原先这里是**文件级** `pytestmark = pytest.mark.benchmark`，
 # 会把本件所有用例（含 `test_benchmark_fixture_loadable`，其 docstring 自称"常规测试"）
 # 一起挡在默认跑法之外 ⇒ "整套质量测试被静默跳过"。
-# 现在只在**真打 LLM** 的用例上逐例挂 `@pytest.mark.benchmark`（见下面两处函数级标记）。
+# 只有实际调用在线模型的用例使用 benchmark 标记。
 
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "socratic_benchmark.json"
@@ -153,7 +153,6 @@ def _load_golden_replay():
     return {r["case_id"]: (r.get("llm_reply") or "") for r in data["results"]}, latest.name
 
 
-@pytest.mark.benchmark
 def test_socratic_quality_replay_offline(monkeypatch):
     """离线回放 30 案例：无 key 全绿、回放命中 30、真实 LLM 调用计数 = 0。"""
     monkeypatch.delenv("BENCHMARK_LLM_API_KEY", raising=False)
@@ -163,11 +162,9 @@ def test_socratic_quality_replay_offline(monkeypatch):
     from src.upstream import socratic_engine
 
     calls = {"real": 0}
-    real_ask = socratic_engine.ask_socratic
-
     def _spy(*args, **kwargs):
         calls["real"] += 1
-        return real_ask(*args, **kwargs)
+        pytest.fail("离线回放不得调用在线模型")
 
     monkeypatch.setattr(socratic_engine, "ask_socratic", _spy)
 

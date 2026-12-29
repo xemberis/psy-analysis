@@ -6,6 +6,14 @@
 from numbers import Real
 from typing import Dict, Any, Optional, Tuple
 
+from src.analysis.reliability import ReliabilityResult, retest_text
+from src.analysis.nonparametric import NonParamResult
+from src.analysis.cfa import CFAResult
+from src.analysis.sem import SEMResult
+from src.analysis.logistic_regression import LogisticResult
+from src.output.logistic_summary import logistic_summary
+from src.output.latent_summary import latent_summary
+from src.analysis.longitudinal import LongitudinalResult
 from src.analysis.group_sample import group_p_text, group_number, group_interval
 from src.analysis.ttest import TTestResult
 from src.analysis.regression import RegressionResult
@@ -27,6 +35,19 @@ def format_result_summary(output: Dict[str, Any]) -> str:
     if result is None:
         return _T("无分析结果。", "No analysis result.")
 
+    if isinstance(result, NonParamResult):
+        return rank_summary(result)
+    if getattr(result, "test_type", None) in ("manova", "mancova"):
+        from src.output.manova_summary import manova_summary
+        return manova_summary(result, en=_lang() == "en")
+    if isinstance(result, ReliabilityResult):
+        return reliability_summary(result, en=_lang() == "en")
+    if isinstance(result, LogisticResult):
+        return logistic_summary(result)
+    if isinstance(result, (CFAResult, SEMResult)):
+        return latent_summary(result)
+    if isinstance(result, LongitudinalResult):
+        return "\n".join([result.apa_text_zh, *(result.warnings or [])])
     if isinstance(result, TTestResult):
         return _format_ttest(result)
     elif isinstance(result, RegressionResult):
@@ -37,10 +58,60 @@ def format_result_summary(output: Dict[str, Any]) -> str:
         return _format_correlation(result)
     elif isinstance(result, ChiSquareResult):
         return _format_chi_square(result)
-    elif isinstance(result, AdvancedResult) and result.test_type == "mediation":
+    elif isinstance(result, AdvancedResult) and result.test_type == "ancova":
+        from src.output.ancova_summary import ancova_test
+        statement = ancova_test(result, en=_lang() == "en")
+        return "ANCOVA. " + (statement or _T("缺少组间检验统计量。", "Group test unavailable."))
+    elif isinstance(result, AdvancedResult) and result.test_type in ("mediation", "serial_mediation"):
         return mediation_summary(result, en=_lang() == "en")
+    elif isinstance(result, AdvancedResult) and result.test_type == "moderated_mediation":
+        from .conditional_summary import conditional_summary
+        return conditional_summary(result, en=_lang() == "en")
     else:
         return _T("未知结果类型。", "Unknown result type.")
+
+
+def rank_summary(result):
+    names = {"mann_whitney": ("Mann-Whitney", "U"), "wilcoxon": ("Wilcoxon", "W"),
+             "kruskal_wallis": ("Kruskal-Wallis", "H"), "friedman": ("Friedman", "χ²")}
+    test, stat = names[result.test_type]
+    group = result.group_stats
+    parts = [test]
+    if group is not None and not group.empty:
+        if result.test_type in ("kruskal_wallis", "friedman"):
+            stat += f"({len(group)-1})"
+        if "N" in group:
+            n = group.N.sum() if result.test_type in ("mann_whitney", "kruskal_wallis") else group.N.iloc[0]
+            parts.append(f"N = {int(n)}")
+        if "检验有效N" in group:
+            parts.append(f"n (nonzero) = {int(group['检验有效N'].iloc[0])}")
+    parts.extend([f"{stat} = {result.statistic:.3f}", group_p_text(result.p_value),
+                  f"{result.effect_size_name} = {result.effect_size:.3f}"])
+    if result.dunn_p_column:
+        parts.append("Dunn " + result.dunn_p_column)
+    return ", ".join(parts) + "."
+
+
+def reliability_summary(result, en=False):
+    metric = result.metric_label
+    if not result.is_estimable:
+        return metric + (" not estimable." if en else " 无法估计。")
+    def number(value):
+        return retest_text(value) if result.test_type in ("test_retest", "split_half", "cronbach_alpha") else f"{value:.3f}"
+
+    parts = [f"{metric} = {number(result.estimate)}", f"N = {result.n_cases}"]
+    if result.agreement_design:
+        parts.append(result.agreement_design)
+        if result.kappa_weights and result.category_order:
+            parts.append(" → ".join(map(str, result.category_order)))
+    if result.has_interval:
+        parts.append(f"{result.confidence_label} CI [{number(result.ci_lower)}, {number(result.ci_upper)}]")
+    else:
+        parts.append("CI unavailable" if en else "未估计置信区间")
+    if result.bootstrap_requested:
+        prefix = "Valid bootstrap draws" if en else "有效重抽"
+        parts.append(f"{prefix} {result.bootstrap_valid}/{result.bootstrap_requested}")
+    return (", " if en else "，").join(parts) + ("." if en else "。")
 
 
 def _T(zh: str, en: str) -> str:
@@ -137,6 +208,12 @@ def _format_ttest(r: TTestResult) -> str:
 
 
 def _format_anova(r: ANOVAResult) -> str:
+    if r.test_type == "mixed" and r.n_subjects:
+        from src.analysis.anova import mixed_report
+        return mixed_report(r, _lang() == "en")
+    if r.test_type == "repeated" and r.n_subjects:
+        from src.analysis.anova import repeated_report
+        return repeated_report(r, _lang() == "en")
     lang = _lang()
     is_en = (lang == "en")
 
@@ -158,19 +235,26 @@ def _format_anova(r: ANOVAResult) -> str:
             f"={f_row['F']}, {group_p_text(p_val, 4)}, {r.effect_size_name}={r.effect_size}）。"
         )
     elif r.test_type == "two_way":
+        import pandas as pd
         parts = []
         for _, row in r.table.iterrows():
-            if row["F"] and row["F"] != "":
-                p = float(row["p"])
-                if is_en:
-                    sig = "significant" if p < 0.05 else "not significant"
-                    parts.append(f"{row['来源']} effect was {sig} (F = {row['F']}, p = {row['p']})")
-                else:
-                    sig = "显著" if p < 0.05 else "不显著"
-                    parts.append(f"{row['来源']}效应{sig}（F={row['F']}, p={row['p']}）")
+            if row["F"] == "" or pd.isna(row["F"]) or row.get("效应") == "error":
+                continue
+            p = float(row["p"])
+            summary = f"F = {group_number(row['F'])}, {group_p_text(p)}"
+            if row.get("ηp²", "") != "":
+                summary += f", ηp² = {group_number(row['ηp²'])}"
+            if row.get("置信区间"):
+                summary += f", {100*r.confidence_level:.10g}% CI {row['置信区间']}"
+            if is_en:
+                sig = "significant" if p < 0.05 else "not significant"
+                parts.append(f"{row['来源']} effect was {sig} ({summary})")
+            else:
+                sig = "显著" if p < 0.05 else "不显著"
+                parts.append(f"{row['来源']}效应{sig}（{summary}）")
         if is_en:
-            return "Two-way ANOVA results:\n" + "\n".join(parts)
-        return "双因素方差分析结果：\n" + "\n".join(parts)
+            return "Two-way ANOVA (Type III)\n" + "\n".join(parts)
+        return "双因素方差分析（Type III）\n" + "\n".join(parts)
     return ""
 
 
@@ -178,33 +262,41 @@ def _format_correlation(r: CorrResult) -> str:
     lang = _lang()
     method = r.method_label(lang)
     n_vars = len(r.corr_matrix)
+    coding = " " + r.coding_label if r.coding_label else ""
     if lang == "en":
         return (
             f"{method} analysis included {n_vars} variables. "
             f"Stars use {'Holm-adjusted' if r.uses_holm else 'unadjusted'} p values "
-            "(*p < .05, **p < .01, ***p < .001)."
+            f"(*p < .05, **p < .01, ***p < .001). {r.confidence_label} Fisher z CI.{coding}"
         )
     basis = "Holm 校正后" if r.uses_holm else "未校正"
-    return f"{method}分析包含 {n_vars} 个变量，星号使用{basis}的 p 值（*p<.05, **p<.01, ***p<.001）。"
+    return f"{method}分析包含 {n_vars} 个变量，采用 {r.confidence_label} Fisher-z 近似区间。{coding} 星号使用{basis}的 p 值（*p<.05, **p<.01, ***p<.001）。"
 
 
 def _format_chi_square(r: ChiSquareResult) -> str:
-    lang = _lang()
-    if lang == "en":
-        sig = "significant" if r.p_value < 0.05 else "not significant"
-        result = (
-            f"A chi-square test of independence revealed a {sig} association "
-            f"between the two variables, "
-            f"χ²({r.df}) = {r.chi_sq:.3f}, p = {r.p_value:.4f}, "
-            f"{r.effect_size_name} = {r.effect_size:.3f}."
-        )
+    english = _lang() == "en"
+    significant = r.p_value < .05
+    if r.test_type == "gof":
+        lead = ("The chi-square goodness-of-fit test " +
+                ("showed a significant deviation from the expected distribution" if significant else
+                 "did not show a significant deviation from the expected distribution")) if english else (
+                    "卡方拟合优度检验显示，观测分布与期望分布差异显著" if significant else
+                    "卡方拟合优度检验未发现观测分布与期望分布有显著差异")
     else:
-        sig = "显著" if r.p_value < 0.05 else "不显著"
-        result = (
-            f"卡方独立性检验结果显示，两个变量之间存在{sig}关联"
-            f"（χ²({r.df})={r.chi_sq:.3f}, p={r.p_value:.4f}, "
-            f"{r.effect_size_name}={r.effect_size:.3f}）。"
-        )
+        lead = ("The chi-square test of independence " +
+                ("showed a significant association" if significant else
+                 "did not show a significant association")) if english else (
+                    "卡方独立性检验显示两个变量之间存在显著关联" if significant else
+                    "卡方独立性检验未发现两个变量之间有显著关联")
+    result = (lead + (", " if english else "，") +
+              f"χ²({r.df}) = {r.chi_sq:.3f}, {group_p_text(r.p_value)}, "
+              f"{r.effect_size_name} = {r.effect_size:.3f}")
+    if r.effect_size_ci_lower is not None and r.effect_size_ci_upper is not None:
+        result += f", 95% CI [{r.effect_size_ci_lower:.3f}, {r.effect_size_ci_upper:.3f}]"
+    result += "." if english else "。"
+    if r.yates_corrected:
+        result += (" Yates' correction applies to the test. V and its interval use uncorrected Pearson χ²."
+                   if english else "检验使用 Yates 连续性校正，V 及其区间采用未校正的 Pearson χ²。")
     if r.warning:
         result += f"\n\n⚠ {r.warning}"
     return result

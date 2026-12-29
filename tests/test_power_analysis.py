@@ -1,42 +1,17 @@
 # -*- coding: utf-8 -*-
-"""src/experiment_design/power_analysis.py 的逆解 N 求解器钉桩（s922-12）。
-
-覆盖任务书点名的四个锚点（2026-09-22 复核，行号全部命中，零漂移）：
-:57 `_solve_n_for_t_test`、:308 `calculate_sample_size`、:352 `format_power_report`、
-:393 `quick_sample_size`；五个逆解器分别是
-`_solve_n_for_t_test`:57 / `_solve_n_for_anova_f`:136 / `_solve_n_for_correlation`:186 /
-`_solve_n_for_chisq`:226 / `_solve_n_for_factorial_anova`:257。
-补测前 tests/ 对这五个符号 + `format_power_report` + `quick_sample_size` **符号级 0 命中**，
-`calculate_sample_size` 只在 `tests/test_ui.py` 出现（实测口径见 result 的「证据」）。
+"""先验样本量求解、报告与快捷接口的回归测试。
 
 钉桩手法=**正代-回代闭合**：让求解器求出 N，再用测试侧独立重写的教科书功效函数把 N 代回去，
 断言①回代值与 `PowerResult.actual_power` 逐位闭合（容差 `TOL_CLOSURE`）②回代值 ≥ 目标效力
 ③（能成立处）N−1 不达标 = 最小性。测试侧重写的是 Cohen(1988)/G*Power 的标准式子
 （非中心 t/F/χ² 与 Fisher-z），不是把实现里的闭包抄一遍——实现改 ncp 或 df 的任一处都会打断闭合。
 
-红线自约（s922-12 建档时零生产码改动；s924-04 翻正亦不动任何可解点公式）：
-本文件登记并钉桩求解器行为，不评判任何样本量结论，也不改判据。
-
-⚠ 补测中发现一处**数值缺陷（s922-12 只读登记）**：`_solve_n_for_t_test` 在若干**标准效应量**下
-曾返回搜索区间上界（独立/配对两族），而不是真解。根因实测：scipy 的 `nct.cdf`
-在「大 df + 大非中心参数」处返回 **NaN** ⇒ `brentq` 抛 `ValueError` ⇒ 旧 `:84-85` 与 `:117-118` 的
-`except ValueError: n = ceil(n_hi)` 兜底把上界当答案返回，且 `actual_power` 本身也可能是 NaN。
-受污染点位（本机实测，全部命中兜底；「真值」= 本模块自己的功效式下首个达标 N，逐点扫描得出）：
-独立 d=0.3/0.5/0.8 → 上界（真值 N=351/128/52），配对 d=0.3/0.4/0.5 → 上界（真值 n=90/52/34）；
-未污染：独立 d=0.1/0.2/0.4、配对 d=0.1/0.15/0.2。
-兜底不随效应量单调出现，因为命中与否取决于 `brentq` 的迭代路径是否走进 NaN 区。
-
-✅ **s924-04 已按设计稿 §4 出口 A′ 落地 t 族**（docs/insights/psy-power-solver-redesign-20260923.md）：
-求解失败不再返回区间上界，而是返回 `PowerResult(solved=False, failure_reason=…)` 哨兵；
-报告遇未解走「无法给出样本量建议」分支；`quick_sample_size` 键集 +1 键（`solved`）。
-原「currently_returns_the_bracket_ceiling / leak_a_nan / inherits_the_ceiling」三组现状桩
-**按第 5 节清单翻正为哨兵断言**（当时红就是提醒，今天已翻正）。
-**未随单修**：anova/相关/卡方/多因素四族仍保留区间上界兜底（设计稿 §3.3 认定同雷，
-本波范围只有 t 族）；独立 t 最小性 D3（`:131` 桩）与坏 design 串（`:225` 桩）不动。
+双侧 t 按可行的整数分组回代。原有超界、数值异常与调用方拒答用例仍须覆盖。
 """
 from __future__ import annotations
 
 import math
+from decimal import Decimal
 
 import numpy as np
 import pytest
@@ -62,7 +37,8 @@ TOL_CLOSURE = 1e-9        # 回代功效 vs 求解器自报 actual_power 的闭�
 # ─────────────────── 测试侧独立重写的功效式（教科书口径） ───────────────────
 def power_independent_t(total_n: float, d: float, alpha: float = ALPHA, ratio: float = 1.0) -> float:
     """两组各自 n1/n2 的非中心 t 双侧效力；ncp = d * sqrt(n1*n2/(n1+n2))。"""
-    n1, n2 = int(total_n // (1 + ratio)), int(total_n - total_n // (1 + ratio))
+    n1 = int(Decimal(str(total_n)) // (1 + Decimal(str(ratio))))
+    n2 = int(total_n) - n1
     n1, n2 = max(n1, 2), max(n2, 2)
     df = n1 + n2 - 2
     ncp = d * np.sqrt(n1 * n2 / (n1 + n2))
@@ -81,7 +57,8 @@ def power_anova(n: float, f: float, k: int, alpha: float = ALPHA,
                 repeated: bool = False, rho: float = 0.5) -> float:
     df1 = k - 1
     df2 = (n - 1) * (k - 1) if repeated else n - k
-    ncp = n * (k / (1 - rho) if repeated else k) * f ** 2
+    # n counts all independent observations, or subjects for repeated measures.
+    ncp = n * (k / (1 - rho) if repeated else 1) * f ** 2
     f_crit = ncf.ppf(1 - alpha, df1, df2, 0)
     return float(1 - ncf.cdf(f_crit, df1, df2, ncp))
 
@@ -133,15 +110,10 @@ def test_solve_n_for_t_test_independent_closes_at_d_020():
     assert r.note == "独立组设计，两组分别394人和394人，共788人"
 
 
-def test_solve_n_for_t_test_independent_is_not_minimal_under_n_minus_one_currently():
-    """现状钉桩：独立 t 的 `power_at_total`（:101-103）用 int() 截断分组 ⇒ **少一个人也可能达标**，
-    所以这一族的「最小 N」只能用 `brentq` 的连续根 + ceil 理解，不能用 N−1 判据反推。
-    N=787 分成 393/394，其效力反而 ≥ N=788 的 394/394 门槛——本例把这条不单调钉在测试里，
-    免得后来人误以为闭合测试已经隐含了最小性。"""
+def test_equal_allocation_minimum_excludes_odd_totals():
     r = _solve_n_for_t_test(0.20, TARGET, ALPHA, paired=False)
-
-    assert power_independent_t(r.required_n - 1, 0.20) >= TARGET          # 注意方向：不是 <
-    assert power_independent_t(r.required_n, 0.20) >= TARGET
+    assert power_independent_t(r.required_n - 2, 0.20) < TARGET
+    assert r.required_n == 2 * r.required_per_group
 
 
 @pytest.mark.parametrize("d", [0.10, 0.15, 0.20])
@@ -157,20 +129,59 @@ def test_solve_n_for_t_test_paired_closes_and_is_minimal(d):
 
 
 @pytest.mark.parametrize("f_effect, k, expected_n", [
-    (0.25, 3, 55),      # G*Power 同输入同值
-    (0.10, 2, 395),
-    (0.40, 4, 22),
+    (0.25, 3, 53),
+    (0.10, 2, 394),
+    (0.40, 4, 19),
+    (0.25, 8, 30),
 ])
 def test_solve_n_for_anova_f_group_between_closes_and_is_minimal(f_effect, k, expected_n):
-    """组间 ANOVA：`required_n` 在这一族是**每组人数**（总 N = n*k，只出现在 note 里）。"""
+    """平衡独立组设计按总人数回代，最小变化为各组同时减少一人。"""
     r = _solve_n_for_anova_f(f_effect, k, TARGET, ALPHA, is_repeated=False)
     n, _ = assert_round_trip(r, lambda n: power_anova(n, f_effect, k))
 
-    assert n == expected_n and r.required_per_group == n
-    assert power_anova(n - 1, f_effect, k) < TARGET
+    assert n == expected_n * k and r.required_per_group == expected_n
+    assert power_anova(n - k, f_effect, k) < TARGET
     assert (r.test_type, r.n_groups, r.df) == ("oneway_anova", k, k - 1)
     assert r.effect_size_name == "Cohen's f"
-    assert f"共N={n * k}" in r.note and "独立组" in r.note
+    assert f"共N={n}" in r.note and "独立组" in r.note
+    report = format_power_report(r)
+    assert f"N = **{n}**" in report and f"n = **{expected_n}**" in report
+    assert f"df1 = {k - 1}" in report and f"df2 = {n - k}" in report
+
+
+def test_oneway_quick_result_agrees_with_two_group_t():
+    # 等组双侧 t 检验的 d=2f，两组单因素 F 检验与之等价。
+    quick = quick_sample_size("anova", 0.25)
+    t = calculate_sample_size("t_test", 0.5)
+    assert quick["solved"] and quick["n_total"] == t.required_n == 128
+    assert quick["n_per_group"] == t.required_per_group == 64
+    assert quick["actual_power"] == round(t.actual_power, 3)
+
+
+@pytest.mark.parametrize("args", [
+    {"n_groups": 1}, {"n_groups": 2.5}, {"effect_size": -0.1},
+    {"effect_size": math.inf}, {"alpha": 0}, {"power": math.nan},
+])
+def test_oneway_invalid_inputs_have_no_recommendation(args):
+    result = calculate_sample_size("anova", **args)
+    assert not result.solved and result.failure_reason and math.isnan(result.actual_power)
+    assert result.required_n == result.required_per_group == 0
+    assert "所需总样本量" not in format_power_report(result)
+
+
+def test_oneway_smallest_group_and_limit():
+    small = calculate_sample_size("anova", 3.0, n_groups=8)
+    assert small.solved and (small.required_n, small.required_per_group) == (16, 2)
+    before, last = (power_anova(n * 3, 0.04, 3) for n in (1999, 2000))
+    r = calculate_sample_size("anova", 0.04, power=(before + last) / 2, n_groups=3)
+    assert r.solved and (r.required_n, r.required_per_group) == (6000, 2000)
+    assert not calculate_sample_size("anova", 0.04, power=last + 1e-5, n_groups=3).solved
+
+
+def test_oneway_nonfinite_distribution_is_not_a_solution(monkeypatch):
+    monkeypatch.setattr("scipy.stats.ncf.sf", lambda *args: math.nan)
+    r = calculate_sample_size("anova", 0.25, n_groups=3)
+    assert not r.solved and math.isnan(r.actual_power) and r.required_n == 0
 
 
 @pytest.mark.parametrize("f_effect, k, rho, expected_n", [
@@ -227,40 +238,72 @@ def test_solve_n_for_factorial_anova_closes_and_is_minimal(design, k, df1, expec
     assert r.note == f"{design}设计，{k}个实验条件，每组{per}人，共{per * k}人"
 
 
-def test_factorial_anova_bad_design_string_falls_back_to_2x2_currently():
-    """现状钉桩：`design` 解析失败（:264-267）静默退成 [2,2]，不抛错——写错 "2*2"/"2x" 也照样出数。"""
-    for bad in ("2*2", "", "abc", "2x"):
-        assert _solve_n_for_factorial_anova(0.25, bad, TARGET, ALPHA).n_groups == 4
+def test_factorial_anova_bad_design_never_invents_a_2x2_design():
+    for bad in ("", "abc", "2x", "3", "2x0", "2x-1"):
+        r = _solve_n_for_factorial_anova(0.25, bad, TARGET, ALPHA)
+        assert not r.solved and r.required_n == 0 and r.n_groups == 0
+        assert "无法给出样本量建议" in format_power_report(r)
 
 
-# ═════════ 二、A′ 哨兵（s924-04 翻正）：t 族不可解不再产上界假数 ═════════
-@pytest.mark.parametrize("d", [0.30, 0.50, 0.60, 0.70, 0.80])
-def test_solve_n_for_t_test_independent_unsolvable_returns_solved_false_sentinel(d):
-    """翻正自 s922-12 的区间上界现状桩：本族求根失败 ⇒ `solved=False` 哨兵。
-    数值字段一律清零/NaN（真值应为 N=351/128/90/67/52，扫描法属出口 B，本波未做）。"""
-    r = _solve_n_for_t_test(d, TARGET, ALPHA, paired=False)
-
-    assert r.solved is False
-    assert r.failure_reason                                      # 失败必须可见、可归因
-    assert r.required_n == 0 and r.required_per_group == 0       # 不再返回搜索上界假数
-    assert r.n_groups == 2 and r.df == 0
-    assert math.isnan(float(r.actual_power))
-    assert "无法求解" in r.note
+@pytest.mark.parametrize("d,total", [(0.30, 352), (0.50, 128), (0.60, 90), (0.70, 68), (0.80, 52)])
+def test_independent_standard_effects(d, total):
+    r = calculate_sample_size("independent_t", d)
+    assert r.solved and not r.failure_reason and r.required_n == total
+    assert_round_trip(r, lambda n: power_independent_t(n, d))
+    assert power_independent_t(total - 2, d) < TARGET
 
 
-@pytest.mark.parametrize("d", [0.30, 0.40, 0.50, 0.60, 0.70, 0.80])
-def test_solve_n_for_t_test_paired_unsolvable_returns_solved_false_sentinel(d):
-    """翻正自配对族上界现状桩（真值 n=90/52/34/24/19/15，同上属 B 口径不在此断言）。"""
-    r = _solve_n_for_t_test(d, TARGET, ALPHA, paired=True)
-
-    assert r.solved is False
-    assert r.failure_reason
-    assert r.required_n == 0 and r.required_per_group == 0 and r.df == 0
-    assert math.isnan(float(r.actual_power))
-    assert "无法求解" in r.note
+@pytest.mark.parametrize("d,total", [(0.30, 90), (0.40, 52), (0.50, 34), (0.60, 24), (0.70, 19), (0.80, 15)])
+def test_paired_standard_effects(d, total):
+    r = calculate_sample_size("paired_t", d)
+    assert r.solved and not r.failure_reason and r.required_n == total
+    assert_round_trip(r, lambda n: power_paired_t(n, d))
+    assert power_paired_t(total - 1, d) < TARGET
 
 
-@pytest.mark.parametrize("paired, d", [(False, 0.80), (True, 0.30)])
+@pytest.mark.parametrize("ratio,a,b", [(0.5, 95, 48), (1.5, 53, 80), (2, 48, 96), (3, 43, 129)])
+def test_unequal_t_allocation_and_report(ratio, a, b):
+    r = calculate_sample_size("t_test", 0.5, ratio=ratio)
+    assert r.solved and (r.required_per_group, r.required_n, r.df) == (a, a + b, a + b - 2)
+    assert_round_trip(r, lambda n: power_independent_t(n, 0.5, ratio=ratio))
+    previous = a - 1 + math.ceil((a - 1) * ratio)
+    assert power_independent_t(previous, 0.5, ratio=ratio) < TARGET
+    report = format_power_report(r)
+    assert f"两组分别{a}人和{b}人" in report and "每组样本量" not in report
+
+
+def test_decimal_ratio_does_not_round_exact_110_up_to_111():
+    # 1.1 * 100 在二进制浮点中略大于 110。用独立分布计算相邻两档的中点。
+    p99 = power_independent_t(208, 0.4, ratio=1.1)
+    p100 = power_independent_t(210, 0.4, ratio=1.1)
+    r = calculate_sample_size("t_test", 0.4, power=(p99 + p100) / 2, ratio=1.1)
+    assert r.solved and (r.required_per_group, r.required_n) == (100, 210)
+    assert r.actual_power == pytest.approx(p100, abs=TOL_CLOSURE)
+
+
+@pytest.mark.parametrize("paired", [True, False])
+def test_t_search_includes_last_feasible_group_size(paired):
+    def reference(n):
+        return power_paired_t(n, 0.05) if paired else power_independent_t(2 * n, 0.05)
+
+    previous, last = reference(1999), reference(2000)
+    result = _solve_n_for_t_test(0.05, (previous + last) / 2, ALPHA, paired)
+    assert result.solved and result.required_per_group == 2000
+    assert result.actual_power == pytest.approx(last, abs=TOL_CLOSURE)
+    assert not _solve_n_for_t_test(0.05, last + 1e-5, ALPHA, paired).solved
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"ratio": 0}, {"ratio": -1}, {"ratio": math.inf}, {"ratio": 1e-8}, {"ratio": 4000},
+    {"alpha": 1}, {"alpha": 0}, {"power": math.nan}, {"effect_size": math.inf},
+])
+def test_bad_t_input_never_emits_sample_size(kwargs):
+    r = calculate_sample_size("t_test", **kwargs)
+    assert not r.solved and r.failure_reason
+    assert r.required_n == r.required_per_group == r.df == 0 and math.isnan(r.actual_power)
+
+
+@pytest.mark.parametrize("paired, d", [(False, 0.03), (True, 0.02)])
 def test_t_test_unsolved_report_cannot_leak_fake_green(paired, d):
     """翻正自 NaN 假绿现状桩：未解点报告走「无法给出样本量建议」分支，
     既不出现 `1-β ≈ nan`，也不出现「✅ 实际效力达到目标水平。」。
@@ -334,7 +377,7 @@ def test_calculate_sample_size_rejects_unknown_test_type():
 # ═════════════════ 四、quick_sample_size / format_power_report 快照 ═════════════════
 def test_quick_sample_size_keyset_and_mirrors_calculate_sample_size():
     """键集合契约 + 与 :308 的逐字段同源（quick 只是薄封装，不许自己另算一套）。
-    s924-04 起键集 +1 键 `solved`（A′ 哨兵）；t_test@0.30 落在不可解区 ⇒ 走哨兵镜像分支。"""
+    s924-04 起键集 +1 键 `solved`（A′ 哨兵）。"""
     keys = {"test", "n_total", "n_per_group", "n_groups", "effect_label",
             "actual_power", "note", "solved"}
     for test_type in ("correlation", "chisq", "t_test", "rm_anova", "factorial"):
@@ -365,14 +408,10 @@ def test_quick_sample_size_snapshot_correlation_r_030():
     }
 
 
-def test_quick_sample_size_defaults_to_d_half_now_reports_unsolved():
-    """翻正自缺省路径现状桩：缺省 d=0.5 落在不可解区 ⇒ `solved=False`、`n_total=0`，
-    不再把搜索区间上界当答案透出（这条钉的正是「不传参用户」拿到的数）。"""
+def test_quick_sample_size_defaults_to_d_half():
     d = quick_sample_size("t_test")
-
-    assert d["solved"] is False
-    assert d["n_total"] == 0 and d["n_per_group"] == 0 and d["n_groups"] == 2
-    assert math.isnan(d["actual_power"])
+    assert d["solved"] and (d["n_total"], d["n_per_group"], d["n_groups"]) == (128, 64, 2)
+    assert d["actual_power"] == pytest.approx(0.801)
 
 
 def test_format_power_report_snapshot_single_group():
@@ -442,21 +481,19 @@ def _fake_t_output(effect, df_value, test_type="independent_ttest"):
 
 class TestPostHocUnsolvedSentinel:
     def test_independent_t_unsolvable_effect_returns_solved_false_without_needed_key(self):
-        """观察 d=0.5（不可解区）⇒ solved 存在且为 False，且 **不再返回区间上界假数**
-        （n_needed_for_080 键整个不出现）。"""
-        ph = post_hoc_power.estimate_post_hoc(_fake_t_output(0.5, 28))
+        ph = post_hoc_power.estimate_post_hoc(_fake_t_output(0.05, 28))
 
         assert ph is not None
         assert "solved" in ph and ph["solved"] is False
         assert "n_needed_for_080" not in ph
         assert ph["needs_more_n"] is False
         assert "拒答" in ph["skipped_reason"]
-        assert ph["observed_n"] == 30 and ph["observed_effect"] == 0.5
+        assert ph["observed_n"] == 30 and ph["observed_effect"] == 0.05
         assert ph["footnote"]
 
     def test_paired_t_unsolvable_effect_returns_solved_false(self):
         ph = post_hoc_power.estimate_post_hoc(
-            _fake_t_output(0.3, 29, test_type="paired_ttest"))
+            _fake_t_output(0.05, 29, test_type="paired_ttest"))
 
         assert ph["solved"] is False and "n_needed_for_080" not in ph
         assert ph["observed_n"] == 30

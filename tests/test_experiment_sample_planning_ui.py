@@ -16,6 +16,19 @@ render_experiment_design_ui()
 """
 
 
+def test_oneway_report_and_sensitivity_table_agree_on_total():
+    at = AppTest.from_string(_SCRIPT, default_timeout=30).run()
+    at.selectbox(key="gp_test_type").select("oneway_anova").run()
+    at.number_input(key="gp_es").set_value(0.25)
+    at.number_input(key="gp_k").set_value(3)
+    at.button(key="gp_run").click().run()
+    assert not at.exception
+    report = next(m.value for m in at.markdown if "所需总样本量" in m.value)
+    assert "N = **159**" in report and "n = **53**" in report
+    table = next(d.value for d in at.dataframe if "所需总样本量 N" in d.value)
+    assert table.loc[table["效应量"] == 0.25, "所需总样本量 N"].tolist() == [159]
+
+
 def _draft(design_hint="被试内设计"):
     at = AppTest.from_string(_SCRIPT, default_timeout=30).run()
     at.text_area(key="exp_topic").set_value("声音提示对大学生视觉任务反应时的影响")

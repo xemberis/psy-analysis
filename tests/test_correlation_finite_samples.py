@@ -88,7 +88,10 @@ def test_point_biserial_does_not_overwrite_measurements():
     frame = pd.DataFrame({"_binary": [0, 1, 2, 3, 4, np.inf, 7], "group": [1, 1, 1, 0, 0, 0, np.inf]})
     result = point_biserial_corr(frame, "_binary", "group")
     assert result.n_matrix.iat[0, 1] == 5
-    assert result.corr_matrix.iat[0, 1] == .866
+    # 原来按首行出现顺序把 1 反编码成 0。数值二分类应保留 0/1 方向。
+    pair = frame.iloc[:5]
+    assert result.corr_matrix.iat[0, 1] == round(pair["_binary"].corr(pair["group"]), 3)
+    assert result.corr_matrix.iat[0, 1] == -.866
 
 
 def test_card_uses_saved_marks_even_at_rounded_boundary_and_supports_legacy():

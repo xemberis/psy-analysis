@@ -12,7 +12,7 @@
 
 真实求解器给出的哨兵在本文件里只被**读取**，不构造、不改动：
 - d=0.2 独立 t ⇒ `solved=True`（正常解）
-- d=0.8 独立 t ⇒ `solved=False`，原因「迭代进入 NaN 发散区」（无解：求解器不可解）
+- d=0.8 正常求解，另注入分布函数 NaN 检查数值异常的拒答路径
 - d=0.05 独立 t ⇒ `solved=False`，原因「超出搜索区间上界 4000（欠配）」（欠解：区间内无变号点）
 引擎的 `effect_size_expected` 字符串表只能取到 0.2/0.5/0.8（见 `design_engine.py:147`），
 「欠解」这一态在字符串 API 上不可达 ⇒ 该例用 monkeypatch 把**真实** PowerResult 注进
@@ -48,12 +48,13 @@ def _build(effect_size_expected="medium"):
 
 # ═══════════════ ①正常解：d=0.2，求解器给数 ⇒ 引擎照旧出数 ═══════════════
 
-def test_normal_solve_passes_numbers_through_unchanged():
+@pytest.mark.parametrize("size", ["small", "medium", "large"])
+def test_normal_solve_passes_numbers_through_unchanged(size):
     """求解成功 ⇒ 调用方取 required_n/required_per_group，三处出口与哨兵前完全一致。"""
-    eng, d, report = _build("small")
+    eng, d, report = _build(size)
     pr = d.power_result
 
-    assert pr.solved is True, "夹具漂移：d=0.2 的独立 t 本应可解，请先复核求解器再改断言"
+    assert pr.solved is True, "夹具漂移：常见效应量的独立 t 本应可解，请先复核求解器再改断言"
     assert d.power_solved is True
     assert d.power_failure_reason == ""
     # 同源比较：引擎字段 == 求解器字段（不写死任何统计数值）
@@ -70,12 +71,13 @@ def test_normal_solve_passes_numbers_through_unchanged():
 
 # ═══════════════ ②无解：d=0.8 NaN 发散 ⇒ 三处出口全部拒答 ═══════════════
 
-def test_unsolved_nan_divergence_engine_refuses_to_emit_numbers():
+def test_unsolved_nan_divergence_engine_refuses_to_emit_numbers(monkeypatch):
     """求解器返回未解哨兵 ⇒ 引擎不得把 required_n=0 当成计划量往下送（台账 215①）。"""
+    monkeypatch.setattr("scipy.stats.ncf.sf", lambda *args: float("nan"))
     eng, d, report = _build("large")
     pr = d.power_result
 
-    assert pr.solved is False, "夹具漂移：d=0.8 走 A′ 未解分支，若已可解请连带复核本文件三例"
+    assert pr.solved is False
     assert "NaN" in pr.failure_reason
     assert d.power_solved is False
     assert d.power_failure_reason == pr.failure_reason

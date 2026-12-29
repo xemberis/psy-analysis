@@ -9,6 +9,7 @@
 import logging
 import numpy as np
 import pandas as pd
+from .group_sample import finite_measurement, group_p_text, missing_group_mask
 from scipy import stats as sp_stats
 from typing import List, Optional, Tuple
 from dataclasses import dataclass, field
@@ -52,6 +53,11 @@ class HLMResult:
     lrt_chi2: Optional[float] = None
     lrt_df: Optional[int] = None
     lrt_p: Optional[float] = None
+    response: str = ""
+    predictors: List[str] = field(default_factory=list)
+    cluster_sizes: List[int] = field(default_factory=list)
+    numeric_group: bool = False
+    has_interactions: bool = False
 
 
 def _patsy_col(name: str) -> str:
@@ -103,13 +109,17 @@ def run_hlm(
     all_pred_cols = list(dict.fromkeys(list(fixed_effects) + extra_cols))
 
     # 数据清洗
-    df_clean = df[[dv, group_col] + all_pred_cols].dropna().copy()
+    df_clean = df.loc[~missing_group_mask(df[group_col]), [dv, group_col] + all_pred_cols].copy()
     for col in [dv] + all_pred_cols:
-        df_clean[col] = pd.to_numeric(df_clean[col], errors="coerce")
+        df_clean[col] = finite_measurement(df_clean[col])
     df_clean = df_clean.dropna()
+    if isinstance(df_clean[group_col].dtype, pd.CategoricalDtype):
+        df_clean[group_col] = df_clean[group_col].cat.remove_unused_categories()
 
     # 中心化处理
     cent = (centering or "none").lower().strip()
+    if cent not in ("none", "cwc", "cgm"):
+        raise ValueError("多层模型的中心化选项无效。")
     if cent == "cwc":
         for col in all_pred_cols:
             # 仅对存在组内变异的 Level-1 变量做组均值中心化，Level-2 组常数变量改做总均值中心化
@@ -126,6 +136,8 @@ def run_hlm(
     groups = df_clean[group_col].unique()
     n_groups = len(groups)
     group_sizes = df_clean.groupby(group_col).size()
+    if n_groups < 2 or n_total <= n_groups:
+        raise ValueError("多层模型至少需要两个有效分组，并有组内重复观测。")
     avg_cluster_size = group_sizes.mean()
 
     # 预计算 ICC（空模型）
@@ -135,7 +147,7 @@ def run_hlm(
     rs_list = [c for c in (random_slopes or []) if c in all_pred_cols]
 
     if _HAS_MIXEDLM and use_mixedlm:
-        return _run_mixedlm(
+        res = _run_mixedlm(
             df_clean, dv, group_col, all_pred_cols,
             n_groups, n_total, avg_cluster_size, icc, design_effect,
             centering=cent,
@@ -145,8 +157,13 @@ def run_hlm(
     else:
         res = _run_ols_approximation(df_clean, dv, group_col, all_pred_cols,
                                      n_groups, n_total, avg_cluster_size, icc, design_effect)
-        res.centering = cent
-        return res
+    res.centering = cent
+    res.response = dv
+    res.has_interactions = bool(cross_level_interactions)
+    res.predictors = all_pred_cols
+    res.numeric_group = pd.api.types.is_numeric_dtype(df_clean[group_col])
+    res.cluster_sizes = sorted(int(size) for size in group_sizes if size)
+    return res
 
 
 def _run_mixedlm(
@@ -209,7 +226,7 @@ def _run_mixedlm(
             "系数": np.round(fe_vals, 4),
             "标准误": np.round(bse_vals, 4),
             "z值": np.round(z_vals, 3),
-            "p值": np.round(p_vals, 4),
+            "p值": p_vals,
         }).reset_index(drop=True)
 
         # 随机效应方差
@@ -243,16 +260,21 @@ def _run_mixedlm(
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                null_m = MixedLM.from_formula(f"{_patsy_col(dv)} ~ 1", groups=group_col, data=df, re_formula="1")
+                # Test the fixed terms only. Removing random slopes as well would
+                # change the covariance model and invalidate the fixed-effect df.
+                null_m = MixedLM.from_formula(f"{_patsy_col(dv)} ~ 1", groups=group_col, data=df, re_formula=re_formula)
                 null_fit = null_m.fit(reml=False, method=["lbfgs", "powell"], maxiter=150)
                 full_ml = MixedLM.from_formula(patsy_formula, groups=group_col, data=df, re_formula=re_formula).fit(
                     reml=False, method=["lbfgs", "powell"], maxiter=150
                 )
-                d_ll = max(0.0, 2.0 * (float(full_ml.llf) - float(null_fit.llf)))
-                d_df = max(1, int(len(full_ml.fe_params) - len(null_fit.fe_params)))
-                lrt_chi2 = round(d_ll, 3)
+                d_ll = 2.0 * (float(full_ml.llf) - float(null_fit.llf))
+                d_df = len(full_ml.fe_params) - len(null_fit.fe_params)
+                if (not full_ml.converged or not null_fit.converged or not np.isfinite(d_ll)
+                        or d_ll < -1e-7 or d_df < 1):
+                    raise ValueError("固定效应比较的拟合结果无效")
+                lrt_chi2 = max(0., d_ll)
                 lrt_df = d_df
-                lrt_p = round(float(sp_stats.chi2.sf(d_ll, d_df)), 4)
+                lrt_p = float(sp_stats.chi2.sf(lrt_chi2, d_df))
         except Exception as exc:
             logger.debug("HLM ML LRT skipped: %s", exc)
 
@@ -349,9 +371,9 @@ def _run_ols_approximation(
             "系数": result.params.values.round(4),
             "标准误†": bse.values.round(4),
             "t值†": (result.params / bse).round(3),
-            "p值†": (2 * sp_stats.t.sf(
+            "p值†": 2 * sp_stats.t.sf(
                 np.abs(result.params / bse), max(1, n_total - len(predictors) - 1)
-            )).round(4),
+            ),
         }).reset_index(drop=True)
 
         return HLMResult(
@@ -440,54 +462,42 @@ def _compute_icc_anova(df: pd.DataFrame, dv: str, group_col: str) -> float:
 
 def format_hlm_report(result: HLMResult) -> str:
     """生成 HLM 结果的 APA7 格式中文报告"""
-    lines = [
-        "## 分层线性模型（HLM）分析结果",
-        "",
-        f"模型类型：两水平随机截距模型",
-    ]
-
+    kind = "两水平随机截距模型"
     if not result.is_mixedlm:
-        lines.append("⚠ **注意**：以下结果为非严格HLM的近似估计。")
-
-    lines.extend([
-        f"公式：{result.formula}",
-        f"组数：{result.n_groups}（总样本 N = {result.n_total}）",
-        f"平均组内样本量：{result.avg_cluster_size}",
-        f"收敛：{'是' if result.converged else '否'}",
-        f"对数似然：{result.log_likelihood}",
-        f"组内相关系数 ICC(1)：{result.icc:.3f}",
-        f"设计效应（DEFF）：{result.design_effect:.3f}",
-        "",
-        "### 固定效应",
-        "",
-    ])
-
-    # 固定效应表格
-    if not result.fixed_effects.empty:
-        fe = result.fixed_effects
-        lines.append("| 参数 | 系数 | 标准误 | z/t值 | p值 |")
-        lines.append("|------|------|--------|-------|-----|")
+        kind = "OLS 近似" if result.converged else "仅报告空模型组内相关和设计效应"
+    elif result.random_slopes:
+        kind = "两水平随机截距与随机斜率模型，随机斜率为 " + "、".join(result.random_slopes)
+    center = {"none": "未中心化", "cgm": "总均值中心化",
+              "cwc": "组均值中心化，组内常量按总均值中心化"}.get(result.centering, "未记录")
+    lines = [
+        "## 分层线性模型（HLM）分析结果", "",
+        kind, center, result.formula,
+        f"分组变量为 {result.group_var}，共 {result.n_groups} 组，N = {result.n_total}。",
+        f"平均每组 {result.avg_cluster_size} 条观测。",
+        "拟合已收敛。" if result.converged else "拟合未收敛，请勿据此作推断。",
+        f"空模型 ICC(1) = {result.icc:.3f}，设计效应 = {result.design_effect:.3f}。",
+    ]
+    if result.converged:
+        lines.append(f"对数似然 = {result.log_likelihood:g}")
+    fe = result.fixed_effects
+    if not fe.empty:
+        se_col = next(c for c in fe if "标准误" in c)
+        stat_col = next(c for c in fe if c.lower().startswith(("z", "t")))
+        p_col = next(c for c in fe if "p值" in c)
+        lines.extend(["", "### 固定效应", "",
+                      f"| 参数 | 系数 | {se_col} | {stat_col} | {p_col} |",
+                      "|------|------|-------|------|------|"])
         for _, row in fe.iterrows():
-            p_str = f"{row['p值']:.4f}" if row['p值'] >= 0.001 else "< .001"
-            se_col = [c for c in fe.columns if "标准误" in c][0]
-            z_col = [c for c in fe.columns if "z" in c.lower() or "t" in c.lower()][0]
-            p_col = [c for c in fe.columns if "p值" in c][0]
-            lines.append(
-                f"| {row['参数']} | {row['系数']:.4f} | {row[se_col]:.4f} | "
-                f"{row[z_col]:.3f} | {p_str} |"
-            )
-        lines.append("")
-
-    lines.extend([
-        f"### 随机效应",
-        f"",
-        f"组间方差（τ₀₀）：{result.random_effect_var:.4f}",
-        f"组内方差（σ²）：{result.residual_var:.4f}",
-        f"",
-        f"*注：ICC(1) = {result.icc:.3f} 表示{result.icc*100:.1f}%的{result.formula.split('~')[0].strip()}"
-        f"总变异可归因于组间差异。设计效应 {result.design_effect:.2f} > 2.0 表明"
-        f"有必要使用多层模型而非常规OLS回归。*",
-    ])
+            p_str = group_p_text(float(row[p_col])).removeprefix("p = ").removeprefix("p ")
+            lines.append(f"| {row['参数']} | {row['系数']:.4f} | {row[se_col]:.4f} | "
+                         f"{row[stat_col]:.3f} | {p_str} |")
+    if result.is_mixedlm:
+        lines.extend(["", "### 随机效应", "",
+                      f"随机截距方差 τ₀₀ = {result.random_effect_var:.4f}",
+                      f"残差方差 σ² = {result.residual_var:.4f}"])
+        if result.lrt_chi2 is not None and result.lrt_df is not None and result.lrt_p is not None:
+            lines.append(f"固定效应似然比检验 Δχ²({result.lrt_df}) = {result.lrt_chi2:.3f}，"
+                         f"{group_p_text(result.lrt_p)}。")
 
     if result.warning:
         lines.append(f"\n{result.warning}")

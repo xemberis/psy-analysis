@@ -4,7 +4,7 @@
 红线编号与问题定义见 docs/optimization/2026-09-04/02-psy-analysis-优化方案.md 第 6 节：
   ◆1 independent_ttest 等方差分支的 CI 口径
   ◆2 Cohen's d 的 CI 非中心 t 反解口径
-  ◆6 chi_square_v_ci 的 NCP 边界截断（下界截 0；极小 χ² 时上界亦为 0）
+  ◆6 chi_square_v_ci 的 NCP 边界（下界可截 0，上界无根时区间不可用）
   ◆7 CI 下界 falsy 语义（0.0 与 None 的边界契约）
 
 CHARACTERIZATION：这些断言固化的是"现状"，不是"正确值"。
@@ -64,12 +64,15 @@ class TestRedline2CohensDCI:
 
 
 class TestRedline6NCPTruncation:
-    """◆6 NCP 边界截断：下界截 0 是文档行为；极小 χ² 时上界=0 是可疑现状。"""
+    """◆6 不将缺少上界误报为零宽度置信区间。"""
 
-    def test_naeff_upper_clamped_to_zero(self):
-        # χ²=0.05（df=2, n=100, k_min=1）：NCP 上界同样截断为 0 —— 现状可疑，
-        # 期望修复后上界 > 0（χ² 再小其上置信界也应为正）。
-        assert chi_square_v_ci(0.05, 2, 100, 1) == (0.0, 0.0)
+    def test_no_upper_solution_is_unavailable(self):
+        from math import exp
+        # df=2 的中心分布 CDF 为 1-exp(-x/2)，非中心参数增加只会让该 CDF 更小。
+        assert 1 - exp(-0.05 / 2) < .025
+        assert chi_square_v_ci(0.05, 2, 100, 1) == (None, None)
+        lo, hi = chi_square_v_ci(0.06, 2, 100, 1)
+        assert lo == 0 and hi > 0
 
     def test_lower_clamped_to_zero(self):
         # 中等效应：下界截 0（文档声明的行为），上界为正。

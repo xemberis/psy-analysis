@@ -69,9 +69,11 @@ def _model_test(model):
     y = y - y[0]
     x -= x.mean(axis=0)
     y -= y.mean()
-    beta = np.linalg.lstsq(x, y, rcond=None)[0]
+    # 设计矩阵已检查满秩。直接投影到列空间，避免反解系数后再乘回
+    # 设计矩阵放大舍入误差，导致完全拟合也产生极大的 F 统计量。
+    q, _ = np.linalg.qr(x, mode="reduced")
     tolerance = np.finfo(float).eps * max(x.shape) * np.linalg.norm(y)
-    if np.linalg.norm(y - x @ beta) <= tolerance:
+    if np.linalg.norm(y - q @ (q.T @ y)) <= tolerance:
         return None, None
     if not np.isfinite([model.rsquared, model.rsquared_adj, model.fvalue, model.f_pvalue]).all():
         raise RegressionInputError("回归统计量无法计算，请检查数据的数值尺度。")

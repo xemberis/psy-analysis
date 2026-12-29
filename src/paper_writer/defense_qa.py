@@ -11,6 +11,16 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from src.analysis.method_catalog import resolve_method_id
+from .anova_evidence import ANOVA_TESTS, anova_evidence
+from .correlation_evidence import CORRELATION_TESTS, correlation_evidence
+from .categorical_evidence import CATEGORICAL_TESTS, categorical_evidence
+from .regression_evidence import REGRESSION_TESTS, regression_evidence
+from .reliability_evidence import RELIABILITY_TESTS, reliability_evidence
+from .rank_evidence import RANK_TESTS, rank_evidence
+from .moderation_evidence import moderation_evidence
+from .qa_fields import count, get, number, p, valid
+from .ttest_evidence import T_TESTS, ttest_evidence
 from .defense_qa_kb import (
     CATEGORIES, CATEGORY_FALLBACK_QA, DIFFICULTY_LEVELS, DIFFICULTY_ORDER,
     GENERIC_QA, TEST_SPECIFIC_QA, QATemplate, difficulty_emoji,
@@ -18,6 +28,8 @@ from .defense_qa_kb import (
 
 
 REQUIRED_CATEGORIES = ("method", "data", "effect", "infer")
+EVIDENCE_METHODS = (*T_TESTS, *ANOVA_TESTS, *CORRELATION_TESTS, *CATEGORICAL_TESTS,
+                    *REGRESSION_TESTS, *RELIABILITY_TESTS, *RANK_TESTS, "moderation", "ancova")
 
 
 @dataclass
@@ -72,19 +84,6 @@ def _classify_effect_size(value: float, kind: str) -> tuple[str, str]:
     return "中等", "明显"
 
 
-def _judge_alpha(alpha: float) -> tuple[str, str]:
-    """Cronbach α 等级判断，返回 (评判, 信度水平)。"""
-    if alpha >= 0.90:
-        return "属于优秀水平", "优秀"
-    if alpha >= 0.80:
-        return "属于良好水平", "良好"
-    if alpha >= 0.70:
-        return "处于可接受水平", "可接受"
-    if alpha >= 0.60:
-        return "勉强可接受但偏低，建议修订量表", "勉强"
-    return "低于可接受标准（<.70），不建议直接使用", "不足"
-
-
 def _judge_kmo(kmo: float) -> str:
     if kmo >= 0.9:
         return "极佳"
@@ -97,147 +96,93 @@ def _judge_kmo(kmo: float) -> str:
     return "不适合做因素分析"
 
 
+def _qa_method(output, ctx):
+    raw = ctx.get("test_type") or output.get("test_type", "")
+    kind = resolve_method_id(raw)
+    if kind == "repeated_measures_anova":
+        return "repeated_anova"
+    if kind == "chi_square":
+        return "chi_square_independence"
+    return kind if kind in EVIDENCE_METHODS else raw
+
+
 def _extract_stats(plan, output: dict, ctx: dict) -> Dict[str, Any]:
     """从 output / ctx / result 中抽取所有占位符可能用到的字段。"""
     stats: Dict[str, Any] = {}
     result = output.get("result") if output else None
 
-    test_type = ctx.get("test_type") or output.get("test_type", "")
+    test_type = _qa_method(output, ctx)
     stats["method"] = ctx.get("test_name_zh") or output.get("test_name_zh", "本研究采用的检验")
     stats["test_type"] = test_type
     stats["n"] = ctx.get("sample_size", "—")
     stats["dv"] = ctx.get("dv") or "因变量"
     stats["iv"] = ctx.get("iv") or "自变量"
-    stats["population"] = "目标人群"
-    stats["design_type"] = "横断面相关研究"
-    stats["design_limit"] = "横断面设计无法揭示因果关系"
-    stats["measurement_limit"] = "测量工具均为自陈量表，可能存在共同方法偏差"
-    stats["causal_judgment"] = "无法直接得出因果结论"
-    stats["practical_meaning"] = "中等"
+    if test_type in T_TESTS:
+        stats.update(ttest_evidence(test_type, output))
+        return stats
+    if test_type in ANOVA_TESTS:
+        stats.update(anova_evidence(test_type, output))
+        return stats
+    if test_type in CORRELATION_TESTS:
+        stats.update(correlation_evidence(test_type, result))
+        return stats
+    if test_type in CATEGORICAL_TESTS:
+        stats.update(categorical_evidence(test_type, result))
+        return stats
+    if test_type in REGRESSION_TESTS:
+        stats.update(regression_evidence(test_type, result))
+        return stats
+    if test_type in RELIABILITY_TESTS:
+        stats.update(reliability_evidence(test_type, result if result is not None else output))
+        return stats
+    if test_type in RANK_TESTS:
+        stats.update(rank_evidence(test_type, result))
+        return stats
+    if test_type == "moderation":
+        stats.update(moderation_evidence(output.get("plan") or plan, result))
+        return stats
+    if test_type == "ancova":
+        from src.output.ancova_summary import ancova_evidence
+        stats.update(ancova_evidence(result, get(output.get("plan") or plan, "covariates")))
+        return stats
 
-    # 效应量解析
-    es = output.get("effect_size") if output else None
-    if es is None and result is not None:
-        es = getattr(result, "effect_size", None)
-    es_name = output.get("effect_size_name") if output else None
-    if es_name is None and result is not None:
-        es_name = getattr(result, "effect_size_name", "")
-
-    if isinstance(es, (int, float)):
+    n = get(result, "n_used")
+    if count(n) and n > 0:
+        stats["sample_note"] = f"本次检验有效样本量为 {int(n)}。"
+    elif count(stats["n"]) and stats["n"] > 0:
+        stats["sample_note"] = f"页面记录样本量为 {int(stats['n'])}，需对照实际纳入数。"
+    else:
+        stats["sample_note"] = "未提供可核对的样本量。"
+    prob = p(get(result, "p_value", output.get("p_value")))
+    stats["probability_note"] = f"本次记录的 {prob}。" if prob else "未提供可核对的单项 p 值。"
+    es = get(result, "effect_size", output.get("effect_size"))
+    name = get(result, "effect_size_name", output.get("effect_size_name"))
+    stats["effect_note"] = "未提供可核对的效应量。"
+    if valid(es):
+        stats["effect_note"] = f"{name or '效应量'} = {number(es)}。"
         stats["effect_size"] = float(es)
-        es_kind = "r" if test_type and "corr" in test_type else (
-            "eta_sq" if test_type and "anova" in test_type else "d"
-        )
-        label, meaning = _classify_effect_size(float(es), es_kind)
-        stats["effect_label"] = label
-        stats["practical_meaning"] = meaning
-        if es_kind == "eta_sq":
-            stats["effect_pct"] = abs(float(es)) * 100
-    else:
-        stats["effect_size"] = 0.0
-        stats["effect_label"] = "—"
-        stats["effect_pct"] = 0.0
+        kind = "eta_sq" if test_type and "anova" in test_type else "d"
+        stats["effect_label"], _ = _classify_effect_size(float(es), kind)
 
-    # t 检验：方差齐性
-    if test_type == "independent_ttest" and result is not None:
-        eq = getattr(result, "assumption_equal_var", None) or {}
-        if eq.get("passed", True):
-            stats["levene_status"] = (
-                f"通过（Levene F={eq.get('statistic', '—')}, p={eq.get('p_value', '—')}）"
-            )
-            stats["welch_note"] = "符合方差齐性假设，使用标准 t 检验。"
-        else:
-            stats["levene_status"] = (
-                f"未通过（Levene F={eq.get('statistic', '—')}, p={eq.get('p_value', '—')}）"
-            )
-            stats["welch_note"] = (
-                "方差不齐，已自动使用 Welch 校正 t 检验，"
-                "Welch 调整自由度，对方差不齐稳健，结果依然可信。"
-            )
-    else:
-        stats["levene_status"] = "—"
-        stats["welch_note"] = "—"
+    if test_type in ("mediation", "serial_mediation", "process_model6"):
+        from src.output.mediation_summary import defense_intervals
 
-    # ANOVA：组数 + 事后检验
-    if test_type == "one_way_anova":
-        from math import comb
-        # 估计组数：从 group_stats 或 post_hoc 推断
-        n_groups = 3
-        if result is not None:
-            gs = getattr(result, "group_stats", None)
-            if gs is not None and hasattr(gs, "shape"):
-                n_groups = max(2, gs.shape[0])
-        stats["n_groups"] = n_groups
-        stats["n_pairs"] = comb(n_groups, 2)
-        stats["family_error"] = 1 - (1 - 0.05) ** stats["n_pairs"]
-
-        ph = getattr(result, "post_hoc", None) if result is not None else None
-        if ph is not None and hasattr(ph, "empty") and not ph.empty:
-            stats["tukey_result"] = f"共 {len(ph)} 组两两比较，详见结果表"
-        else:
-            stats["tukey_result"] = "（待补充）"
-
-    # 相关
-    if test_type and "corr" in test_type:
-        cm = getattr(result, "corr_matrix", None) if result is not None else None
-        if cm is not None and hasattr(cm, "shape") and cm.shape[0] >= 2:
-            stats["r"] = float(cm.iloc[0, 1])
-            label, meaning = _classify_effect_size(stats["r"], "r")
-            stats["effect_label"] = label
-            stats["practical_meaning"] = meaning
-            stats["var1"] = cm.columns[0]
-            stats["var2"] = cm.columns[1]
-        else:
-            stats["r"] = 0.0
-            stats["var1"] = "变量 1"
-            stats["var2"] = "变量 2"
-
-    # 配对
-    if test_type == "paired_ttest":
-        stats["condition1"] = "前测"
-        stats["condition2"] = "后测"
-        stats["normality_status"] = "通过（Shapiro-Wilk p>.05）"
-
-    # 中介
-    if test_type == "mediation" and result is not None:
-        ci = getattr(result, "bootstrap_ci", None)
-        if ci is not None and hasattr(ci, "iloc") and len(ci) > 0:
-            row = ci.iloc[0]
-            stats["ci_lower"] = float(row.get("CI下限", 0))
-            stats["ci_upper"] = float(row.get("CI上限", 0))
-            stats["mediation_type"] = (
-                "完全" if abs(float(row.get("B", 0))) > 0.3 else "部分"
-            )
-        else:
-            stats["ci_lower"] = 0.0
-            stats["ci_upper"] = 0.0
-            stats["mediation_type"] = "部分"
-        stats["mediator"] = "中介变量 M"
-
-    # 信度
-    if test_type == "cronbach_alpha":
-        alpha_val = float(es) if isinstance(es, (int, float)) else 0.0
-        stats["alpha"] = alpha_val
-        judge, level = _judge_alpha(alpha_val)
-        stats["alpha_judge"] = judge
-        stats["reliability_level"] = level
-        stats["construct"] = ctx.get("construct_name") or "目标构念"
+        stats["mediation_intervals"] = defense_intervals(result)
 
     # EFA
-    if test_type == "efa":
-        kmo = output.get("kmo", 0.7) if output else 0.7
-        stats["kmo"] = float(kmo)
-        stats["kmo_judge"] = _judge_kmo(stats["kmo"])
-        stats["bartlett_p"] = "p<.001"
-        stats["n_factors"] = output.get("n_factors", 3) if output else 3
+    if test_type in ("efa", "exploratory_factor_analysis"):
+        from src.analysis.efa_evidence import Diagnostics, variance_percent
 
-    # 卡方
-    if test_type == "chi_square_independence":
-        warning = getattr(result, "warning", "") if result is not None else ""
-        if warning:
-            stats["expected_freq_status"] = "存在期望频数偏低的单元格，需谨慎解读"
-        else:
-            stats["expected_freq_status"] = "所有单元格期望频数均 ≥ 5，符合卡方检验前提"
+        source = result if result is not None else output
+        diag = Diagnostics(source)
+        stats["kmo"] = diag.kmo_text
+        stats["kmo_judge"] = _judge_kmo(diag.kmo) if diag.kmo is not None else "无法判断"
+        stats["bartlett"] = diag.bartlett
+        stats["n_factors"] = f"{diag.factors} 个因素" if diag.factors else "未提供"
+        stats["n"] = diag.n or "未提供"
+        stats["efa_items"] = diag.items or "未提供"
+        total = variance_percent(source)
+        stats["efa_variance"] = f"{total:.1f}%" if total is not None else "未提供可解读的合计"
 
     return stats
 
@@ -260,6 +205,8 @@ def _safe_format(template: str, data: Dict[str, Any]) -> str:
 
 def _build_qa_item(tmpl: QATemplate, stats: Dict[str, Any]) -> QAItem | None:
     """单条模板 → QAItem，失败返回 None。"""
+    if any(stats.get(key) is None for key in tmpl.placeholders):
+        return None
     try:
         answer = _safe_format(tmpl.answer_template, stats)
         question = _safe_format(tmpl.question, stats)
@@ -313,8 +260,12 @@ def generate_defense_qa(plan, output: dict, ctx: dict,
     if output is None:
         return []
 
-    test_type = ctx.get("test_type") or output.get("test_type", "")
     stats = _extract_stats(plan, output, ctx)
+    test_type = stats["test_type"]
+    if test_type == "exploratory_factor_analysis":
+        test_type = "efa"
+    if test_type in ("serial_mediation", "process_model6"):
+        test_type = "mediation"
 
     pool: List[QAItem] = []
 
@@ -325,8 +276,39 @@ def generate_defense_qa(plan, output: dict, ctx: dict,
             pool.append(item)
 
     # 2. 通用
-    for tmpl in GENERIC_QA:
+    # These methods already cover the required categories with their own evidence.
+    for tmpl in (() if test_type in ("efa", "mediation", *EVIDENCE_METHODS) else GENERIC_QA):
         item = _build_qa_item(tmpl, stats)
+        if item:
+            pool.append(item)
+
+    extra = []
+    if test_type in ("kruskal_wallis", "wilcoxon"):
+        extra.append(("实际参与秩检验的观测有多少？", "rank_sample", "data", "必问"))
+    if test_type == "friedman":
+        extra.append(("本次条件之间做过哪些后续比较？", "rank_followup", "infer", "必问"))
+    if test_type in (*T_TESTS, "welch_anova", "two_way_anova"):
+        extra.append(("本次实际纳入了多少观测？", "sample_note", "data", "必问"))
+    if test_type in ("paired_ttest", "one_sample_ttest"):
+        extra.append(("这次的均值差和检验结果是多少？", "test_result", "infer", "必问"))
+    if test_type in ANOVA_TESTS:
+        extra.append(("本次方差分析的检验结果是什么？", "test_result", "infer", "必问"))
+    if test_type in ("one_way_anova", "welch_anova"):
+        extra.append(("是否有方差齐性检验的记录？", "checks", "assumption", "常问"))
+    for question, field, category, difficulty in extra:
+        tmpl = QATemplate(question=question, answer_template="{" + field + "}",
+                          category=category, difficulty=difficulty, placeholders=[field])
+        item = _build_qa_item(tmpl, stats)
+        if item:
+            pool.append(item)
+
+    if test_type == "efa":
+        variance = QATemplate(
+            question="保留的因素合计解释了多少方差？",
+            answer_template="累计解释率为{efa_variance}。应核对共同度和载荷，不能仅凭这个比例确认结构效度。",
+            category="effect", difficulty="必问", placeholders=["efa_variance"],
+        )
+        item = _build_qa_item(variance, stats)
         if item:
             pool.append(item)
 

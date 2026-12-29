@@ -6,21 +6,14 @@ import pandas as pd
 from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Tuple
 
-from src.analysis.cfa import compute_rmsea_ci, compute_srmr
-from src.analysis.thresholds import (
-    CFA as _TH_CFA,
-    RMSEA as _TH_RMSEA,
-    SRMR as _TH_SRMR,
-    TLI as _TH_TLI,
-)
+from .cfa import assess_statistics, fitted_statistics, model_data
+from .latent_stats import estimate, path_products, percentile_summary
+from ._lazy_imports import deferred_module, module_available
 
 logger = logging.getLogger(__name__)
 
-try:
-    import semopy
-    SEMOPY_AVAILABLE = True
-except ImportError:
-    SEMOPY_AVAILABLE = False
+SEMOPY_AVAILABLE = module_available("semopy")
+semopy = deferred_module("semopy") if SEMOPY_AVAILABLE else None
 
 
 @dataclass
@@ -38,6 +31,11 @@ class SEMResult:
     total_effects: Optional[pd.DataFrame] = None
     n_obs: int = 0
     warnings: List[str] = field(default_factory=list)
+    converged: Optional[bool] = None
+    confidence: float = .95
+    n_bootstrap: int = 0
+    bootstrap_seed: int = 42
+    bootstrap_counts: Dict[str, int] = field(default_factory=dict)
 
 
 def structural_equation_model(
@@ -48,6 +46,7 @@ def structural_equation_model(
     *,
     n_bootstrap: int = 200,
     bootstrap_seed: int = 42,
+    confidence: float = .95,
 ) -> SEMResult:
     """
     完整结构方程模型：测量模型 + 结构模型。
@@ -69,18 +68,17 @@ def structural_equation_model(
         result.warnings.append("semopy 未安装，无法执行 SEM。请运行 pip install semopy。")
         return result
 
-    result = SEMResult()
-
-    all_items = [item for items in measurement_model.values() for item in items]
-    available = [c for c in all_items if c in df.columns]
-    if len(available) < len(all_items):
-        missing = set(all_items) - set(available)
-        result.warnings.append(f"以下观测变量在数据中不存在: {', '.join(missing)}")
-
-    clean = df[available].copy()
-    for c in available:
-        clean[c] = pd.to_numeric(clean[c], errors="coerce")
-    clean = clean.dropna()
+    if not (0 < confidence < 1 and isinstance(n_bootstrap, (int, np.integer)) and n_bootstrap >= 0
+            and isinstance(bootstrap_seed, (int, np.integer)) and bootstrap_seed >= 0):
+        raise ValueError("请核对置信水平、重抽次数和随机种子。")
+    result = SEMResult(confidence=confidence, n_bootstrap=n_bootstrap, bootstrap_seed=bootstrap_seed)
+    try:
+        clean = model_data(df, measurement_model, 1)
+    except ValueError as exc:
+        result.warnings.append(str(exc))
+        result.fit_summary = str(exc)
+        return result
+    available = list(clean.columns)
     result.n_obs = len(clean)
 
     if result.n_obs < len(available) * 5:
@@ -104,66 +102,24 @@ def structural_equation_model(
     try:
         model = semopy.Model(model_syntax)
         obj = "MLW" if estimator == "ML" else estimator
-        model.fit(clean, obj=obj)
-    except Exception as e:
-        result.warnings.append(f"SEM 拟合失败: {e}")
+        estimate(model, clean, obj)
+        result.converged = True
+    except Exception as exc:
+        result.converged = False
+        detail = "模型未收敛" if isinstance(exc, ArithmeticError) else str(exc)
+        result.fit_summary = f"SEM 拟合失败，{detail}。"
+        result.warnings.append(result.fit_summary)
         return result
 
     try:
-        stats_obj = semopy.calc_stats(model)
-        fit: Dict[str, float] = {}
-        for idx_name in ["DoF", "CFI", "TLI", "RMSEA", "chi2", "chi2 p-value", "AIC", "BIC", "GFI", "AGFI"]:
-            if idx_name in stats_obj.columns:
-                val = stats_obj[idx_name].values[0]
-                if pd.notna(val):
-                    fit[idx_name] = int(round(float(val))) if idx_name == "DoF" else round(float(val), 4)
-
-        chi2_val = float(fit.get("chi2", 0.0))
-        dof_val = int(fit.get("DoF", 0))
-        if dof_val > 0:
-            fit["chi2/df"] = round(chi2_val / dof_val, 3)
-
-        srmr_real = compute_srmr(model)
-        if srmr_real is not None:
-            fit["SRMR"] = round(srmr_real, 4)
-
-        rmsea_lo, rmsea_hi = compute_rmsea_ci(chi2_val, dof_val, result.n_obs, confidence=0.90)
-        fit["RMSEA 90% CI (LB)"] = round(rmsea_lo, 4)
-        fit["RMSEA 90% CI (UB)"] = round(rmsea_hi, 4)
-
+        fit = fitted_statistics(model, result.n_obs, result.warnings)
         result.fit_indices = fit
-        cfi = float(fit.get("CFI", 0.0))
-        tli = float(fit.get("TLI", 0.0))
-        rmsea = float(fit.get("RMSEA", 1.0))
-        srmr_ok_good = (srmr_real is not None and srmr_real <= _TH_SRMR.good)
-        srmr_ok_acc = (srmr_real is None or srmr_real <= _TH_SRMR.acceptable)
-        out_of_range = (cfi > 1.001) or (tli > 1.001) or (rmsea < -1e-3)
-
-        if out_of_range:
-            result.fit_good = False
-            result.fit_acceptable = False
-            result.fit_summary = "拟合指标越界（CFI/TLI > 1 或 RMSEA < 0），数值不可信，请检查模型识别或样本量"
-        else:
-            result.fit_good = (
-                cfi >= _TH_CFA.good
-                and tli >= _TH_TLI.good
-                and rmsea <= _TH_RMSEA.good
-                and srmr_ok_good
-            )
-            result.fit_acceptable = (
-                cfi >= _TH_CFA.acceptable
-                and tli >= _TH_TLI.acceptable
-                and rmsea <= _TH_RMSEA.acceptable
-                and srmr_ok_acc
-            )
-            if result.fit_good:
-                result.fit_summary = "模型拟合良好"
-            elif result.fit_acceptable:
-                result.fit_summary = "模型拟合可接受"
-            else:
-                result.fit_summary = "模型拟合不佳，建议检查模型设定或修正"
-    except Exception as e:
-        result.warnings.append(f"拟合指标计算失败: {e}")
+        result.fit_acceptable, result.fit_good, result.fit_summary = assess_statistics(fit)
+        if fit["DoF"] < 0:
+            result.warnings.append(result.fit_summary)
+            return result
+    except Exception as exc:
+        result.warnings.append(f"拟合指标计算失败 {exc}")
 
     estimates = None
     try:
@@ -212,11 +168,11 @@ def structural_equation_model(
                 path_rows.append({
                     "因变量": lval,
                     "自变量": rval,
-                    "B": round(est, 3),
-                    "β": round(std_est, 3) if math.isfinite(std_est) else "-",
-                    "SE": round(se, 3),
-                    "z": round(z, 3),
-                    "p": round(p, 4),
+                    "B": est,
+                    "β": std_est if math.isfinite(std_est) else "-",
+                    "SE": se,
+                    "z": z,
+                    "p": p,
                     "显著": "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else "",
                 })
 
@@ -231,7 +187,7 @@ def structural_equation_model(
     try:
         endogenous = set()
         for path in structural_paths:
-            if "~" in path:
+            if "~" in path and "~~" not in path:
                 dv_part = path.split("~")[0].strip()
                 if dv_part:
                     endogenous.add(dv_part)
@@ -276,11 +232,13 @@ def structural_equation_model(
                 n_bootstrap=n_bootstrap,
                 bootstrap_seed=bootstrap_seed,
                 warnings_list=result.warnings,
+                confidence=confidence,
+                counts=result.bootstrap_counts,
             )
             if indirect_rows:
                 result.indirect_effects = pd.DataFrame(indirect_rows)
     except Exception as exc:
-        logger.debug("structural_equation_model: 间接效应回退 %s", exc)
+        result.warnings.append(f"间接效应计算失败 {exc}")
 
     return result
 
@@ -293,55 +251,25 @@ def _bootstrap_sem_indirect(
     n_bootstrap: int,
     seed: int,
 ) -> Dict[Tuple[str, str, str], List[float]]:
-    """对 SEM 间接路径执行确定性非参数 Bootstrap 重采样，返回每条路径的有效 a*b 样本。
-
-    复用单个已解析的 semopy.Model 并直接读取 mx_beta 矩阵，避免每轮重复解析语法与求 Hessian。
-    """
-    samples: Dict[Tuple[str, str, str], List[float]] = {t: [] for t in triples}
-    if n_bootstrap <= 0 or not triples:
+    """重抽完整个案，每次独立初始化。未收敛及奇异重抽不得进入区间。"""
+    samples = {t: [] for t in triples}
+    if not triples or n_bootstrap <= 0:
         return samples
-
     rng = np.random.default_rng(seed)
     n = len(clean_df)
-    values = clean_df.to_numpy()
-    cols = list(clean_df.columns)
-
-    try:
-        boot_model = semopy.Model(model_syntax)
-        row_names = list(boot_model.names_beta[0])
-        col_names = list(boot_model.names_beta[1])
-        row_idx = {name: i for i, name in enumerate(row_names)}
-        col_idx = {name: i for i, name in enumerate(col_names)}
-        indexed_triples = [
-            (
-                (iv, med, dv),
-                (row_idx[med], col_idx[iv]),
-                (row_idx[dv], col_idx[med]),
-            )
-            for iv, med, dv in triples
-            if med in row_idx and iv in col_idx and dv in row_idx and med in col_idx
-        ]
-    except Exception:
-        return samples
-
-    if not indexed_triples:
-        return samples
-
     for _ in range(n_bootstrap):
-        idx = rng.integers(0, n, size=n)
-        boot_df = pd.DataFrame(values[idx], columns=cols)
+        boot = clean_df.iloc[rng.integers(n, size=n)].reset_index(drop=True)
         try:
-            boot_model.fit(boot_df, obj=obj)
-            beta = boot_model.mx_beta
-            for triple, (a_r, a_c), (b_r, b_c) in indexed_triples:
-                a_val = float(beta[a_r, a_c])
-                b_val = float(beta[b_r, b_c])
-                ab = a_val * b_val
-                if math.isfinite(ab):
-                    samples[triple].append(ab)
-        except Exception:
+            centered = boot.to_numpy() - boot.mean().to_numpy()
+            if np.linalg.matrix_rank(centered) < boot.shape[1]:
+                continue
+            model = semopy.Model(model_syntax)
+            estimate(model, boot, obj)
+            for path, value in zip(triples, path_products(model, triples)):
+                if math.isfinite(value):
+                    samples[path].append(value)
+        except (ValueError, ArithmeticError, RuntimeError, np.linalg.LinAlgError):
             continue
-
     return samples
 
 
@@ -355,9 +283,11 @@ def _compute_indirect_effects(
     n_bootstrap: int = 200,
     bootstrap_seed: int = 42,
     warnings_list: Optional[List[str]] = None,
+    confidence: float = .95,
+    counts: Optional[Dict[str, int]] = None,
 ) -> List[Dict]:
     """
-    从路径系数表中识别并计算间接效应（X→M→Y），并附标准化间接效应与 Bootstrap 95% CI。
+    从路径系数表中识别并计算间接效应（X→M→Y），并分别报告标准化点估计与非标准化乘积的百分位区间。
     """
     latent_vars = set(measurement_model.keys())
     effects: Dict[str, Dict[str, float]] = {}
@@ -402,15 +332,14 @@ def _compute_indirect_effects(
 
         std_a = std_effects.get(mediator, {}).get(iv, float("nan"))
         std_b = std_effects.get(dv, {}).get(mediator, float("nan"))
-        std_indirect = round(std_a * std_b, 3) if (math.isfinite(std_a) and math.isfinite(std_b)) else "-"
+        std_indirect = std_a * std_b if (math.isfinite(std_a) and math.isfinite(std_b)) else "-"
 
         b_list = boot_samples.get((iv, mediator, dv), [])
+        if counts is not None:
+            counts[f"{iv} → {mediator} → {dv}"] = len(b_list)
         if len(b_list) >= 10:
-            arr = np.asarray(b_list, dtype=float)
-            boot_se = round(float(np.std(arr, ddof=1)), 3)
-            ci_lo = round(float(np.percentile(arr, 2.5)), 3)
-            ci_hi = round(float(np.percentile(arr, 97.5)), 3)
-            sig_label = "✅ 显著" if (ci_lo * ci_hi > 0) else "不显著"
+            boot_se, ci_lo, ci_hi, significant = percentile_summary(b_list, confidence)
+            sig_label = "✅ 显著" if significant else "不显著"
             if len(b_list) < n_bootstrap and warnings_list is not None:
                 warnings_list.append(
                     f"间接路径 {iv}→{mediator}→{dv} Bootstrap 有效重采样 {len(b_list)}/{n_bootstrap} 次。"
@@ -427,9 +356,9 @@ def _compute_indirect_effects(
 
         indirect_rows.append({
             "路径": f"{iv} → {mediator} → {dv}",
-            "a (X→M)": round(a, 3),
-            "b (M→Y)": round(b, 3),
-            "间接效应 (a×b)": round(indirect, 3),
+            "a (X→M)": a,
+            "b (M→Y)": b,
+            "间接效应 (a×b)": indirect,
             "标准化间接效应 (β)": std_indirect,
             "Bootstrap SE": boot_se,
             "CI下限": ci_lo,

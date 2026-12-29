@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """src/ui/questionnaire_panel.py 分支头＋重入骨架钉桩（s920-10）。
 
 按 `docs/insights/psy-questionnaire-panel-testdesign-20260918.md` 的口径做 B 类（假 st）与骨架普查，
@@ -12,19 +11,22 @@
 假 `st` 的 `stop()` **抛异常**——真实 `st.stop()` 就是抛 `StopException` 结束脚本，
 返回的话等于把"提前终止"钉成了"继续往下跑"。
 
-s924-42 批一下沉：B 组普查里"写死源码第几行"的位置桩已降级为语义桩——判据原文照旧逐字钉，
-但行号由 AST 现取；体量／计数型期望值（函数跨度行数、文件总行数、`st.rerun()` 等出现次数）
-不是位置锚，留作续批（原因见 result）。
+侧栏抽取后的契约以完整页面调用链为准。测试替身同时接入主页和共享侧栏，
+默认会话按应用入口预置语言与当前设计。源码行数不作为功能判据，分派、
+共享会话、重入触发和下载不重入仍逐项核对。
 """
+
 import ast
 import inspect
 import pathlib
+from contextlib import nullcontext
 
 import pytest
 
 import src.ui.items_upload_panel as iup
 import src.ui.questionnaire_import_panel as qip
 import src.ui.questionnaire_panel as qp
+import src.ui.settings_sidebar_panel as sidebar_panel
 
 
 class PageStopped(BaseException):
@@ -33,11 +35,28 @@ class PageStopped(BaseException):
     假 st 的 stop 只返回等于把"提前终止"钉成"继续往下跑"。"""
 
 
+class SessionState(dict):
+    """Model Streamlit's mapping and attribute access without reading preferences."""
+
+    def __getattr__(self, key):
+        try:
+            return self[key]
+        except KeyError as exc:
+            raise AttributeError(key) from exc
+
+    def __setattr__(self, key, value):
+        self[key] = value
+
+
 class StrictSt:
     """只够跑分支头的假 st：多调一个方法就当场红。"""
 
     def __init__(self, radio_value, state=None):
-        self.session_state = state if state is not None else {}
+        self.session_state = (
+            state
+            if state is not None
+            else SessionState(language="zh", questionnaire_design=None)
+        )
         self.radio_value = radio_value
         self.titles, self.captions = [], []
         self.radios, self.stops = [], 0
@@ -80,7 +99,11 @@ def page(monkeypatch):
 
 
 def _run(st):
-    qp.render_questionnaire_page()
+    # Both modules use the same real Streamlit object in production. Replacing
+    # only qp.st left the extracted sidebar connected to live preferences/UI.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sidebar_panel, "st", st)
+        qp.render_questionnaire_page()
 
 
 # ─────────────────────────── A. 分支头（假 st） ───────────────────────────
@@ -94,9 +117,16 @@ def test_upload_branch_hands_off_to_items_panel_and_stops(page):
 
     assert seen["upload"] == 1 and seen["import"] == 0
     assert st.stops == 1
-    assert st.titles == ["📋 问卷设计工具"]              # 只有页头，主页其余部分一帧都没渲染
-    assert st.radios[0][1] == ["🆕 AI 设计新问卷", "📤 上传现有题目（预审 + 排版导出）", "📊 问卷数据导入与清洗"]
-    assert st.radios[0][2]["key"] == "_q_sub_mode_radio" and st.radios[0][2]["horizontal"] is True
+    assert st.titles == ["📋 问卷设计工具"]  # 只有页头，主页其余部分一帧都没渲染
+    assert st.radios[0][1] == [
+        "🆕 AI 设计新问卷",
+        "📤 上传现有题目（预审 + 排版导出）",
+        "📊 问卷数据导入与清洗",
+    ]
+    assert (
+        st.radios[0][2]["key"] == "_q_sub_mode_radio"
+        and st.radios[0][2]["horizontal"] is True
+    )
 
 
 def test_import_branch_receives_the_live_session_state(page):
@@ -109,7 +139,7 @@ def test_import_branch_receives_the_live_session_state(page):
         _run(st)
 
     assert seen["import"] == 1 and seen["upload"] == 0
-    assert seen["import_arg"] is state                   # 传的是**同一个** session_state 对象，不是副本
+    assert seen["import_arg"] is state  # 传的是**同一个** session_state 对象，不是副本
     assert st.stops == 1
 
 
@@ -118,14 +148,16 @@ def test_ai_design_branch_falls_through_without_stopping(page):
     st = StrictSt("🆕 AI 设计新问卷")
     monkeypatch.setattr(qp, "st", st)
 
-    with pytest.raises(AssertionError) as exc:          # 主页继续 ⇒ 撞到假 st 的未预期调用
+    with pytest.raises(AssertionError) as exc:  # 主页继续 ⇒ 撞到假 st 的未预期调用
         _run(st)
 
-    assert "st.sidebar" in str(exc.value)               # 第一个未预期调用就是侧栏 ⇒ 确实往下走了
+    assert "st.sidebar" in str(exc.value)  # 第一个未预期调用就是侧栏 ⇒ 确实往下走了
     assert seen["upload"] == 0 and seen["import"] == 0 and st.stops == 0
 
 
-def test_branch_dispatch_is_emoji_prefix_only_so_label_edits_silently_fall_through(page):
+def test_branch_dispatch_is_emoji_prefix_only_so_label_edits_silently_fall_through(
+    page,
+):
     """现状风险钉桩：判据是 `startswith("📤")`。文案丢表情 ⇒ **不转交、悄悄回到 AI 设计页**。只钉不改。"""
     seen, monkeypatch = page
     for label in ("上传现有题目（预审 + 排版导出）", "", "📥 上传现有题目"):
@@ -145,13 +177,18 @@ def test_sub_mode_radio_is_rendered_before_any_side_effect(page):
     with pytest.raises(PageStopped):
         _run(st)
 
-    assert st.captions and st.radios and len(st.radios) == 1  # 页头两条文案＋一次 radio，然后立刻转交
+    assert (
+        st.captions and st.radios and len(st.radios) == 1
+    )  # 页头两条文案＋一次 radio，然后立刻转交
 
 
 # ─────────────────────── B. 重入骨架（源码普查） ───────────────────────
 SRC = pathlib.Path(inspect.getsourcefile(qp))
 BODY = SRC.read_text(encoding="utf-8")
 TREE = ast.parse(BODY)
+SIDEBAR_BODY = pathlib.Path(inspect.getsourcefile(sidebar_panel)).read_text(
+    encoding="utf-8"
+)
 PARENT = {c: p for p in ast.walk(TREE) for c in ast.iter_child_nodes(p)}
 
 
@@ -170,17 +207,26 @@ def _top_func(name):
 
 def _first_stmt(fn):
     """函数体里第一条真语句（跳过 docstring）。"""
-    body = [s for s in fn.body
-            if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))]
+    body = [
+        s
+        for s in fn.body
+        if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))
+    ]
     assert body, f"{fn.name} 体内没有任何语句"
     return body[0]
 
 
 def _sole_assign(fn, var):
     """函数体内对该变量的**唯一**顶层赋值语句（0 条或多条都当场红）。"""
-    hits = [s for s in fn.body if isinstance(s, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == var for t in s.targets)]
-    assert len(hits) == 1, f"{fn.name} 体内对 {var} 的赋值应恰好 1 处，实得 {len(hits)} 处"
+    hits = [
+        s
+        for s in fn.body
+        if isinstance(s, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == var for t in s.targets)
+    ]
+    assert len(hits) == 1, (
+        f"{fn.name} 体内对 {var} 的赋值应恰好 1 处，实得 {len(hits)} 处"
+    )
     return hits[0]
 
 
@@ -229,9 +275,13 @@ def _stop_calls():
     """源码里所有 `st.stop()` 调用所属的语句，按源码先后排序。"""
     out = []
     for node in ast.walk(TREE):
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "stop"
-                and isinstance(node.func.value, ast.Name) and node.func.value.id == "st"):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "stop"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "st"
+        ):
             stmt = node
             while not isinstance(stmt, ast.stmt):
                 stmt = PARENT[stmt]
@@ -259,30 +309,48 @@ def _call_names(node):
             yield sub.func.value, sub.func.attr
 
 
-def test_page_is_still_one_monster_function():
-    """抽取一旦发生，本用例红——那是好事，届时把普查数一起改掉（设计稿第 4 节的三个签名）。
-    s921-06 已抽 classify_questionnaire_sub_mode ⇒ 按注释同步普查数。
-
-    s924-42 批一：页面函数原来按"写死的起始行号"定位，现改为结构判据——它是模块的**最后一个
-    顶层节点**（其后挂任何顶层语句即红），且顶层赋值恰好只有异常警示文案那一枚。
-    函数跨度行数是体量桩（防无界膨胀）不是位置锚，本批按原样保留。"""
-    tree = ast.parse(BODY)
+def test_page_structure_delegates_sidebar_once_with_live_session():
+    """保留分派结构，侧栏抽取后只接受一次调用与同一会话，不再锁定源码行数。"""
+    tree = TREE
     funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
     classes = [n for n in tree.body if isinstance(n, ast.ClassDef)]
 
-    assert [f.name for f in funcs] == ["classify_questionnaire_sub_mode", "compute_pending_elapsed", "pending_clock_anomaly", "render_questionnaire_page"]
+    assert [f.name for f in funcs] == [
+        "classify_questionnaire_sub_mode",
+        "compute_pending_elapsed",
+        "pending_clock_anomaly",
+        "render_questionnaire_page",
+    ]
     assert [c.name for c in classes] == ["_DummyContext"]
     fn = funcs[-1]
-    assert fn is tree.body[-1]                                   # 页面函数之后不许再有顶层语句
+    assert fn is tree.body[-1]  # 页面函数之后不许再有顶层语句
     consts = [n for n in tree.body if isinstance(n, ast.Assign)]
     # s1028-06 翻正：面板抽出时模块带 logger（logging.getLogger 顶层赋值，与 project_panel 同型）
-    assert [ast.unparse(c.targets[0]) for c in consts] == ["logger", "CLOCK_ANOMALY_WARNING_TEXT"]
-    # s921-07 后 51/767；s922-02 加 pending_clock_anomaly 后 64/774；
-    # s922-138 反向刷齐（顶部 import html 占 1 行＋三处渲染/下载面按 app.py 加长）后 65/807；
-    # s922-139 premium 分支补 anomaly 警示（+7 行）后 65/814；
-    # s924-37 警示文案提模块常量（页面外 +9，页面内两处 4 行各收成 1 行 ⇒ −6）后 74/808
-    assert (fn.end_lineno - fn.lineno + 1) == 808
-
+    assert [ast.unparse(c.targets[0]) for c in consts] == [
+        "logger",
+        "CLOCK_ANOMALY_WARNING_TEXT",
+    ]
+    calls = [
+        n
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Call)
+        and ast.unparse(n.func) == "render_settings_sidebar_panel"
+    ]
+    assert len(calls) == 1
+    assert [ast.unparse(arg) for arg in calls[0].args] == ["st.session_state"]
+    sidebar_stmt = PARENT[calls[0]]
+    assert sidebar_stmt in fn.body
+    assert fn.body.index(sidebar_stmt) > fn.body.index(_dispatch_chain())
+    assert not any(
+        isinstance(n, ast.Attribute) and ast.unparse(n) == "st.sidebar"
+        for n in ast.walk(fn)
+    )
+    shared = ast.parse(SIDEBAR_BODY)
+    assert any(
+        isinstance(n, ast.With)
+        and any(ast.unparse(i.context_expr) == "st.sidebar" for i in n.items)
+        for n in ast.walk(shared)
+    )
 
 
 def test_reentry_is_all_via_rerun_with_zero_callbacks():
@@ -293,14 +361,29 @@ def test_reentry_is_all_via_rerun_with_zero_callbacks():
     （`"on_click" not in BODY`）会把这条生产事实判成违规，故改为逐字钉「只允许
     `on_click="ignore"` 且恰好 3 枚」：任何 `on_change=` 或第四种 on_click 写法仍当场红。
     """
-    reruns = BODY.count("st.rerun()")
-    stops = BODY.count("st.stop()")
+    reruns = sum(
+        isinstance(node, ast.Call) and ast.unparse(node.func) == "st.rerun"
+        for tree in (TREE, ast.parse(SIDEBAR_BODY))
+        for node in ast.walk(tree)
+    )
+    stops = len(_stop_calls())
 
-    assert reruns == 8                                   # 设计稿记 9，磁盘实况 8（已留痕）
+    assert reruns == 8  # 七处主页动作 + 一处共享侧栏语言变更，完整调用链总数仍为八。
     assert stops == 3
-    assert BODY.count('on_click="ignore"') == 3           # app.py 生产版同数：只此三枚下载按钮
-    assert BODY.count("on_click") == 3                    # 无第四种 on_click 写法混入
-    assert "on_change" not in BODY
+    callbacks = [
+        kw
+        for node in ast.walk(TREE)
+        if isinstance(node, ast.Call)
+        for kw in node.keywords
+        if kw.arg in {"on_click", "on_change"}
+    ]
+    assert len(callbacks) == 3
+    assert all(
+        kw.arg == "on_click"
+        and isinstance(kw.value, ast.Constant)
+        and kw.value.value == "ignore"
+        for kw in callbacks
+    )
 
 
 def test_stop_sites_are_the_two_branch_heads_plus_one_deep_in_report():
@@ -311,26 +394,97 @@ def test_stop_sites_are_the_two_branch_heads_plus_one_deep_in_report():
     且更深"这条关系照旧成立才绿，把任一 stop 挪出转交头或删掉错误提示都会当场红。
     历史三元组值不再重复留档，见件头 docstring 的刷齐史索引（s920-10 → s924-37 全链）。"""
     stops = _stop_calls()
-    assert len(stops) == 3                                       # 与 test_reentry_* 的字面计数同源
+    assert len(stops) == 3  # 与 test_reentry_* 的字面计数同源
     dispatch = _dispatch_chain()
     heads = [s for s in stops if _in_subtree(s, dispatch)]
     deep = [s for s in stops if not _in_subtree(s, dispatch)]
     assert len(heads) == 2 and len(deep) == 1
     assert [_call_name(_prev_stmt(s)) for s in heads] == [
-        "render_items_upload_panel", "render_questionnaire_import_panel"]   # 源码先后即分支先后
+        "render_items_upload_panel",
+        "render_questionnaire_import_panel",
+    ]  # 源码先后即分支先后
     assert [_call_name(_prev_stmt(s)) for s in deep] == ["st.error"]
-    assert _stmt_depth(deep[0]) > max(_stmt_depth(s) for s in heads)   # 报告那一枚确实更深
+    assert _stmt_depth(deep[0]) > max(
+        _stmt_depth(s) for s in heads
+    )  # 报告那一枚确实更深
 
 
+def test_session_state_preserves_design_pending_and_premium_contracts():
+    """设计与异步任务仍写回当前会话，语言状态由接收该会话的共享侧栏管理。"""
+    writes = {
+        n.attr
+        for n in ast.walk(TREE)
+        if isinstance(n, ast.Attribute)
+        and isinstance(n.ctx, ast.Store)
+        and ast.unparse(n.value) == "st.session_state"
+    }
+    assert writes == {"questionnaire_design", "_q_design_pending"}
+    calls = [n for n in ast.walk(TREE) if isinstance(n, ast.Call)]
+    for operation, key in (
+        ("get", "_q_design_pending"),
+        ("pop", "_q_design_pending"),
+        ("get", "_q_premium_mode"),
+    ):
+        assert any(
+            ast.unparse(n.func) == f"st.session_state.{operation}"
+            and n.args
+            and isinstance(n.args[0], ast.Constant)
+            and n.args[0].value == key
+            for n in calls
+        )
+    premium = [n for n in calls if ast.unparse(n.func) == "st.toggle"]
+    assert any(
+        any(
+            k.arg == "key"
+            and isinstance(k.value, ast.Constant)
+            and k.value.value == "_q_premium_mode"
+            for k in n.keywords
+        )
+        for n in premium
+    )
+    shared = ast.parse(SIDEBAR_BODY)
+    reads = [
+        n
+        for n in ast.walk(shared)
+        if isinstance(n, ast.Attribute) and ast.unparse(n) == "session_state.language"
+    ]
+    assert any(isinstance(n.ctx, ast.Load) for n in reads)
+    assert any(isinstance(n.ctx, ast.Store) for n in reads)
+    fake = StrictSt("🆕 AI 设计新问卷")
+    assert fake.session_state.language == "zh"
+    assert fake.session_state.questionnaire_design is None
 
-def test_session_state_touches_are_20_and_three_keys_dominate():
-    """20 处 `st.session_state.` 引用（设计稿口径），其中 language/questionnaire_design/_q_design_pending 是主写键。"""
-    n = sum(1 for _ in BODY.splitlines() if "st.session_state" in _)
 
-    assert len(BODY.splitlines()) == 883                 # s921-06 后 805；s921-07 后 817；s922-02 加 anomaly 与负秒钉后 837；s922-138 反向刷齐后 871；s922-139 premium 分支补 anomaly 警示后 878；s924-37 常量化（模块常量 +9、两调用点各 4 行收成 1 行 −6）后 881；s1028-06 面板带 logger（import logging+getLogger +2）后 883
-    assert BODY.count("st.session_state.") >= 20
-    for key in ("language", "questionnaire_design", "_q_design_pending", "_q_premium_mode"):
-        assert key in BODY
+def test_sidebar_language_change_updates_the_same_session_before_rerun(monkeypatch):
+    """实际调用共享侧栏，用隔离的状态检查属性写入和语言变更后的重入。"""
+    state = SessionState(language="en", questionnaire_design=None)
+
+    class SidebarSt(StrictSt):
+        def __init__(self):
+            super().__init__("zh", state=state)
+            self.sidebar = nullcontext()
+            self.reruns = 0
+
+        def divider(self):
+            pass
+
+        def header(self, *_args):
+            pass
+
+        def rerun(self):
+            self.reruns += 1
+            raise PageStopped()
+
+    fake = SidebarSt()
+    monkeypatch.setattr(sidebar_panel, "st", fake)
+    monkeypatch.setattr(sidebar_panel, "t", lambda key: key)
+    with pytest.raises(PageStopped):
+        sidebar_panel.render_settings_sidebar_panel(state)
+    assert fake.session_state is state
+    assert state.language == "zh"
+    assert fake.radios[0][2]["index"] == 1
+    assert fake.reruns == 1
+    assert fake.anything_else == []
 
 
 def test_branch_head_prefixes_live_on_the_expected_lines():
@@ -348,7 +502,10 @@ def test_branch_head_prefixes_live_on_the_expected_lines():
     radio = _sole_assign(page, "_q_sub_mode")
     cls = _sole_assign(page, "_q_sub_class")
     assert page.body.index(cls) == page.body.index(radio) + 1
-    assert _src_line(cls) == "    _q_sub_class = classify_questionnaire_sub_mode(_q_sub_mode)"
+    assert (
+        _src_line(cls)
+        == "    _q_sub_class = classify_questionnaire_sub_mode(_q_sub_mode)"
+    )
     assert _src_line(dispatch).strip() == 'if _q_sub_class == "upload_items":'
     assert len(dispatch.orelse) == 1 and isinstance(dispatch.orelse[0], ast.If)
     elif_import = dispatch.orelse[0]
@@ -362,4 +519,3 @@ def test_branch_head_prefixes_live_on_the_expected_lines():
     assert len(head.orelse) == 1 and isinstance(head.orelse[0], ast.If)
     assert head.orelse[0].col_offset == head.col_offset
     assert _src_line(head.orelse[0]).strip() == 'elif choice.startswith("📊"):'
-

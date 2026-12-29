@@ -35,8 +35,8 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 KNOWN_ISSUES_PATH = REPO_ROOT / "KNOWN_ISSUES.md"
 
 # ---- 实测基线（判据 2，v6 Batch 5 新增 meta_analysis / clpm / lgcm 3 张专用卡）----
-BASELINE_REGISTRY_KEY_COUNT = 54
-BASELINE_DISTINCT_BUILDER_COUNT = 39
+BASELINE_REGISTRY_KEY_COUNT = 55
+BASELINE_DISTINCT_BUILDER_COUNT = 40
 
 BASELINE_REGISTRY_KEYS = [
     "ancova", "ave_cr", "binary_logistic", "cfa", "chi_square", "chi_square_test",
@@ -48,7 +48,7 @@ BASELINE_REGISTRY_KEYS = [
     "meta_analysis", "mixed_anova", "mixed_effects", "moderated_mediation", "moderation",
     "multiple_regression", "omega", "one_sample_ttest", "one_way_anova", "paired_ttest",
     "partial_corr", "partial_correlation", "pearson_corr", "pearson_correlation",
-    "repeated_anova", "repeated_measures_anova", "sem", "serial_mediation", "spearman_corr",
+    "point_biserial", "repeated_anova", "repeated_measures_anova", "sem", "serial_mediation", "spearman_corr",
     "spearman_correlation", "structural_equation_model", "two_way_anova", "wilcoxon",
     "wilcoxon_signed_rank",
 ]
@@ -71,7 +71,7 @@ BASELINE_ALIAS_GROUPS = {
     "_build_wilcoxon": ["wilcoxon", "wilcoxon_signed_rank"],
 }
 
-# 39 个去重后的 builder 函数名
+# 去重后的 builder 函数名
 BASELINE_BUILDER_NAMES = {
     "_build_ancova", "_build_ave_cr", "_build_cfa", "_build_chi_square",
     "_build_clpm", "_build_common_method_bias", "_build_cronbach_alpha", "_build_descriptive",
@@ -82,7 +82,7 @@ BASELINE_BUILDER_NAMES = {
     "_build_measurement_invariance", "_build_mediation", "_build_meta_analysis", "_build_mixed_anova",
     "_build_moderated_mediation", "_build_moderation", "_build_multiple_regression",
     "_build_one_sample_ttest", "_build_one_way_anova", "_build_paired_ttest",
-    "_build_partial_corr", "_build_pearson_corr", "_build_repeated_anova",
+    "_build_partial_corr", "_build_pearson_corr", "_build_point_biserial", "_build_repeated_anova",
     "_build_sem", "_build_serial_mediation", "_build_spearman_corr",
     "_build_two_way_anova", "_build_wilcoxon",
 }

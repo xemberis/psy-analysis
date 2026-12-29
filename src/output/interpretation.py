@@ -1,8 +1,14 @@
 """将统计检验结果转换为通俗易懂的中文解释"""
 
+import math
 import pandas as pd
 from typing import Dict, Any
 
+from src.analysis.sem import SEMResult
+from src.analysis.logistic_regression import LogisticResult
+from src.output.logistic_summary import logistic_summary
+from src.output.latent_summary import latent_summary
+from src.analysis.longitudinal import LongitudinalResult
 from src.analysis.group_sample import group_p_text, group_number
 from src.analysis.ttest import TTestResult
 from src.analysis.anova import ANOVAResult
@@ -33,6 +39,17 @@ def generate_interpretation(output: Dict[str, Any]) -> str:
             return _interpret_descriptive(desc)
         return "未能生成解释，因为分析没有产生有效结果。"
 
+    if isinstance(result, LogisticResult):
+        return logistic_summary(result)
+    if getattr(result, "test_type", None) in ("manova", "mancova"):
+        from src.output.manova_summary import manova_summary
+        return "\n".join(filter(None, [manova_summary(result),
+            "联合检验考察多个因变量的整体差异。逐项检验的 p 值未校正多重比较，供探索性解读。",
+            getattr(result, "warning", ""), getattr(result, "missing_warning", "")]))
+    if isinstance(result, SEMResult):
+        return latent_summary(result)
+    if isinstance(result, LongitudinalResult):
+        return "\n".join([result.apa_text_zh, *(result.warnings or [])])
     if isinstance(result, TTestResult):
         return _interpret_ttest(result, test_type)
     elif isinstance(result, ANOVAResult):
@@ -143,6 +160,12 @@ def _interpret_ttest(r: TTestResult, test_type: str) -> str:
 
 def _interpret_anova(r: ANOVAResult, test_type: str) -> str:
     """解释ANOVA结果"""
+    if r.test_type == "mixed" and r.n_subjects:
+        from src.analysis.anova import mixed_report
+        return mixed_report(r)
+    if r.test_type == "repeated" and r.n_subjects:
+        from src.analysis.anova import repeated_report
+        return repeated_report(r)
     lines = ["📊 **结果解读：方差分析（ANOVA）**\n"]
 
     if test_type in ("one_way_anova", "welch_anova"):
@@ -167,16 +190,23 @@ def _interpret_anova(r: ANOVAResult, test_type: str) -> str:
             if sig_pairs.empty:
                 lines.append("校正后未发现显著的两两差异。")
 
-    elif test_type == "two_way_anova":
-        lines.append(
-            "双因素方差分析用于检验**两个自变量的主效应及其交互作用**。"
-        )
+    elif test_type in ("two_way_anova", "factorial_anova"):
+        lines.append("双因素方差分析检验两个主效应及交互作用。Type III 主效应对另一因素各水平等权平均。")
         for _, row in r.table.iterrows():
-            if row["F"] and row["F"] != "":
-                p = float(row["p"])
-                sig = "显著" if p < 0.05 else "不显著"
-                icon = "✅" if p < 0.05 else "❌"
-                lines.append(f"\n{icon} {row['来源']}：{sig}（F={row['F']}, p={row['p']}）")
+            if row["F"] == "" or pd.isna(row["F"]):
+                continue
+            p = float(row["p"])
+            sig = "显著" if p < .05 else "不显著"
+            lines.append(f"{row['来源']}效应{sig}（F = {group_number(row['F'])}, {group_p_text(p)}）。")
+            if row.get("效应") == "AB" and p < .05:
+                lines.append("交互效应显著。请结合另一因素各水平下的简单效应解释主效应。")
+                if r.simple_effects is not None:
+                    lines.append("各层内按 Holm 法校正 Welch 两两比较，样本不足或方差不可估计的比较已省略。")
+                else:
+                    lines.append("当前没有可估计的分层比较，请检查各组合的样本量和组内变异。")
+        if r.assumption_homogeneity and not r.assumption_homogeneity.get("passed", True):
+            lines.append("各组合的方差齐性未通过。请检查组间方差与样本量差异，谨慎解释双因素检验。")
+        return "\n".join(lines)
 
     # 假设检验提示
     if not r.is_welch and r.assumption_homogeneity and not r.assumption_homogeneity.get("passed", True):
@@ -191,6 +221,8 @@ def _interpret_correlation(r: CorrResult) -> str:
     """解释相关分析结果"""
     basis = "Holm 校正后" if r.uses_holm else "未校正"
     lines = [f"结果解读 · {r.method_label()}", "", f"星号使用{basis}的 p 值，表中的原始 p 值仅供核对。"]
+    if r.coding_label:
+        lines.append("分组编码 " + r.coding_label)
     if r.test_type.startswith("partial_"):
         lines.append("每个变量对均控制其余所选变量。")
     sig_pairs = []
@@ -200,7 +232,7 @@ def _interpret_correlation(r: CorrResult) -> str:
     for i in range(len(r.corr_matrix)):
         for j in range(i + 1, len(r.corr_matrix)):
             total += 1
-            p, rv = r.p_matrix.iat[i, j], r.corr_matrix.iat[i, j]
+            p, rv = r.observed_p.iat[i, j], r.corr_matrix.iat[i, j]
             if pd.isna(p) or pd.isna(rv):
                 continue
             valid += 1
@@ -211,7 +243,8 @@ def _interpret_correlation(r: CorrResult) -> str:
     if sig_pairs:
         lines.append(f"\n按{basis}的 p 值，有 {len(sig_pairs)} 对达到显著性标准。")
         for v1, v2, rv, pv, sig in sorted(sig_pairs, key=lambda x: abs(x[2]), reverse=True):
-            raw_p = "<0.0001" if pv == 0 else f"={pv:.4f}"
+            from .correlation_audit import probability_text
+            raw_p = "<0.0001" if pv < .0001 else f"={probability_text(pv)}"
             lines.append(f"  • {v1} ↔ {v2}，相关系数={rv:.3f}{sig}，原始 p{raw_p}")
     elif valid:
         lines.append(f"可计算的 {valid} 对中，没有变量对达到{basis}的显著性标准。")
@@ -224,30 +257,26 @@ def _interpret_correlation(r: CorrResult) -> str:
 
 def _interpret_chi_square(r: ChiSquareResult) -> str:
     """解释卡方检验结果"""
-    lines = ["📊 **结果解读：卡方独立性检验**\n"]
-    lines.append(
-        "卡方检验用于判断**两个分类变量**之间是否存在关联（是否独立）。"
-    )
-
-    if r.p_value < 0.05:
-        lines.append(f"\n✅ **结论：存在显著关联**")
-        lines.append(
-            f"两个分类变量之间存在显著关联，"
-            f"χ²({r.df})={r.chi_sq:.3f}, p={r.p_value:.4f}。"
-        )
+    if r.test_type == "gof":
+        label = "卡方拟合优度检验"
+        question = "检验一个分类变量的观测分布是否偏离期望分布。"
+        conclusion = ("观测分布与期望分布有显著差异" if r.p_value < .05
+                      else "未发现观测分布与期望分布有显著差异")
     else:
-        lines.append(f"\n❌ **结论：未发现显著关联**")
-        lines.append(
-            f"两个分类变量之间未发现显著关联（即相互独立），"
-            f"χ²({r.df})={r.chi_sq:.3f}, p={r.p_value:.4f}。"
-        )
-
-    lines.append(f"\n📏 **效应量：{r.effect_size_name} = {r.effect_size:.3f}**")
-
+        label = "卡方独立性检验"
+        question = "检验两个分类变量之间是否有关联。"
+        conclusion = ("两个分类变量之间存在显著关联" if r.p_value < .05
+                      else "未发现两个分类变量之间有显著关联")
+    lines = [f"📊 **{label}**", question,
+             f"**{conclusion}**，χ²({r.df}) = {r.chi_sq:.3f}，{group_p_text(r.p_value)}。",
+             f"**{r.effect_size_name} = {r.effect_size:.3f}**"]
+    if r.effect_size_ci_lower is not None and r.effect_size_ci_upper is not None:
+        lines.append(f"效应量的近似 95% 置信区间为 [{r.effect_size_ci_lower:.3f}, {r.effect_size_ci_upper:.3f}]。")
+    if r.yates_corrected:
+        lines.append("检验采用 Yates 连续性校正，V 及其区间基于未校正的 Pearson χ²。")
     if r.warning:
-        lines.append(f"\n⚠ {r.warning}")
-
-    return "\n".join(lines)
+        lines.append(f"⚠ {r.warning}")
+    return "\n\n".join(lines)
 
 
 def _interpret_nonparametric(r: NonParamResult) -> str:
@@ -361,40 +390,62 @@ def _interpret_reliability(r: ReliabilityResult) -> str:
 
     # 通用阈值解读（κ 用 Landis & Koch；其他用 0.70/0.80/0.90）
     if r.test_type in ("cohens_kappa", "fleiss_kappa"):
-        if r.alpha >= 0.81:
+        if r.estimate >= 0.81:
             level = "几乎完美（Landis & Koch 1977）"
-        elif r.alpha >= 0.61:
+        elif r.estimate >= 0.61:
             level = "高度一致"
-        elif r.alpha >= 0.41:
+        elif r.estimate >= 0.41:
             level = "中等一致"
-        elif r.alpha >= 0.21:
+        elif r.estimate >= 0.21:
             level = "尚可"
-        elif r.alpha >= 0.0:
+        elif r.estimate >= 0.0:
             level = "微弱"
         else:
             level = "比偶然还差"
+    elif r.test_type == "icc":
+        level = ("优秀" if r.estimate >= .90 else "良好" if r.estimate >= .75
+                 else "中等" if r.estimate >= .50 else "偏低")
     else:
-        if r.alpha >= 0.90:
+        if r.estimate >= 0.90:
             level = "优秀"
-        elif r.alpha >= 0.80:
+        elif r.estimate >= 0.80:
             level = "良好"
-        elif r.alpha >= 0.70:
+        elif r.estimate >= 0.70:
             level = "可接受"
-        elif r.alpha >= 0.60:
+        elif r.estimate >= 0.60:
             level = "偏低（仅探索性研究可接受）"
         else:
             level = "不可接受"
 
+    def number(value):
+        if r.test_type in ("test_retest", "split_half", "cronbach_alpha"):
+            from src.analysis.reliability import retest_text
+
+            return retest_text(value)
+        return f"{value:.3f}"
+
     if r.has_interval:
-        interval = f"{r.ci_method}95% CI [{r.ci_lower}, {r.ci_upper}]"
+        method = (r.ci_method.rstrip() + " ") if r.ci_method else ""
+        interval = f"{method}{r.confidence_label} CI [{number(r.ci_lower)}, {number(r.ci_upper)}]"
     else:
         interval = "未估计置信区间"
-    lines.append(f"{sym} = **{r.alpha}**（{interval}），属于**{level}**水平。")
-    lines.append(f"基于 {r.n_items} 个观测和 {r.n_cases} 个有效样本。")
+    value = number(r.estimate) if r.test_type in ("test_retest", "split_half", "cronbach_alpha") else r.alpha
+    lines.append(f"{sym} = **{value}**（{interval}），属于**{level}**水平。")
+    if r.test_type in ("icc", "cohens_kappa", "fleiss_kappa"):
+        lines.append(f"基于 {r.n_items} 位评分者对 {r.n_cases} 个对象的完整评分。")
+        if r.agreement_design:
+            lines.append(r.agreement_design + "。")
+        if r.kappa_weights and r.category_order:
+            lines.append("类别顺序为 " + " → ".join(map(str, r.category_order)) + "。")
+    else:
+        lines.append(f"基于 {r.n_items} 个观测和 {r.n_cases} 个有效样本。")
+
+    if r.bootstrap_requested:
+        lines.append(f"按被试整行重抽，有效 {r.bootstrap_valid}/{r.bootstrap_requested} 次，随机种子 {r.bootstrap_seed}。")
 
     # 类型专属补充
     if r.test_type == "split_half" and r.split_half_r is not None:
-        lines.append(f"两半之间的原始 Pearson r = {r.split_half_r}（已用 Spearman-Brown 校正为 SB-r）。")
+        lines.append(f"两半之间的原始 Pearson r = {number(r.split_half_r)}（已用 Spearman-Brown 校正为 SB-r）。")
     elif r.test_type == "composite_reliability" and r.cr_per_factor:
         lines.append("\n**各因子组合信度：**")
         for f, cr in r.cr_per_factor.items():
@@ -402,9 +453,9 @@ def _interpret_reliability(r: ReliabilityResult) -> str:
             lines.append(f"- {mark} {f}: CR = {cr}")
     elif r.test_type == "icc":
         lines.append(f"ICC 类型：**{r.icc_type}**。"
-                     "Koo & Li (2016) 建议：<0.50 较差，0.50-0.75 中等，0.75-0.90 良好，>0.90 优秀。")
+                     "分级按点估计作粗略提示，正式判断请结合区间及研究用途。")
     elif r.test_type == "test_retest":
-        lines.append("两次测量的 Pearson r 反映量表得分的时间稳定性，要求间隔 2-4 周。")
+        lines.append("Pearson r 反映两次测量的相对排序稳定性。请交代重测间隔，并另行检查系统性的分数变化。")
     elif r.test_type in ("cohens_kappa", "fleiss_kappa"):
         method_zh = "Cohen's κ（两评分者）" if r.kappa_method == "cohen" else "Fleiss' κ（≥3 评分者）"
         lines.append(f"采用 {method_zh}。")
@@ -430,11 +481,7 @@ def _interpret_cfa(r: CFAResult) -> str:
             lines.append(f"\n基于 {r.n_obs} 个观测、{r.n_factors} 个因子、{r.n_items} 道题目的探索性参考结果。")
         return "\n".join(lines)
 
-    lines.append(f"模型：{r.n_factors} 个因子、{r.n_items} 道题目、N = {r.n_obs}（{r.estimator} 估计）。\n")
-    lines.append(f"**拟合指标**：χ²({r.chi2_df}) = {r.chi2}, p = {r.chi2_p}; "
-                 f"CFI = {r.cfi}, TLI = {r.tli}, RMSEA = {r.rmsea} "
-                 f"[{r.rmsea_ci_lower}, {r.rmsea_ci_upper}], SRMR = {r.srmr}.")
-    lines.append(f"\n{r.fit_summary_zh}")
+    lines.append(latent_summary(r))
 
     # 显著载荷统计
     if r.loadings is not None and "p值" in r.loadings.columns:
@@ -484,11 +531,11 @@ def _interpret_validity(r: ValidityResult) -> str:
     lines = [f"📊 **结果解读：{title}**\n"]
 
     if r.test_type == "cvi":
-        lines.append(f"S-CVI/Ave = **{r.main_value}**（{r.n_cases} 位专家）。")
+        lines.append(f"S-CVI/Ave = **{r.main_value:.9g}**（{r.n_cases} 位专家）。")
         if r.main_value >= 0.90:
             lines.append("✅ 整体内容效度优秀（S-CVI/Ave ≥ 0.90，Polit & Beck 2006）。")
         elif r.main_value >= 0.80:
-            lines.append("整体内容效度可接受（S-CVI/Ave ≥ 0.80）。")
+            lines.append("整体内容效度介于 0.80（含）与 0.90 之间，尚未达到推荐线。")
         else:
             lines.append("⚠ S-CVI/Ave < 0.80，整体内容效度不足。")
         lines.append("评估准则：每题 I-CVI ≥ 0.78，整表 S-CVI/Ave ≥ 0.90 为推荐阈值。")
@@ -503,37 +550,37 @@ def _interpret_validity(r: ValidityResult) -> str:
         if r.fornell_larcker_pass:
             lines.append("✅ 所有因子的 √AVE 均大于其与其他因子的相关绝对值，区分效度通过。")
         else:
-            lines.append("⚠ 部分因子 √AVE 小于其与其他因子的相关，区分效度未通过——可能存在共线或概念重叠。")
+            lines.append("⚠ 至少有一个因子的 √AVE 不大于相应的相关绝对值，区分效度未通过。")
         lines.append("准则：对每个因子，√AVE > 该因子与其他任何因子的 |r|。")
 
     elif r.test_type == "discriminant_htmt":
-        lines.append(f"最大 HTMT = **{r.main_value}**。Henseler et al. (2015) 严格阈值 0.85，宽松阈值 0.90。")
+        lines.append(f"最大 HTMT = **{r.main_value:.9g}**，本次阈值 {r.htmt_threshold:g}，共同有效样本 {r.n_cases}。")
         if r.fornell_larcker_pass:
-            lines.append("✅ 所有因子对的 HTMT 均低于阈值，区分效度通过。")
+            lines.append("✅ 所有因子对的 HTMT 均未超过阈值，区分效度通过。")
         else:
             lines.append("⚠ 存在 HTMT 超阈值的因子对，区分效度可能不足。")
 
     elif r.test_type == "criterion_validity":
-        kind_zh = "同时" if (r.detail is not None and "同时效度" in str(r.detail.iloc[0].get("类型", ""))) else "效标"
-        lines.append(f"量表与效标的相关 r = **{r.criterion_r}**（95% CI: "
-                     f"[{r.criterion_ci_lower}, {r.criterion_ci_upper}], p = {r.criterion_p}, n = {r.n_cases}）。")
-        if abs(r.criterion_r or 0) >= 0.50:
-            lines.append("✅ 效标效度良好（|r| ≥ 0.50）。")
-        elif abs(r.criterion_r or 0) >= 0.30:
-            lines.append("效标效度中等（0.30 ≤ |r| < 0.50）。")
-        else:
-            lines.append("⚠ 效标效度偏低（|r| < 0.30），需检查效标选择是否恰当。")
-        lines.append(f"_{kind_zh}效度_：与外部效标的同期/延迟相关。")
+        kind = r.detail.iloc[0].get("类型", "效标效度") if r.detail is not None and not r.detail.empty else "效标效度"
+        level = getattr(r, "criterion_confidence", .95)
+        lines.append(f"量表总分与外部效标的相关 r = **{r.criterion_r:.6g}**"
+                     f"（{level*100:g}% CI [{r.criterion_ci_lower:.6g}, {r.criterion_ci_upper:.6g}]，"
+                     f"{group_p_text(r.criterion_p, 4)}，n = {r.n_cases}）。")
+        timing = {"同时效度": "同期测量", "预测效度": "后续测量"}.get(kind, "按研究设计测量")
+        lines.append(f"_{kind}_，外部效标为{timing}。请结合预期方向和用途解释相关强度。")
 
     elif r.test_type == "known_groups_validity":
-        test_zh = "独立样本 t 检验" if r.known_groups_test == "ttest" else "单因素 ANOVA"
+        test_zh = "Welch 独立样本 t 检验" if r.known_groups_test == "ttest" else "单因素 ANOVA"
         stat_sym = "t" if r.known_groups_test == "ttest" else "F"
-        lines.append(f"{test_zh}：{stat_sym} = {r.known_groups_stat}, p = {r.known_groups_p}; "
-                     f"{r.known_groups_effect_name} = {r.known_groups_effect_size}。")
-        if (r.known_groups_p or 1.0) < 0.05:
-            lines.append("✅ 量表能显著区分预先已知差异的群体，已知组别效度有支持证据。")
+        if r.known_groups_p is None or not math.isfinite(r.known_groups_p):
+            lines.append("没有可用的组间检验概率，请核对样本。")
         else:
-            lines.append("⚠ 组间差异不显著，已知组别效度证据不足。")
+            lines.append(f"{test_zh}，{stat_sym} = {r.known_groups_stat:.6g}，{group_p_text(r.known_groups_p, 4)}，"
+                         f"{r.known_groups_effect_name} = {r.known_groups_effect_size:.6g}。")
+            if r.known_groups_p < 0.05:
+                lines.append("组间差异显著，仍需结合效应量和预期方向解释已知组别效度。")
+            else:
+                lines.append("组间差异不显著，已知组别效度证据不足。")
 
     if r.warning and r.warning not in "".join(lines):
         lines.append(f"\n{r.warning}")
@@ -545,27 +592,25 @@ def _interpret_efa(r: EFAResult) -> str:
     """解释EFA结果"""
     lines = ["📊 **结果解读：探索性因素分析（EFA）**\n"]
 
-    if r.kmo >= 0.80:
-        kmo_level = "良好"
-    elif r.kmo >= 0.70:
-        kmo_level = "中等"
-    elif r.kmo >= 0.60:
-        kmo_level = "勉强可接受"
-    else:
-        kmo_level = "不足"
+    from src.analysis.efa_evidence import Diagnostics, variance_percent
 
-    lines.append(f"KMO = **{r.kmo}**（{kmo_level}），Bartlett χ²({r.bartlett_df})={r.bartlett_chi2}, p={r.bartlett_p}。")
-
-    if r.kmo < 0.60:
-        lines.append("⚠ KMO值偏低，数据不太适合因素分析，建议增加样本量或删除低相关题目。")
+    diag = Diagnostics(r)
+    lines.append(f"KMO = **{diag.kmo_text}**，{diag.bartlett}。")
+    if diag.kmo is None or diag.p is None:
+        lines.append("⚠ 未取得完整的检验结果，暂不判断是否适合因素分析。")
+    elif not diag.kmo_ok or not diag.bartlett_ok:
+        lines.append("⚠ 未同时满足 KMO ≥ 0.60 和 Bartlett 检验 p < .05，请谨慎解释。")
     else:
-        lines.append(f"✅ 数据适合进行因素分析。共提取 **{r.n_factors}** 个因素（{r.rotation}旋转）。")
+        lines.append("KMO 和 Bartlett 检验均达到本工具的参考标准。")
+    if diag.factors:
+        lines.append(f"共提取 **{diag.factors}** 个因素" + (f"（{r.rotation}旋转）。" if r.rotation else "。"))
 
     if r.variance_explained is not None:
-        total_var = r.variance_explained[r.variance_explained["因素"] == "合计"]
-        if not total_var.empty:
-            cum_var = float(total_var["累计比例"].values[0])
-            lines.append(f"累计解释方差：**{cum_var*100:.1f}%**。")
+        total = variance_percent(r)
+        if total is None:
+            lines.append("共同方差估计异常，暂不解读累计解释率。")
+        else:
+            lines.append(f"各因素合计解释了 **{total:.1f}%** 的总方差。")
 
     if r.warning:
         lines.append(f"\n{r.warning}")
@@ -578,32 +623,44 @@ def _interpret_advanced(r: AdvancedResult) -> str:
     lines = [f"📊 **结果解读：{r.test_type}**\n"]
 
     if r.test_type == "ancova":
-        lines.append("协方差分析（ANCOVA）在排除协变量影响后比较组间差异。\n")
-        lines.append(f"效应量 η²p = {r.effect_size}，表示排除协变量后组间差异的解释比例。")
+        from src.output.ancova_summary import ancova_means, ancova_test
+        lines.append(ancova_test(r) or "缺少组间检验统计量。")
+        if r.missing_warning:
+            lines.append(r.missing_warning)
+        lines.append(ancova_means(r))
+        lines.append("该模型假设各组斜率相同，请另行核对组别与协变量的交互。")
 
-    elif r.test_type == "mediation":
+    elif r.test_type in ("mediation", "serial_mediation"):
         from src.output.mediation_summary import mediation_summary, valid_intervals
 
         lines.append(mediation_summary(r))
         if r.missing_warning:
             lines.append(r.missing_warning)
-        if valid_intervals(r):
+        if r.test_type == "serial_mediation":
+            lines.append("Ind3 是依次经过两个中介的路径。两条路径的差异请直接核对对应的差值区间。")
+        elif valid_intervals(r):
             lines.append("请按路径分别核对区间。多个中介变量的总间接效应另列一行。")
 
+    elif r.test_type == "moderated_mediation":
+        from .conditional_summary import conditional_summary
+        lines.append(conditional_summary(r))
+        if r.missing_warning:
+            lines.append(r.missing_warning)
+
     elif r.test_type == "moderation":
-        lines.append("调节分析检验某个变量是否改变自变量对因变量的影响强度。\n")
-        interact_row = r.coef_table[r.coef_table["变量"].str.contains("×")]
-        if len(interact_row) > 0:
-            p_val = float(interact_row.iloc[0]["p"])
-            if p_val < 0.05:
-                lines.append(f"✅ 交互项显著（p={p_val:.4f}），存在调节效应。")
-            else:
-                lines.append(f"⚠ 交互项不显著（p={p_val:.4f}），未发现调节效应。")
+        from src.analysis.group_sample import group_number
+        from src.analysis.moderation import interaction_alpha, interaction_p_text
+        level = getattr(r, "confidence_level", .95)
+        if getattr(r, "warning", ""):
+            lines.append(r.warning)
+        if getattr(r, "missing_warning", ""):
+            lines.append(r.missing_warning)
         if r.simple_slopes is not None:
-            lines.append("\n**简单斜率分析：**")
+            lines.append(f"\n**简单斜率分析（{100*level:g}% 逐点置信水平）**")
             for _, row in r.simple_slopes.iterrows():
-                sig_marker = " ⭐" if row["p"] < 0.05 else ""
-                lines.append(f"  • {row.iloc[0]}：斜率={row['简单斜率']}, p={row['p']}{sig_marker}")
+                sig_marker = " ⭐" if row["p"] < interaction_alpha(level) else ""
+                lines.append(f"  • {row.iloc[0]}，斜率={group_number(row['简单斜率'])}，"
+                             f"{interaction_p_text(row['p'], level)}{sig_marker}")
 
     return "\n".join(lines)
 

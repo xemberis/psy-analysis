@@ -5,12 +5,15 @@
 """
 
 import math
+import re
 
-import numpy as np
-from scipy.stats import nct, ncf, ncx2, norm
-from scipy.optimize import brentq
 from dataclasses import dataclass
-from typing import Callable, Dict
+from typing import Dict
+
+from .mediation_power import estimate_mediation_power_mc as estimate_mediation_power_mc
+from .oneway_sample_size import solve_oneway
+from .power_limits import solve
+from .t_sample_size import solve_t
 
 
 @dataclass
@@ -36,22 +39,36 @@ class PowerResult:
     failure_reason: str = ""            # solved=False 时的失败诊断文本
 
 
-def _solve_failure_reason(f: Callable[[float], float], n_lo: float,
-                          n_hi: float, exc: ValueError) -> str:
-    """诊断 brentq 抛错的原因（只读判据，不改任何可解点的公式）。"""
-    msg = str(exc)
-    if "NaN" in msg:
-        # 设计稿 §2：大 df + 大非中心参数处 scipy 返回 NaN（效应量越大越易触发）
-        return f"数值求解失败（迭代进入 NaN 发散区，scipy 非中心 t 已知数值不稳定）：{msg}"
-    with np.errstate(all="ignore"):
-        f_lo, f_hi = float(f(n_lo)), float(f(n_hi))
-    if math.isnan(f_lo) or math.isnan(f_hi):
-        return f"数值求解失败（搜索区间端点功效为 NaN）：{msg}"
-    if f_lo > 0 and f_hi > 0:
-        return f"最小样本量低于搜索下界 {n_lo}，区间内无变号点"
-    if f_lo < 0 and f_hi < 0:
-        return f"目标样本量超出搜索区间上界 {n_hi}（欠配），区间内无变号点"
-    return f"求解器失败：{msg}"
+def _planned_size(kind, effect, count, power, alpha, **options):
+    """Make an infeasible or invalid design explicit to all report consumers."""
+    try:
+        n, actual = solve(kind, effect, count, power, alpha, **options)
+        return n, actual, ""
+    except OverflowError as exc:
+        return 0, math.nan, f"目标样本量超出搜索区间上界（{exc}）或计算范围"
+    except ArithmeticError:
+        return 0, math.nan, "功效计算出现无效数值，请检查输入"
+    except (ValueError, TypeError):
+        details = {
+            "repeated": "测量次数 k 至少为 2，等相关系数须满足 −1/(k−1) < ρ < 1",
+            "correlation": "相关系数须在 −1 和 1 之间",
+            "chisq": "自由度须为正整数",
+            "regression": "预测变量数须为正整数",
+            "factorial": "各因素至少需要两个水平",
+        }
+        return 0, math.nan, f"{details[kind]}，请检查效应量、α 及目标效力"
+
+
+def _factorial_levels(design):
+    if not isinstance(design, str):
+        raise ValueError("invalid design")
+    tokens = re.split(r"[xX×*]", design)
+    if len(tokens) < 2 or any(not token.strip().isdecimal() for token in tokens):
+        raise ValueError("invalid design")
+    levels = [int(token) for token in tokens]
+    if min(levels) < 2:
+        raise ValueError("invalid design")
+    return math.prod(levels), math.prod(size - 1 for size in levels)
 
 
 # ── 效应量基准（Cohen的约定） ──────────────────────────────────
@@ -80,150 +97,72 @@ def _label_effect(value: float, benchmarks: list) -> str:
 
 def _solve_n_for_t_test(d: float, power: float, alpha: float,
                         paired: bool, ratio: float = 1.0) -> PowerResult:
-    """求解独立样本或配对样本t检验所需的样本量。
+    """按最终整数分组求最小人数。非等组时 required_per_group 为第一组人数。"""
+    try:
+        n1, n2, actual = solve_t(d, power, alpha, paired, ratio)
+        reason = ""
+    except (ValueError, ArithmeticError) as exc:
+        n1 = n2 = 0
+        actual = float("nan")
+        reason = str(exc) or "数值求解失败"
 
-    使用非中心t分布迭代搜索。delta = d * sqrt(n1*n2/(n1+n2))。
-    对于配对检验，delta = d * sqrt(n)。
-    """
+    total = n1 + n2
     if paired:
-        # 配对t检验: df = n-1, ncp = d * sqrt(n)
-        def power_at_n(n):
-            n = max(n, 2)
-            df = n - 1
-            ncp = d * np.sqrt(n)
-            t_crit = nct.ppf(1 - alpha / 2, df, 0)
-            # 双侧检验: power = P(|t| > t_crit | t ~ nct(df, ncp))
-            p_right = 1 - nct.cdf(t_crit, df, ncp)
-            p_left = nct.cdf(-t_crit, df, ncp)
-            return p_right + p_left
-
-        def f(n):
-            return power_at_n(n) - power
-
-        # 从合理范围搜索
-        n_lo, n_hi = 2, 2000
-        try:
-            n = brentq(f, n_lo, n_hi, maxiter=100)
-            n = int(np.ceil(n))
-            solved, failure_reason = True, ""
-        except ValueError as exc:
-            # 出口 A′：求根失败不再把区间上界当答案，返回未解哨兵
-            solved, failure_reason = False, _solve_failure_reason(f, n_lo, n_hi, exc)
-            n = 0
-
-        actual = power_at_n(n) if solved else float("nan")
-        return PowerResult(
-            test_type="paired_t", test_name_zh="配对样本t检验",
-            required_n=n, required_per_group=n, n_groups=1,
-            power=power, alpha=alpha, effect_size=d,
-            effect_size_name="Cohen's d", effect_size_label=_label_effect(d, EFFECT_BENCHMARKS["cohens_d"]),
-            actual_power=actual, df=(n - 1) if solved else 0,
-            note=(f"配对设计，需要{n}名被试" if solved
-                  else "配对设计：区间内无法求解样本量，不给出数字以免误导"),
-            assumptions=f"效应量d={d:.2f}，双侧α={alpha}，效力1-β={power}",
-            solved=solved, failure_reason=failure_reason,
-        )
+        note = f"配对设计，需要{n1}名被试" if not reason else "配对设计：无法求解样本量"
     else:
-        # 独立样本t检验: n2 = ratio * n1
-        def power_at_total(N):
-            """给定总样本量，计算效力"""
-            n1 = max(N / (1 + ratio), 2)
-            n2 = max(N - n1, 2)
-            n1, n2 = int(n1), int(n2)
-            df = n1 + n2 - 2
-            ncp = d * np.sqrt(n1 * n2 / (n1 + n2))
-            t_crit = nct.ppf(1 - alpha / 2, df, 0)
-            p_right = 1 - nct.cdf(t_crit, df, ncp)
-            p_left = nct.cdf(-t_crit, df, ncp)
-            return p_right + p_left
-
-        def f(N):
-            return power_at_total(N) - power
-
-        N_lo, N_hi = 4, 4000
-        try:
-            N = brentq(f, N_lo, N_hi, maxiter=100)
-            solved, failure_reason = True, ""
-        except ValueError as exc:
-            # 出口 A′：求根失败不再把区间上界当答案，返回未解哨兵
-            solved, failure_reason = False, _solve_failure_reason(f, N_lo, N_hi, exc)
-            N = 0
-
-        if solved:
-            n1 = max(int(np.ceil(N / (1 + ratio))), 2)
-            n2 = max(int(np.ceil(ratio * n1)), 2)
-            N_actual = n1 + n2
-            actual = power_at_total(N_actual)
-        else:
-            n1 = n2 = N_actual = 0
-            actual = float("nan")
-
-        return PowerResult(
-            test_type="independent_t", test_name_zh="独立样本t检验",
-            required_n=N_actual, required_per_group=n1, n_groups=2,
-            power=power, alpha=alpha, effect_size=d,
-            effect_size_name="Cohen's d", effect_size_label=_label_effect(d, EFFECT_BENCHMARKS["cohens_d"]),
-            actual_power=actual, df=N_actual - 2 if solved else 0,
-            note=(f"独立组设计，两组分别{n1}人和{n2}人，共{N_actual}人" if solved
-                  else "独立组设计：区间内无法求解样本量，不给出数字以免误导"),
-            assumptions=f"效应量d={d:.2f}，双侧α={alpha}，效力1-β={power}，分组比={ratio}",
-            solved=solved, failure_reason=failure_reason,
-        )
+        note = f"独立组设计，两组分别{n1}人和{n2}人，共{total}人" if not reason else "独立组设计：无法求解样本量"
+    return PowerResult(
+        test_type="paired_t" if paired else "independent_t",
+        test_name_zh="配对样本t检验" if paired else "独立样本t检验",
+        required_n=total, required_per_group=n1, n_groups=1 if paired else 2,
+        power=power, alpha=alpha, effect_size=d,
+        effect_size_name="Cohen's d", effect_size_label=_label_effect(abs(d), EFFECT_BENCHMARKS["cohens_d"]),
+        actual_power=actual, df=0 if reason else total - (1 if paired else 2),
+        note=note, solved=not reason, failure_reason=reason,
+        assumptions=f"效应量d={d:.2f}，双侧α={alpha}，效力1-β={power}" + (
+            "" if paired else f"，分组比={ratio}"
+        ),
+    )
 
 
 def _solve_n_for_anova_f(f_effect: float, k: int, power: float, alpha: float,
                          is_repeated: bool = False, correlation: float = 0.5) -> PowerResult:
-    """求解ANOVA所需样本量。
+    """独立组按每组人数搜索；重复测量按参加所有水平的被试数求解。"""
+    if not is_repeated:
+        total = per_group = 0
+        actual = math.nan
+        reason = ""
+        try:
+            total, per_group, actual = solve_oneway(f_effect, k, power, alpha)
+        except ValueError:
+            reason = "组数须为至少 2 的整数，效应量须为有限非负数，效力与 α 须在 0 和 1 之间"
+        except OverflowError:
+            reason = "目标样本量超出搜索区间上界（每组 2000 人，欠配）"
+        except ArithmeticError:
+            reason = "非中心 F 分布计算异常，无法给出可靠的样本量"
+        return PowerResult(
+            test_type="oneway_anova", test_name_zh="单因素方差分析",
+            required_n=total, required_per_group=per_group, n_groups=k,
+            power=power, alpha=alpha, effect_size=f_effect,
+            effect_size_name="Cohen's f", effect_size_label=_label_effect(f_effect, EFFECT_BENCHMARKS["cohens_f"]),
+            actual_power=actual, df=k - 1 if not reason else 0,
+            note=(f"{k} 个独立组，每组{per_group}人，共N={total}" if not reason
+                  else "单因素方差分析：无法求解样本量"),
+            assumptions=f"独立等组，效应量f={f_effect:.2f}，α={alpha}，效力1-β={power}",
+            solved=not reason, failure_reason=reason,
+        )
 
-    组间：lambda = n * k * f^2
-    重复测量：lambda = n * k * f^2 / (1 - rho)
-    """
-    name = "重复测量方差分析" if is_repeated else "单因素方差分析"
-    ttype = "rm_anova" if is_repeated else "oneway_anova"
-
-    # 计算非中心参数与样本量的关系
-    if is_repeated:
-        factor = k / (1 - correlation)
-    else:
-        factor = k
-
-    def power_at_n(n):
-        n = max(n, k + 1)
-        df1 = k - 1
-        df2 = (n - 1) * (k - 1) if is_repeated else n - k
-        ncp = n * factor * f_effect ** 2
-        f_crit = ncf.ppf(1 - alpha, df1, df2, 0)
-        return 1 - ncf.cdf(f_crit, df1, df2, ncp)
-
-    def f(n):
-        return power_at_n(n) - power
-
-    n_lo, n_hi = k + 1, 2000
-    try:
-        n = brentq(f, n_lo, n_hi, maxiter=100)
-        solved, failure_reason = True, ""
-    except ValueError as exc:
-        # 出口 A′ 同款（s927-61 连坐修）：求根失败不再把区间上界当答案
-        solved, failure_reason = False, _solve_failure_reason(f, n_lo, n_hi, exc)
-        n = 0
-
-    if solved:
-        n = int(np.ceil(n))
-        actual = power_at_n(n)
-    else:
-        actual = float("nan")
-
+    n, actual, failure_reason = _planned_size("repeated", f_effect, k, power, alpha, rho=correlation)
+    solved = not failure_reason
     return PowerResult(
-        test_type=ttype, test_name_zh=name,
+        test_type="rm_anova", test_name_zh="重复测量方差分析",
         required_n=n, required_per_group=n, n_groups=k,
         power=power, alpha=alpha, effect_size=f_effect,
         effect_size_name="Cohen's f", effect_size_label=_label_effect(f_effect, EFFECT_BENCHMARKS["cohens_f"]),
-        actual_power=actual, df=(k - 1),
-        note=(f"{k}个水平/组，每组{n}人（{'重复测量' if is_repeated else '独立组'}），共{'n=' + str(n) if is_repeated else 'N=' + str(n * k)}"
-              if solved else f"{name}：区间内无法求解样本量，不给出数字以免误导"),
-        assumptions=f"效应量f={f_effect:.2f}，α={alpha}，效力1-β={power}" + (
-            f"，重复测量相关ρ={correlation}" if is_repeated else ""
-        ),
+        actual_power=actual, df=(k - 1) if solved else 0,
+        note=(f"共{n}名被试，每人完成{k}次重复测量"
+              if solved else "重复测量方差分析：区间内无法求解样本量，不给出数字以免误导"),
+        assumptions=f"单组重复测量，假定球形性，效应量f={f_effect:.2f}，α={alpha}，效力1-β={power}，重复测量相关ρ={correlation}",
         solved=solved, failure_reason=failure_reason,
     )
 
@@ -234,35 +173,8 @@ def _solve_n_for_correlation(r: float, power: float, alpha: float) -> PowerResul
     使用 Fisher z 变换: z = 0.5 * ln((1+r)/(1-r))
     z检验的ncp = z * sqrt(n-3)
     """
-    zr = 0.5 * np.log((1 + r) / (1 - r))
-
-    def power_at_n(n):
-        n = max(n, 5)
-        se = 1.0 / np.sqrt(n - 3)
-        z_crit = norm.ppf(1 - alpha / 2)
-        # 双侧
-        p_right = 1 - norm.cdf(z_crit, loc=zr / se, scale=1.0)
-        p_left = norm.cdf(-z_crit, loc=zr / se, scale=1.0)
-        return p_right + p_left
-
-    def f(n):
-        return power_at_n(n) - power
-
-    n_lo, n_hi = 5, 3000
-    try:
-        n = brentq(f, n_lo, n_hi, maxiter=100)
-        solved, failure_reason = True, ""
-    except ValueError as exc:
-        # 出口 A′ 同款（s927-61 连坐修）：求根失败不再把区间上界当答案
-        solved, failure_reason = False, _solve_failure_reason(f, n_lo, n_hi, exc)
-        n = 0
-
-    if solved:
-        n = int(np.ceil(n))
-        actual = power_at_n(n)
-    else:
-        actual = float("nan")
-
+    n, actual, failure_reason = _planned_size("correlation", r, 1, power, alpha)
+    solved = not failure_reason
     return PowerResult(
         test_type="correlation", test_name_zh="Pearson相关分析",
         required_n=n, required_per_group=n, n_groups=1,
@@ -271,7 +183,7 @@ def _solve_n_for_correlation(r: float, power: float, alpha: float) -> PowerResul
         actual_power=actual, df=n - 2 if solved else 0,
         note=("需要{n}名被试以检测r={r:.2f}的相关".format(n=n, r=r)
               if solved else "相关分析：区间内无法求解样本量，不给出数字以免误导"),
-        assumptions=f"效应量r={r:.2f}，双侧α={alpha}，效力1-β={power}",
+        assumptions=f"Fisher z 近似（搜索下限 5 人），效应量r={r:.2f}，双侧α={alpha}，效力1-β={power}",
         solved=solved, failure_reason=failure_reason,
     )
 
@@ -281,34 +193,14 @@ def _solve_n_for_chisq(w: float, df: int, power: float, alpha: float) -> PowerRe
 
     lambda = N * w^2, 其中 w 是 Cohen's w 效应量
     """
-    def power_at_n(n):
-        n = max(n, df + 2)
-        ncp = n * w ** 2
-        chi_crit = ncx2.ppf(1 - alpha, df, 0)
-        return 1 - ncx2.cdf(chi_crit, df, ncp)
-
-    n_lo, n_hi = df + 2, 5000
-    try:
-        n = brentq(lambda n: power_at_n(n) - power, n_lo, n_hi, maxiter=100)
-        solved, failure_reason = True, ""
-    except ValueError as exc:
-        # 出口 A′ 同款（s927-61 连坐修）：求根失败不再把区间上界当答案
-        solved, failure_reason = False, _solve_failure_reason(
-            lambda n: power_at_n(n) - power, n_lo, n_hi, exc)
-        n = 0
-
-    if solved:
-        n = int(np.ceil(n))
-        actual = power_at_n(n)
-    else:
-        actual = float("nan")
-
+    n, actual, failure_reason = _planned_size("chisq", w, df, power, alpha)
+    solved = not failure_reason
     return PowerResult(
         test_type="chisq", test_name_zh="卡方检验",
         required_n=n, required_per_group=n, n_groups=1,
         power=power, alpha=alpha, effect_size=w,
         effect_size_name="Cohen's w", effect_size_label=_label_effect(w, EFFECT_BENCHMARKS["cohens_w"]),
-        actual_power=actual, df=df,
+        actual_power=actual, df=df if solved else 0,
         note=(f"需要{n}名被试" if solved
               else "卡方检验：区间内无法求解样本量，不给出数字以免误导"),
         assumptions=f"效应量w={w:.2f}，自由度df={df}，α={alpha}，效力1-β={power}",
@@ -322,53 +214,25 @@ def _solve_n_for_factorial_anova(f_effect: float, design: str,
 
     design: "2x2", "2x3", "3x3", "2x2x2" 等
     """
-    # 解析设计
     try:
-        factors = [int(x) for x in design.split("x")]
+        k, df1 = _factorial_levels(design)
     except ValueError:
-        factors = [2, 2]  # 默认2x2
-
-    k = np.prod(factors)  # 总组数
-    df_effect = np.prod([f - 1 for f in factors])  # 交互作用df
-
-    # 使用交互作用的df作为最保守估计（通常最难检测）
-    df1 = max(1, min(df_effect, k - 1))
-
-    def power_at_n(n_per):
-        n_per = max(n_per, 2)
-        N = n_per * k
-        df2 = N - k
-        ncp = n_per * k * f_effect ** 2
-        f_crit = ncf.ppf(1 - alpha, df1, df2, 0)
-        return 1 - ncf.cdf(f_crit, df1, df2, ncp)
-
-    n_lo, n_hi = 2, 2000
-    try:
-        n_per = brentq(lambda n: power_at_n(n) - power, n_lo, n_hi, maxiter=100)
-        solved, failure_reason = True, ""
-    except ValueError as exc:
-        # 出口 A′ 同款（s927-61 连坐修）：求根失败不再把区间上界当答案
-        solved, failure_reason = False, _solve_failure_reason(
-            lambda n: power_at_n(n) - power, n_lo, n_hi, exc)
-        n_per = 0
-
-    if solved:
-        n_per = int(np.ceil(n_per))
-        N = n_per * k
-        actual = power_at_n(n_per)
+        k = df1 = n_per = 0
+        actual = math.nan
+        failure_reason = "请按 2×2 或 2×3×2 等格式输入设计，每个因素至少有两个水平"
     else:
-        N = 0
-        actual = float("nan")
-
+        n_per, actual, failure_reason = _planned_size("factorial", f_effect, k, power, alpha, df1=df1)
+    solved = not failure_reason
+    N = n_per * k
     return PowerResult(
         test_type="factorial_anova", test_name_zh=f"{design}因素方差分析",
         required_n=N, required_per_group=n_per, n_groups=k,
         power=power, alpha=alpha, effect_size=f_effect,
         effect_size_name="Cohen's f", effect_size_label=_label_effect(f_effect, EFFECT_BENCHMARKS["cohens_f"]),
-        actual_power=actual, df=df1,
+        actual_power=actual, df=df1 if solved else 0,
         note=(f"{design}设计，{k}个实验条件，每组{n_per}人，共{N}人" if solved
               else "多因素方差分析：区间内无法求解样本量，不给出数字以免误导"),
-        assumptions=f"效应量f={f_effect:.2f}，α={alpha}，效力1-β={power}，df1={df1}",
+        assumptions=f"等组设计，检验最高阶交互作用，效应量f={f_effect:.2f}，α={alpha}，效力1-β={power}，df1={df1}",
         solved=solved, failure_reason=failure_reason,
     )
 
@@ -398,13 +262,13 @@ def calculate_sample_size(
         alpha: 显著性水平 (默认0.05)
         n_groups: 组数/水平数（ANOVA用）
         design: 因素设计格式（如 "2x2", "2x3"）
-        paired: 是否配对设计
+        paired: t_test 和 t检验的配对开关，显式 independent_t 始终为独立组
         correlation: 重复测量之间相关（仅rm_anova）
-        ratio: 分组比（仅独立t检验，n2/n1）
+        ratio: 分组比（独立 t 检验，n2 = ceil(ratio × n1)，每组至少 2 人）
         df: 卡方自由度
     """
     if test_type in ("t_test", "t检验", "independent_t"):
-        return _solve_n_for_t_test(effect_size, power, alpha, paired=False, ratio=ratio)
+        return _solve_n_for_t_test(effect_size, power, alpha, paired=paired and test_type != "independent_t", ratio=ratio)
     elif test_type in ("paired_t", "配对t检验"):
         return _solve_n_for_t_test(effect_size, power, alpha, paired=True)
     elif test_type in ("anova", "方差分析", "oneway_anova"):
@@ -418,7 +282,7 @@ def calculate_sample_size(
     elif test_type in ("chisq", "卡方", "卡方检验"):
         return _solve_n_for_chisq(effect_size, df, power, alpha)
     elif test_type in ("regression", "multiple_regression", "多元回归", "回归"):
-        return solve_n_for_multiple_regression(effect_size, n_predictors=max(1, int(df)), power=power, alpha=alpha)
+        return solve_n_for_multiple_regression(effect_size, n_predictors=df, power=power, alpha=alpha)
     else:
         raise ValueError(f"不支持的检验类型: {test_type}")
 
@@ -453,11 +317,24 @@ def format_power_report(result: PowerResult) -> str:
         f"### 样本量建议",
         f"- **所需总样本量：** N = **{result.required_n}**",
     ]
-    if result.n_groups > 1:
+    if result.test_type == "rm_anova":
+        lines.append(f"- **重复测量次数：** 每人 {result.n_groups} 次")
+    elif result.test_type == "independent_t" and result.required_n != 2 * result.required_per_group:
+        lines.append(f"- **两组样本量：** 第一组 {result.required_per_group} 人，"
+                     f"第二组 {result.required_n - result.required_per_group} 人")
+    elif result.n_groups > 1:
         lines.append(f"- **每组样本量：** n = **{result.required_per_group}**（共{result.n_groups}组）")
+    if result.test_type in ("oneway_anova", "factorial_anova"):
+        degrees = f"df1 = {result.df}，df2 = {result.required_n - result.n_groups}"
+    elif result.test_type == "rm_anova":
+        degrees = f"df1 = {result.df}，df2 = {(result.required_n - 1) * result.df}"
+    elif result.test_type == "multiple_regression":
+        degrees = f"df1 = {result.required_n - result.df - 1}，df2 = {result.df}"
+    else:
+        degrees = f"df = {result.df}"
     lines.extend([
         f"- **实际达到效力：** 1-β ≈ {result.actual_power:.3f}",
-        f"- **检验自由度：** df = {result.df}",
+        f"- **检验自由度：** {degrees}",
         f"",
         f"### 说明",
         f"{result.note}",
@@ -491,7 +368,7 @@ def format_power_report(result: PowerResult) -> str:
 def quick_sample_size(test_type: str, effect_size: float = 0.5) -> Dict:
     """快速估算样本量，返回简洁字典。
 
-    欠配注意（s1004-05，s927-61 哨兵语义）：effect_size 欠配（如默认 0.5 遇极小效应）
+    欠配注意（s1004-05，s927-61 哨兵语义）：所需人数超过搜索上限
     时返回 n_total=0 且 solved=False 的哨兵字典——调用方必须检查 n_total 是否为 0，
     直接拿 n_total 当样本量用会静默得到 0。
     """
@@ -519,31 +396,9 @@ def solve_n_for_multiple_regression(
     alpha: float = 0.05,
 ) -> PowerResult:
     """求解多元线性回归（Cohen's f² = R² / (1 - R²)）所需最小样本量（精确非中心 F）。"""
-    u = max(1, int(n_predictors))
-    if f2 <= 0:
-        return PowerResult(
-            test_type="multiple_regression", test_name_zh="多元线性回归",
-            power=power, alpha=alpha, effect_size=f2, effect_size_name="Cohen's f²",
-            effect_size_label="极小", solved=False, failure_reason="效应量 f² 必须大于 0",
-        )
-
-    def _power_at_n(n_val: float) -> float:
-        v = max(2.0, n_val - u - 1.0)
-        ncp = f2 * n_val
-        f_crit = float(ncf.ppf(1.0 - alpha, u, v, 0.0))
-        return float(1.0 - ncf.cdf(f_crit, u, v, ncp))
-
-    def _obj(n_val: float) -> float:
-        return _power_at_n(n_val) - power
-
-    n_lo, n_hi = float(u + 3), 5000.0
-    try:
-        n_sol = int(np.ceil(brentq(_obj, n_lo, n_hi, maxiter=100)))
-        solved, reason = True, ""
-        actual = _power_at_n(n_sol)
-    except ValueError as exc:
-        n_sol, solved, reason, actual = 0, False, _solve_failure_reason(_obj, n_lo, n_hi, exc), float("nan")
-
+    u = n_predictors
+    n_sol, actual, reason = _planned_size("regression", f2, u, power, alpha)
+    solved = not reason
     return PowerResult(
         test_type="multiple_regression",
         test_name_zh="多元线性回归",
@@ -562,66 +417,6 @@ def solve_n_for_multiple_regression(
         solved=solved,
         failure_reason=reason,
     )
-
-
-def estimate_mediation_power_mc(
-    a: float,
-    b: float,
-    n: int,
-    *,
-    c_prime: float = 0.0,
-    n_sims: int = 400,
-    n_boot: int = 200,
-    alpha: float = 0.05,
-    seed: int = 42,
-) -> Dict:
-    """Schoemann 风格 Monte Carlo 简单中介（X→M→Y）统计检验力模拟。"""
-    rng = np.random.default_rng(seed)
-    n_int = max(10, int(n))
-    sd_m = float(np.sqrt(max(1e-4, 1.0 - a ** 2)))
-    sd_y = float(np.sqrt(max(1e-4, 1.0 - (b ** 2 + c_prime ** 2 + 2.0 * a * b * c_prime))))
-    lo_q = alpha / 2.0
-    hi_q = 1.0 - alpha / 2.0
-
-    sig_count = 0
-    for _ in range(int(n_sims)):
-        x = rng.normal(0.0, 1.0, n_int)
-        m = a * x + rng.normal(0.0, sd_m, n_int)
-        y = c_prime * x + b * m + rng.normal(0.0, sd_y, n_int)
-
-        # 向量化 Bootstrap（一次抽 (n_boot, n_int) 索引）
-        idx = rng.integers(0, n_int, size=(int(n_boot), n_int))
-        xb = x[idx]
-        mb = m[idx]
-        yb = y[idx]
-        xc = xb - xb.mean(axis=1, keepdims=True)
-        mc = mb - mb.mean(axis=1, keepdims=True)
-        yc = yb - yb.mean(axis=1, keepdims=True)
-        sxx = np.sum(xc * xc, axis=1)
-        smm = np.sum(mc * mc, axis=1)
-        sxm = np.sum(xc * mc, axis=1)
-        sxy = np.sum(xc * yc, axis=1)
-        smy = np.sum(mc * yc, axis=1)
-        a_hat = np.divide(sxm, sxx, out=np.zeros_like(sxm), where=sxx > 1e-12)
-        denom = sxx * smm - sxm * sxm
-        b_hat = np.divide(sxx * smy - sxm * sxy, denom, out=np.zeros_like(denom), where=denom > 1e-12)
-        ab = a_hat * b_hat
-        lo = np.quantile(ab, lo_q)
-        hi = np.quantile(ab, hi_q)
-        if lo * hi > 0:
-            sig_count += 1
-
-    power_est = sig_count / max(1, int(n_sims))
-    return {
-        "power": round(float(power_est), 4),
-        "n": n_int,
-        "a": float(a),
-        "b": float(b),
-        "indirect_true": round(float(a * b), 4),
-        "n_sims": int(n_sims),
-        "n_boot": int(n_boot),
-        "alpha": float(alpha),
-    }
 
 
 def power_sensitivity_curve(

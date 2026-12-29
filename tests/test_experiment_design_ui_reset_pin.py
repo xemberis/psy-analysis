@@ -20,6 +20,7 @@
 
 只加测试，不改 `src/ui/experiment_design_ui.py`、不改 `app.py`。
 """
+
 from __future__ import annotations
 
 import inspect
@@ -48,6 +49,7 @@ LAZY_SOURCE = "    if st.session_state.experiment_engine is None:"
 
 
 # ═══════════════ 手桩（按 Streamlit 1.59.1 真实语义） ═══════════════
+
 
 class RerunRequested(RuntimeError):
     """`st.rerun()` 的替身信号：真实 Streamlit 在此抛 RerunException 中止本帧。"""
@@ -87,6 +89,18 @@ class _FakeSessionState:
 
 
 class _FakeCtx:
+    def __init__(self, host):
+        self.host = host
+
+    def selectbox(self, *args, **kwargs):
+        return self.host.selectbox(*args, **kwargs)
+
+    def number_input(self, *args, **kwargs):
+        return self.host.number_input(*args, **kwargs)
+
+    def slider(self, *args, **kwargs):
+        return self.host.slider(*args, **kwargs)
+
     def __enter__(self):
         return self
 
@@ -100,25 +114,25 @@ class _FakeST:
     def __init__(self, session_state=None, pressed=()):
         object.__setattr__(self, "session_state", session_state or _FakeSessionState())
         object.__setattr__(self, "pressed", set(pressed))
-        object.__setattr__(self, "calls", [])           # [(api, 首个位置参数)]
+        object.__setattr__(self, "calls", [])  # [(api, 首个位置参数)]
         object.__setattr__(self, "button_labels", [])
         object.__setattr__(self, "rerun_count", 0)
-        object.__setattr__(self, "sidebar", _FakeCtx())
+        object.__setattr__(self, "sidebar", _FakeCtx(self))
 
     # ── 容器 ──
     def columns(self, spec, **kwargs):
         self.calls.append(("columns", spec))
         n = spec if isinstance(spec, int) else len(spec)
-        return [_FakeCtx() for _ in range(n)]
+        return [_FakeCtx(self) for _ in range(n)]
 
     def tabs(self, labels, **kwargs):
-        return [_FakeCtx() for _ in labels]
+        return [_FakeCtx(self) for _ in labels]
 
     def expander(self, *args, **kwargs):
-        return _FakeCtx()
+        return _FakeCtx(self)
 
     def spinner(self, *args, **kwargs):
-        return _FakeCtx()
+        return _FakeCtx(self)
 
     # ── 布尔控件：只有 pressed 命中的标签为真 ──
     def button(self, *args, **kwargs):
@@ -178,12 +192,13 @@ class _FakeST:
 
 # ═══════════════ 夹具 ═══════════════
 
+
 @pytest.fixture()
 def harness(monkeypatch):
     """UI 模块的 st 换手桩、引擎类换计数器。返回 make(...) → (模块, fake_st, 构造计数, 真实引擎类)。"""
     from src.ui import experiment_design_ui
 
-    real_engine_cls = experiment_design_ui.ExperimentDesignEngine   # 打桩前抓真实类
+    real_engine_cls = experiment_design_ui.ExperimentDesignEngine  # 打桩前抓真实类
     built: list = []
 
     class _CountingEngine(real_engine_cls):
@@ -192,9 +207,13 @@ def harness(monkeypatch):
             built.append(self)
 
     def make(pressed=(), initial=None):
-        fake_st = _FakeST(session_state=_FakeSessionState(initial or {}), pressed=pressed)
+        fake_st = _FakeST(
+            session_state=_FakeSessionState(initial or {}), pressed=pressed
+        )
         monkeypatch.setattr(experiment_design_ui, "st", fake_st)
-        monkeypatch.setattr(experiment_design_ui, "ExperimentDesignEngine", _CountingEngine)
+        monkeypatch.setattr(
+            experiment_design_ui, "ExperimentDesignEngine", _CountingEngine
+        )
         return experiment_design_ui, fake_st, built, real_engine_cls
 
     return make
@@ -210,6 +229,7 @@ def _snapshot(state: _FakeSessionState) -> dict:
 
 
 # ═══════════════ 一、锚点前提（漂移即红，强制后来人更新钉桩） ═══════════════
+
 
 def test_reset_button_anchor_is_a_sidebar_rebuild_path_distinct_from_lazy_init():
     """:49-51 原文在场、仍在侧栏块内，且与 :19 的懒初始化是**两条不同**的重建点。"""
@@ -235,11 +255,14 @@ def test_reset_button_anchor_is_a_sidebar_rebuild_path_distinct_from_lazy_init()
 
 # ═══════════════ 二、点击后的行为 ═══════════════
 
+
 def test_click_replaces_engine_instance_and_requests_rerun(harness):
     """核心：点「🔄 重置设计」→ 会话槽换新引擎实例（id 变化）+ 请求重跑一次。"""
-    ui, fake_st, built, real_cls = harness(pressed=(RESET_LABEL,), initial=_seed_state())
+    ui, fake_st, built, real_cls = harness(
+        pressed=(RESET_LABEL,), initial=_seed_state()
+    )
 
-    old = real_cls()                                   # 走真实类，不经计数器
+    old = real_cls()  # 走真实类，不经计数器
     old.logs.append("旧引擎里的状态")
     old.pin_sentinel = "旧对象标记"
     fake_st.session_state.experiment_engine = old
@@ -251,16 +274,22 @@ def test_click_replaces_engine_instance_and_requests_rerun(harness):
     new = fake_st.session_state.experiment_engine
     assert new is not old, "点击后引擎对象没换——重置丢失"
     assert id(new) != old_id, "会话槽里的引擎 id 前后相同（重置变成就地改写了？）"
-    assert old.pin_sentinel == "旧对象标记", "旧对象被就地清空 ⇒ 重置已不是「换新实例」语义"
+    assert old.pin_sentinel == "旧对象标记", (
+        "旧对象被就地清空 ⇒ 重置已不是「换新实例」语义"
+    )
     assert len(built) == 1, f"重置应恰好构造 1 个新引擎，实际 {len(built)}"
     assert new is built[0], "写回会话槽的必须是重置时新建的那个对象"
-    assert fake_st.rerun_count == 1, f"st.rerun 应被请求 1 次，实际 {fake_st.rerun_count}"
+    assert fake_st.rerun_count == 1, (
+        f"st.rerun 应被请求 1 次，实际 {fake_st.rerun_count}"
+    )
     assert isinstance(new, real_cls)
 
 
 def test_reset_actually_drops_engine_state(harness):
     """:50 是 `= ExperimentDesignEngine()` 而非原地清空——钉住旧 design/logs 确实出槽。"""
-    ui, fake_st, built, real_cls = harness(pressed=(RESET_LABEL,), initial=_seed_state())
+    ui, fake_st, built, real_cls = harness(
+        pressed=(RESET_LABEL,), initial=_seed_state()
+    )
 
     old = real_cls()
     old.logs.append("待丢弃")
@@ -277,7 +306,9 @@ def test_reset_actually_drops_engine_state(harness):
 
 def test_reset_touches_only_the_experiment_engine_session_key(harness):
     """重置只动 experiment_engine 一个键；因 rerun 中止在本帧，:56-59 的预填充 pop 尚未执行。"""
-    ui, fake_st, built, real_cls = harness(pressed=(RESET_LABEL,), initial=_seed_state())
+    ui, fake_st, built, real_cls = harness(
+        pressed=(RESET_LABEL,), initial=_seed_state()
+    )
     fake_st.session_state.experiment_engine = real_cls()
     before = _snapshot(fake_st.session_state)
 
@@ -293,6 +324,7 @@ def test_reset_touches_only_the_experiment_engine_session_key(harness):
 
 # ═══════════════ 三、对照组：不点按钮什么都不能发生 ═══════════════
 
+
 def test_unpressed_render_keeps_engine_and_never_reruns(harness):
     """对照组：按钮 False 时引擎对象不变、零构造、零重跑（证明上面几条是按钮造成的）。"""
     ui, fake_st, built, real_cls = harness(pressed=(), initial=_seed_state())
@@ -300,7 +332,7 @@ def test_unpressed_render_keeps_engine_and_never_reruns(harness):
     seeded.logs.append("必须活着")
     fake_st.session_state.experiment_engine = seeded
 
-    ui.render_experiment_design_ui()                    # 不抛 = 本帧没请求重跑
+    ui.render_experiment_design_ui()  # 不抛 = 本帧没请求重跑
 
     assert fake_st.session_state.experiment_engine is seeded
     assert seeded.logs == ["必须活着"]
@@ -327,7 +359,9 @@ def test_reset_and_design_buttons_are_two_different_controls(harness):
 # ═══════════════ 四、判别力自证（变异体必须判红） ═══════════════
 
 MUTANTS = {
-    "no-rerun": lambda s: s.replace(RESET_BLOCK_SOURCE, RESET_BLOCK_SOURCE.split("\n")[0]),
+    "no-rerun": lambda s: s.replace(
+        RESET_BLOCK_SOURCE, RESET_BLOCK_SOURCE.split("\n")[0]
+    ),
     "no-writeback": lambda s: s.replace(
         RESET_BLOCK_SOURCE,
         "            _mutant_local_engine = ExperimentDesignEngine()\n            st.rerun()",
@@ -338,7 +372,9 @@ MUTANTS = {
 @pytest.mark.parametrize("mutant_name", sorted(MUTANTS))
 def test_pin_discriminates_reset_mutants(harness, mutant_name):
     """两种坏形态各自都会撞本套件的某条不变量 ⇒ 证明钉桩非空转（不是永远绿的形状断言）。"""
-    ui, fake_st, built, real_cls = harness(pressed=(RESET_LABEL,), initial=_seed_state())
+    ui, fake_st, built, real_cls = harness(
+        pressed=(RESET_LABEL,), initial=_seed_state()
+    )
     source = inspect.getsource(ui.render_experiment_design_ui)
     assert source.count(RESET_BLOCK_SOURCE) == 1, "变异靶点丢失，判别力自证无效"
 
@@ -353,7 +389,7 @@ def test_pin_discriminates_reset_mutants(harness, mutant_name):
     old = real_cls()
     fake_st.session_state.experiment_engine = old
 
-    try:                                            # no-rerun 变异体不会中止本帧
+    try:  # no-rerun 变异体不会中止本帧
         mutant_render()
     except RerunRequested:
         pass

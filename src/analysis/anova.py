@@ -3,7 +3,6 @@
 import logging
 import pandas as pd
 import numpy as np
-from scipy import stats
 from dataclasses import dataclass
 from typing import Optional, List
 from numbers import Real
@@ -29,90 +28,17 @@ class ANOVAResult:
     # v6.0 新增：完整球形检验（W, χ², df, p, ε_GG, ε_HF）与交互显著时的简单效应表
     sphericity: Optional[dict] = None
     simple_effects: Optional[pd.DataFrame] = None
-
-
-def _mauchly_sphericity(wide_matrix: np.ndarray) -> Optional[dict]:
-    """精确计算 Mauchly 球形检验（W, χ², df, p）与 Greenhouse-Geisser / Huynh-Feldt ε。"""
-    X = np.asarray(wide_matrix, dtype=float)
-    n, k = X.shape
-    if k < 3 or n <= k:
-        return None
-    S = np.cov(X, rowvar=False, ddof=1)
-    # 构造 (k-1) x k 正交 Helmert 对比矩阵 C（C @ C.T = I）
-    C = np.zeros((k - 1, k), dtype=float)
-    for i in range(k - 1):
-        C[i, : i + 1] = 1.0
-        C[i, i + 1] = -(i + 1)
-        C[i] /= np.linalg.norm(C[i])
-    S_c = C @ S @ C.T
-    p_c = k - 1
-    tr_sc = float(np.trace(S_c))
-    if tr_sc <= 0:
-        return None
-    det_sc = max(0.0, float(np.linalg.det(S_c)))
-    w_stat = float(np.clip(det_sc / ((tr_sc / p_c) ** p_c), 1e-12, 1.0))
-
-    # Mauchly χ² 近似（Box 1954）
-    df_m = int(p_c * (p_c + 1) // 2 - 1)
-    f_corr = (2.0 * (p_c ** 2) + p_c + 2.0) / (6.0 * p_c * (n - 1))
-    chi2_m = float(-(n - 1) * (1.0 - f_corr) * np.log(w_stat))
-    p_m = float(stats.chi2.sf(max(0.0, chi2_m), max(1, df_m)))
-
-    # Greenhouse-Geisser ε & Huynh-Feldt ε
-    tr_sq = float(np.sum(S_c * S_c))
-    eps_gg = float(np.clip((tr_sc ** 2) / (p_c * tr_sq), 1.0 / p_c, 1.0)) if tr_sq > 0 else 1.0
-    num_hf = n * p_c * eps_gg - 2.0
-    den_hf = p_c * ((n - 1) - p_c * eps_gg)
-    eps_hf = float(np.clip(num_hf / den_hf, eps_gg, 1.0)) if den_hf > 0 else 1.0
-
-    return {
-        "passed": bool(p_m > 0.05),
-        "W": round(w_stat, 4),
-        "chi2": round(chi2_m, 3),
-        "df": df_m,
-        "p": round(p_m, 4),
-        "eps_gg": round(eps_gg, 4),
-        "eps_hf": round(eps_hf, 4),
-    }
-
-
-def _compute_two_way_simple_effects(clean: pd.DataFrame, dv: str, iv1: str, iv2: str) -> Optional[pd.DataFrame]:
-    """当双因素交互作用显著时，在 iv2 各水平内计算 iv1 的 Holm-Bonferroni 简单效应检验。"""
-    from itertools import combinations
-
-    rows = []
-    for lvl2, sub in clean.groupby(iv2):
-        lvl1_vals = sorted(sub[iv1].unique().tolist(), key=str)
-        raw_rows = []
-        for a, b in combinations(lvl1_vals, 2):
-            ga = sub[sub[iv1] == a][dv].to_numpy(dtype=float)
-            gb = sub[sub[iv1] == b][dv].to_numpy(dtype=float)
-            if len(ga) < 2 or len(gb) < 2:
-                continue
-            t_v, p_v = stats.ttest_ind(ga, gb, equal_var=False)
-            raw_rows.append({
-                "固定水平": f"{iv2}={lvl2}",
-                "比较": f"{a} vs {b}",
-                "均值差": round(float(ga.mean() - gb.mean()), 3),
-                "t": round(float(t_v), 3),
-                "p": float(p_v),
-            })
-        if raw_rows:
-            # Holm-Bonferroni 校正
-            m = len(raw_rows)
-            order = np.argsort([r["p"] for r in raw_rows])
-            adj = np.zeros(m)
-            prev = 0.0
-            for rank, idx in enumerate(order):
-                val = min(1.0, raw_rows[idx]["p"] * (m - rank))
-                val = max(val, prev)
-                adj[idx] = val
-                prev = val
-            for idx, r in enumerate(raw_rows):
-                r["p (Holm)"] = round(float(adj[idx]), 4)
-                r["p"] = round(r["p"], 4)
-                rows.append(r)
-    return pd.DataFrame(rows) if rows else None
+    n_subjects: Optional[int] = None
+    ss_subject: Optional[float] = None
+    bootstrap_requested: int = 0
+    bootstrap_valid: int = 0
+    bootstrap_seed: int = 42
+    ci_lower: Optional[float] = None
+    ci_upper: Optional[float] = None
+    planned_comparisons: int = 0
+    factorial_stats: list[dict] | None = None
+    oneway_stats: dict | None = None
+    group_order: str | list | None = None
 
 
 def _eta_sq_ci(f_val, df1, df2, eta_sq, confidence=0.95):
@@ -121,41 +47,64 @@ def _eta_sq_ci(f_val, df1, df2, eta_sq, confidence=0.95):
 
     https://www.jstatsoft.org/article/view/v056i09
     """
-    from scipy.optimize import brentq
-
-    if not np.isfinite(f_val) or f_val <= 0:
-        return ""
-
-    def endpoint(target):
-        # 观测 F 固定时 CDF 随非中心参数递减，非中心参数的下界为 0。
-        if stats.f.cdf(f_val, df1, df2) <= target:
-            return 0.0
-        ncp = brentq(
-            lambda nc: stats.ncf.cdf(f_val, df1, df2, nc) - target,
-            0, max(100, (f_val + 1) * df1 * 20), maxiter=200,
-        )
-        return round(float(ncp / (ncp + df1 + df2 + 1)), 3)
+    from .eta_interval import eta_limits
 
     try:
-        tail = (1 - confidence) / 2
-        low, high = endpoint(1 - tail), endpoint(tail)
-        return f"[{low}, {high}]" if high > 0 else ""
+        low, high = eta_limits(f_val, df1, df2, confidence)
+        if low is None or high is None:
+            return ""
+        return f"[{round(low, 3)}, {round(high, 3)}]"
     except (RuntimeError, ValueError, OverflowError) as exc:
         logger.debug("_eta_sq_ci: 统计回退 %s", exc)
         return ""
 
 
-def _one_way_sample(df, dv, iv, confidence):
+def _oneway_fit(df, dv, iv, confidence, *, welch):
+    from .oneway_math import oneway_statistics, ordered_group_positions
+
     if not isinstance(confidence, Real) or not 0 < confidence < 1:
         raise ValueError("方差分析置信水平必须大于 0 且小于 1。")
     clean, _, _ = grouped_sample(df, dv, iv)
-    grouped = clean.groupby(iv, observed=True)
+    grouped = clean.groupby(iv, observed=True, sort=True)
     if grouped.ngroups < 2:
         raise ValueError("至少需要2个有效分组进行方差分析。")
-    names, groups = zip(*((str(name), group[dv].to_numpy()) for name, group in grouped))
-    if len(clean) <= len(groups):
-        raise ValueError("组内自由度不足，至少一组需要 2 个有效测量。")
-    return clean, groups, names
+    keys, samples = zip(*((key, block[dv].to_numpy()) for key, block in grouped))
+    names = tuple(map(str, keys))
+    if len(set(names)) != len(names):
+        raise ValueError("分组标签显示后有重复，请统一分组列的数据类型。")
+    # Remember the type/order only. Generated scripts need no observed category names.
+    if all(isinstance(x, Real) and not isinstance(x, (bool, np.bool_)) for x in keys) and list(keys) == sorted(keys):
+        order = "number"
+    elif list(names) == sorted(names):
+        order = "text"
+    else:
+        order = ordered_group_positions(clean[iv], keys)
+    exact, rows = oneway_statistics(samples, names, welch, confidence)
+    df1, df2, ssb, ssw = exact["df1"], exact["df2"], exact["ssb"], exact["ssw"]
+    table = pd.DataFrame([
+        {"来源": "组间", "SS": ssb, "df": df1, "MS": "" if welch else ssb / df1,
+         "F": round(exact["F"], 3), "p": exact["p"]},
+        {"来源": "组内", "SS": "" if welch else ssw, "df": round(df2, 2) if welch else df2,
+         "MS": "" if welch else ssw / df2, "F": "", "p": ""},
+        {"来源": "总计", "SS": exact["sst"], "df": exact["n"] - 1, "MS": "", "F": "", "p": ""},
+    ])
+    # Both p columns already use a studentized range distribution.
+    post = pd.DataFrame([{
+        "比较": f"{row['first']} vs {row['second']}", "均值差": row["difference"],
+        "SE": row["se"], f"p ({row['method']})": row["p_adj"],
+    } for row in rows]) if rows else None
+    low, high = exact["eta_low"], exact["eta_high"]
+    ci = "" if low is None else f"[{round(low, 3)}, {round(high, 3)}]"
+    homogeneity = (
+        {"passed": False, "note": "Welch ANOVA 不要求方差齐性假设"}
+        if welch else levene_result(samples)
+    )
+    return ANOVAResult(
+        test_type="one_way", table=table, effect_size=round(exact["eta2"], 4),
+        effect_size_name="η²", effect_size_ci=ci, post_hoc=post,
+        assumption_homogeneity=homogeneity, is_welch=welch, confidence_level=confidence,
+        oneway_stats=exact, group_order=order,
+    )
 
 
 def one_way_anova(
@@ -164,58 +113,8 @@ def one_way_anova(
     iv: str,
     confidence: float = 0.95,
 ) -> ANOVAResult:
-    """
-    单因素被试间方差分析 + Tukey HSD 事后检验。
-    """
-    _, groups, group_names = _one_way_sample(df, dv, iv, confidence)
-    # 直接累加组内偏差平方，避免两个大平方和相减时丢失残差。
-    grand_mean = np.concatenate(groups).mean()
-    ss_between = sum(len(g) * (g.mean() - grand_mean) ** 2 for g in groups)
-    ss_within = sum(((g - g.mean()) ** 2).sum() for g in groups)
-    ss_total = ss_between + ss_within
-    if all(np.ptp(g) == 0 for g in groups) or not 0 < ss_within <= ss_total < np.inf:
-        raise ValueError("组内方差为零或平方和超出计算范围，无法进行方差分析。")
-    eta_sq = ss_between / ss_total
-    homogeneity = levene_result(groups)
-
-    # η² CI（非中心F）
-    n_groups = len(groups)
-    n_total = sum(len(g) for g in groups)
-    df1 = n_groups - 1
-    df2 = n_total - n_groups
-    f_stat = (ss_between / df1) / (ss_within / df2)
-    if not np.isfinite(f_stat):
-        raise ValueError("F 统计量超出计算范围，请调整测量单位。")
-    p_val = stats.f.sf(f_stat, df1, df2)
-    eta_sq_ci = _eta_sq_ci(f_stat, df1, df2, eta_sq, confidence)
-
-    anova_table = pd.DataFrame([
-        {"来源": "组间", "SS": float(ss_between), "df": df1,
-         "MS": float(ss_between / df1),
-         "F": round(float(f_stat), 3), "p": float(p_val)},
-        {"来源": "组内", "SS": float(ss_within),
-         "df": df2,
-         "MS": float(ss_within / df2),
-         "F": "", "p": ""},
-        {"来源": "总计", "SS": float(ss_total), "df": n_total - 1,
-         "MS": "", "F": "", "p": ""},
-    ])
-
-    # Tukey HSD 事后检验
-    post_hoc = None
-    if p_val < 0.05 and len(groups) > 2:
-        post_hoc = _tukey_hsd(groups, group_names)
-
-    return ANOVAResult(
-        test_type="one_way",
-        table=anova_table,
-        effect_size=round(float(eta_sq), 4),
-        effect_size_name="η²",
-        effect_size_ci=eta_sq_ci,
-        post_hoc=post_hoc,
-        confidence_level=confidence,
-        assumption_homogeneity=homogeneity,
-    )
+    """单因素被试间方差分析，按需要给出 Tukey HSD 或 Tukey–Kramer 比较。"""
+    return _oneway_fit(df, dv, iv, confidence, welch=False)
 
 
 def two_way_anova(
@@ -225,169 +124,45 @@ def two_way_anova(
     iv2: str,
     confidence: float = 0.95,
 ) -> ANOVAResult:
-    """
-    双因素被试间方差分析（Type III SS）。
-    """
-    import statsmodels.api as sm
-    from statsmodels.formula.api import ols
+    """双因素被试间 Type III 检验。对另一因素各水平取等权边际均值。"""
+    from .eta_interval import eta_limits
+    from .factorial_math import factorial_test
+    from .group_sample import group_interval
 
-    clean = df[[dv, iv1, iv2]].dropna()
-    clean[iv1] = clean[iv1].astype(str)
-    clean[iv2] = clean[iv2].astype(str)
-
-    formula = f"Q('{dv}') ~ C(Q('{iv1}')) + C(Q('{iv2}')) + C(Q('{iv1}')):C(Q('{iv2}'))"
-    model = ols(formula, data=clean).fit()
-    anova_table = sm.stats.anova_lm(model, typ=3)
-
+    if not df.columns.is_unique or len({dv, iv1, iv2}) < 3:
+        raise ValueError("因变量和两个因素应使用三个不同且列名唯一的变量。")
+    if isinstance(confidence, bool) or not isinstance(confidence, Real):
+        raise ValueError("置信水平必须为数值。")
+    effects, pairs, cells = factorial_test(df[dv], df[iv1], df[iv2], confidence, eta_limits)
+    sources = {"A": iv1, "B": iv2, "AB": f"{iv1} × {iv2}", "error": "Residual"}
     rows = []
-    for source, row in anova_table.iterrows():
-        f_val = float(row["F"]) if not np.isnan(row["F"]) else 0.0
+    for item in effects:
+        ci = group_interval(item["low"], item["high"]) if item.get("low") is not None else ""
         rows.append({
-            "来源": source,
-            "SS": round(float(row["sum_sq"]), 3),
-            "df": int(row["df"]),
-            "MS": round(float(row["sum_sq"] / row["df"]), 3) if row["df"] > 0 else "",
-            "F": round(f_val, 3) if f_val > 0 else "",
-            "p": round(float(row["PR(>F)"]), 4) if not np.isnan(row["PR(>F)"]) else "",
+            "来源": sources[item["term"]], "效应": item["term"],
+            "SS": item["ss"], "df": item["df"], "MS": item["ms"],
+            "F": item.get("F", ""), "p": item.get("p", ""),
+            "ηp²": item.get("eta", ""), "置信区间": ci,
         })
-
-    # 偏eta方 (η²p) for IV1
-    ss_residual = anova_table.loc["Residual", "sum_sq"]
-    iv1_key = f"C(Q('{iv1}'))"
-    iv2_key = f"C(Q('{iv2}'))"
-    interact_key = f"C(Q('{iv1}')):C(Q('{iv2}'))"
-
-    eta_sq_p_results = {}
-
-    if iv1_key in anova_table.index:
-        ss_effect = anova_table.loc[iv1_key, "sum_sq"]
-        eta_sq_p1 = ss_effect / (ss_effect + ss_residual)
-        n_clean = len(clean)
-        n_levels_iv1 = clean[iv1].nunique()
-        n_levels_iv2 = clean[iv2].nunique()
-        df1_iv1 = n_levels_iv1 - 1
-        df2_resid = n_clean - n_levels_iv1 * n_levels_iv2
-        f1 = float(anova_table.loc[iv1_key, "F"]) if not np.isnan(anova_table.loc[iv1_key, "F"]) else 0
-        ci1 = _eta_sq_ci(f1, df1_iv1, df2_resid, eta_sq_p1) if f1 > 0 else ""
-        eta_sq_p_results[iv1_key] = (eta_sq_p1, "η²p (偏eta²)", ci1)
-
-    if iv2_key in anova_table.index:
-        ss_effect2 = anova_table.loc[iv2_key, "sum_sq"]
-        eta_sq_p2 = ss_effect2 / (ss_effect2 + ss_residual)
-        eta_sq_p_results[iv2_key] = (eta_sq_p2, "η²p (偏eta²)", "")
-
-    if interact_key in anova_table.index:
-        ss_interact = anova_table.loc[interact_key, "sum_sq"]
-        eta_sq_pi = ss_interact / (ss_interact + ss_residual)
-        eta_sq_p_results[interact_key] = (eta_sq_pi, "η²p (偏eta²)", "")
-
-    # 使用第一个可用的效应量作为主效应量
-    primary_es = list(eta_sq_p_results.values())
-    if primary_es:
-        es_val, es_name, es_ci = primary_es[0]
-    else:
-        es_val, es_name, es_ci = 0.0, "η²p", ""
-
-    # 方差齐性：对各单元格（iv1×iv2 组合）做 Levene 检验，口径与 one_way 对齐；
-    # 双因素无非参数等价检验，故仅在结果中报告，不进 fallback 路由
-    cells = [g[dv].values for _, g in clean.groupby([iv1, iv2]) if len(g) >= 2]
-    homogeneity = None
-    if len(cells) >= 2:
-        lev_stat, lev_p = stats.levene(*cells)
-        homogeneity = {
-            "passed": bool(lev_p > 0.05),
-            "statistic": round(float(lev_stat), 3),
-            "p_value": round(float(lev_p), 4),
-        }
-
-    simple_effects = None
-    if interact_key in anova_table.index:
-        p_int = anova_table.loc[interact_key, "PR(>F)"]
-        if pd.notna(p_int) and float(p_int) < 0.05:
-            simple_effects = _compute_two_way_simple_effects(clean, dv, iv1, iv2)
-
+    simple = [{
+        "固定水平": f"{iv2}={r['fixed']}",
+        "比较": f"{r['first']} vs {r['second']}",
+        "均值差": r["diff"], "t": r["t"], "df": r["df"],
+        "p": r["p"], "p (Holm)": r["holm"],
+    } for r in pairs]
+    complete = [cell for cell in cells if len(cell) >= 2]
+    homogeneity = levene_result(complete) if len(complete) >= 2 else None
     return ANOVAResult(
         test_type="two_way",
+        factorial_stats=effects,
         table=pd.DataFrame(rows),
-        effect_size=round(float(es_val), 4),
-        effect_size_name=es_name,
-        effect_size_ci=es_ci,
+        effect_size=effects[0]["eta"],
+        effect_size_name="η²p (偏eta²)",
+        effect_size_ci=rows[0]["置信区间"],
+        confidence_level=confidence,
         assumption_homogeneity=homogeneity,
-        simple_effects=simple_effects,
+        simple_effects=pd.DataFrame(simple) if simple else None,
     )
-
-
-def _bootstrap_eta_sq_g_ci(
-    long_df: pd.DataFrame,
-    subj_col: str,
-    dv_cols: list,
-    n_boot: int = 5000,
-    seed: int = 42,
-    confidence: float = 0.95,
-) -> str:
-    """
-    基于残差重抽样的 bootstrap 计算重复测量 ANOVA 的 η²G 置信区间。
-
-    方法：重抽样残差并重构数据，5000次，输出偏差校正百分位 CI。
-    若耗时过长（>10s），调用方应提示使用近似公式。
-    """
-    rng = np.random.default_rng(seed)
-
-    grand_mean = long_df["dv"].mean()
-    n_subjects = long_df[subj_col].nunique()
-    k = len(dv_cols)
-
-    # 估计各效应
-    subject_effects = long_df.groupby(subj_col)["dv"].mean() - grand_mean
-    time_effects = long_df.groupby("time")["dv"].mean() - grand_mean
-
-    # 构建残差矩阵 (n_subjects × k)
-    residuals = np.zeros((n_subjects, k))
-    subjects = long_df[subj_col].unique()
-    times = long_df["time"].unique()
-    for i, subj in enumerate(subjects):
-        for j, t in enumerate(times):
-            mask = (long_df[subj_col] == subj) & (long_df["time"] == t)
-            if mask.any():
-                observed = long_df.loc[mask, "dv"].values[0]
-                predicted = grand_mean + subject_effects.get(subj, 0) + time_effects.get(t, 0)
-                residuals[i, j] = observed - predicted
-
-    eta_sq_g_vals = np.zeros(n_boot)
-
-    for b in range(n_boot):
-        # 残差重抽样（按被试，保持被试内相关的模式）
-        boot_residuals = np.zeros((n_subjects, k))
-        for i in range(n_subjects):
-            idx = rng.integers(0, n_subjects)
-            boot_residuals[i, :] = residuals[idx, :]
-
-        # 重构数据
-        recon = np.zeros((n_subjects, k))
-        for i, subj in enumerate(subjects):
-            for j, t in enumerate(times):
-                recon[i, j] = grand_mean + subject_effects.get(subj, 0) + time_effects.get(t, 0) + boot_residuals[i, j]
-
-        # 计算 bootstrap η²G
-        recon_gm = recon.mean()
-        recon_time_col_means = recon.mean(axis=0)
-        recon_subj_means = recon.mean(axis=1)
-
-        ss_time_boot = n_subjects * np.sum((recon_time_col_means - recon_gm) ** 2)
-        ss_subject_boot = k * np.sum((recon_subj_means - recon_gm) ** 2)
-        ss_error_boot = np.sum((recon - recon_subj_means[:, None] - recon_time_col_means[None, :] + recon_gm) ** 2)
-
-        eta_sq_g_vals[b] = ss_time_boot / (ss_time_boot + ss_subject_boot + ss_error_boot) if (ss_time_boot + ss_subject_boot + ss_error_boot) > 0 else 0
-
-    # 偏差校正百分位 CI
-    eta_sq_g_vals.sort()
-    alpha = 1 - confidence
-    lo = int(alpha / 2 * n_boot)
-    hi = int((1 - alpha / 2) * n_boot)
-    ci_low = eta_sq_g_vals[max(0, lo)]
-    ci_high = eta_sq_g_vals[min(n_boot - 1, hi)]
-
-    return f"[{round(max(0, ci_low), 3)}, {round(min(1, ci_high), 3)}]"
 
 
 def repeated_measures_anova(
@@ -396,222 +171,90 @@ def repeated_measures_anova(
     subject_col: str = None,
     bootstrap_ci: bool = False,
     n_boot: int = 5000,
+    confidence: float = .95,
+    seed: int = 42,
 ) -> ANOVAResult:
-    """
-    重复测量方差分析（单因素被试内设计）。
+    """单因素被试内设计。每行一人，按被试整行重抽估计广义 η² 的百分位区间。"""
+    from .group_sample import finite_measurement, group_interval, missing_group_mask
+    from .within_subject import within_test
 
-    效应量：
-    - η²p（偏eta方）: SS_time / (SS_time + SS_error)，标准输出
-    - η²G（广义eta方）: SS_time / (SS_time + SS_subject + SS_error)，
-      用于跨研究可比性（Bakeman, 2005）
-
-    参数：
-        bootstrap_ci: 是否使用 bootstrap 计算 η²G 的置信区间（默认 False）。
-                      True 时基于残差重抽样 n_boot 次，输出偏差校正百分位 CI。
-                      计算量较大，大数据集可能耗时 5-10 秒。
-        n_boot: bootstrap 重抽样次数，默认 5000。
-    """
-    from statsmodels.stats.anova import AnovaRM
-
-    cols = dv_cols.copy()
-    if subject_col and subject_col in df.columns:
-        cols.append(subject_col)
-
-    clean = df[cols].copy()
-    for c in dv_cols:
-        clean[c] = pd.to_numeric(clean[c], errors="coerce")
-    clean = clean.dropna()
-
-    if subject_col and subject_col in clean.columns:
-        subj_col = subject_col
-    else:
-        clean["_subject"] = range(len(clean))
-        subj_col = "_subject"
-
-    # 转换为长格式
-    long_df = clean.melt(
-        id_vars=[subj_col],
-        value_vars=dv_cols,
-        var_name="time",
-        value_name="dv",
-    )
-
-    aovrm = AnovaRM(long_df, depvar="dv", subject=subj_col, within=["time"])
-    result = aovrm.fit()
-
-    anova_table = result.anova_table
-    df_time = int(anova_table.loc["time", "Num DF"])
-    df_error = int(anova_table.loc["time", "Den DF"])
-    f_val = float(anova_table.loc["time", "F Value"])
-    p_val = float(anova_table.loc["time", "Pr > F"])
-
-    # SS估计（从F值和df反推）
-    ms_time = f_val * (anova_table.loc["time", "F Value"] / f_val)  # 需要实际SS
-    # 实际上AnovaRM不直接返回SS，我们通过F和MS关系来估计
-    # 偏eta方 = F * df_time / (F * df_time + df_error)
-    eta_sq_p = (f_val * df_time) / (f_val * df_time + df_error) if (f_val * df_time + df_error) > 0 else 0.0
-
-    # 广义eta方（generaized eta-squared, η²G）
-    # 需要SS_subject。从长格式数据中估计：
-    n_subjects = clean[subj_col].nunique()
-    k = len(dv_cols)
-    grand_mean = long_df["dv"].mean()
-    subject_means = long_df.groupby(subj_col)["dv"].mean()
-    ss_subject = k * np.sum((subject_means - grand_mean) ** 2)
-
-    time_means = long_df.groupby("time")["dv"].mean()
-    ss_time = n_subjects * np.sum((time_means - grand_mean) ** 2)
-
-    ss_error = np.sum(
-        (long_df["dv"].values -
-         long_df["dv"].groupby(long_df[subj_col]).transform("mean").values -
-         long_df["dv"].groupby(long_df["time"]).transform("mean").values +
-         grand_mean) ** 2
-    )
-
-    eta_sq_g = ss_time / (ss_time + ss_subject + ss_error) if (ss_time + ss_subject + ss_error) > 0 else 0.0
-
-    # Mauchly 球形检验（精确计算 W/χ²/df/p/ε_GG/ε_HF，兼容旧 assumption_sphericity 字段）
-    exact_sph = _mauchly_sphericity(clean[dv_cols].to_numpy(dtype=float))
-    sphericity = None
-    if exact_sph is not None:
-        sphericity = {
-            "passed": exact_sph["passed"],
-            "statistic": exact_sph["W"],
-            "p_value": exact_sph["p"],
-        }
-    else:
-        try:
-            wide_data = clean[dv_cols]
-            import pingouin as pg
-            spher = pg.sphericity(wide_data)
-            sphericity = {
-                "passed": spher[1] > 0.05,
-                "statistic": round(float(spher[0]), 3),
-                "p_value": round(float(spher[1]), 4),
-            }
-        except Exception as exc:
-            logger.debug("repeated_measures_anova: 统计回退 %s", exc)
-
-    # GG & HF 校正表
-    corrected_table = None
-    if exact_sph is not None:
-        corr_rows = []
-        for cname, eps in (("Greenhouse-Geisser", exact_sph["eps_gg"]), ("Huynh-Feldt", exact_sph["eps_hf"])):
-            df1_c = df_time * eps
-            df2_c = df_error * eps
-            p_c = float(1.0 - stats.f.cdf(f_val, df1_c, df2_c))
-            corr_rows.append({
-                "校正方法": cname,
-                "ε": round(eps, 3),
-                "校正df1": round(df1_c, 2),
-                "校正df2": round(df2_c, 2),
-                "校正p": round(p_c, 4),
-            })
-        exact_sph["p_gg"] = corr_rows[0]["校正p"]
-        exact_sph["p_hf"] = corr_rows[1]["校正p"]
-        if not exact_sph["passed"]:
-            corrected_table = pd.DataFrame(corr_rows)
-    elif sphericity and not sphericity["passed"]:
-        try:
-            epsilon = max(0.5, min(1.0, 1.0 / (k - 1)))
-            df_time_gg = df_time * epsilon
-            df_error_gg = df_error * epsilon
-            p_gg = 1 - stats.f.cdf(f_val, df_time_gg, df_error_gg)
-            corrected_table = pd.DataFrame([{
-                "校正方法": "Greenhouse-Geisser",
-                "ε": round(epsilon, 3),
-                "校正df1": round(df_time_gg, 2),
-                "校正df2": round(df_error_gg, 2),
-                "校正p": round(float(p_gg), 4),
-            }])
-        except Exception as exc:
-            logger.debug("repeated_measures_anova: 统计回退 %s", exc)
-
-    table_rows = [{
-        "来源": "时间（重复测量）",
-        "df": df_time,
-        "MS": "",
-        "F": round(f_val, 3),
-        "p": round(p_val, 4),
-        "η²p": round(eta_sq_p, 3),
-        "η²G": round(eta_sq_g, 3),
-    }, {
-        "来源": "误差",
-        "df": df_error,
-        "MS": "",
-        "F": "",
-        "p": "",
-        "η²p": "",
-        "η²G": "",
-    }]
-
-    # η²G CI
-    eta_sq_g_ci = ""
-    if bootstrap_ci:
-        try:
-            import time
-            t0 = time.perf_counter()
-            eta_sq_g_ci = _bootstrap_eta_sq_g_ci(
-                long_df, subj_col, dv_cols, n_boot=n_boot, seed=42,
-            )
-            elapsed = time.perf_counter() - t0
-            if elapsed > 5.0:
-                eta_sq_g_ci += f" (bootstrap耗时{elapsed:.1f}s)"
-        except Exception as exc:
-            logger.debug("repeated_measures_anova: 统计回退 %s", exc)
-            # bootstrap 失败时回退到近似公式
-            try:
-                eta_sq_g_ci = _eta_sq_ci(f_val, df_time, df_error, eta_sq_g)
-            except Exception as exc:
-                logger.debug("repeated_measures_anova: 统计回退 %s", exc)
-    else:
-        try:
-            eta_sq_g_ci = _eta_sq_ci(f_val, df_time, df_error, eta_sq_g)
-        except Exception as exc:
-            logger.debug("repeated_measures_anova: 统计回退 %s", exc)
-
+    cols = list(dv_cols)
+    if (not df.columns.is_unique or len(cols) < 2 or len(set(cols)) != len(cols)
+            or not set(cols).issubset(df.columns)):
+        raise ValueError("请选择至少两个不同且存在的测量列。")
+    if subject_col is not None:
+        if subject_col not in df or subject_col in cols:
+            raise ValueError("请选择独立的被试编号列。")
+        ids = df[subject_col]
+        if missing_group_mask(ids).any() or ids.duplicated().any():
+            raise ValueError("被试编号缺失或重复。宽表中每名被试只能占一行。")
+    wide = df[cols].apply(finite_measurement).dropna()
+    if len(wide) < 2:
+        raise ValueError("至少需要两名具有完整测量的被试。")
+    draws = n_boot if bootstrap_ci else 0
+    t = within_test(wide.to_numpy(), level=confidence, repeats=draws, seed=seed)
+    table = pd.DataFrame([
+        {"来源": "时间（重复测量）", "SS": t["ss"], "df": t["df1"], "MS": t["ss"]/t["df1"],
+         "F": t["f"], "p": t["p"], "η²p": t["eta_p"], "η²G": t["eta_g"]},
+        {"来源": "误差", "SS": t["ss_error"], "df": t["df2"], "MS": t["ss_error"]/t["df2"],
+         "F": "", "p": "", "η²p": "", "η²G": ""},
+    ])
+    sph = t["sphericity"]
+    assumption = corrections = interval = None
+    if sph and sph["passed"] is not None:
+        assumption = dict(passed=sph["passed"], statistic=sph["W"], p_value=sph["p"])
+    if t["adjusted"]:
+        corrections = pd.DataFrame([
+            {"校正方法": label, "ε": sph["eps_"+key],
+             "校正df1": t["df1"]*sph["eps_"+key], "校正df2": t["df2"]*sph["eps_"+key],
+             "校正p": sph["p_"+key]}
+            for key, label in (("gg", "Greenhouse-Geisser"), ("hf", "Huynh-Feldt"))
+        ])
+    if t["lower"] is not None:
+        interval = group_interval(t["lower"], t["upper"])
     return ANOVAResult(
-        test_type="repeated",
-        table=pd.DataFrame(table_rows),
-        effect_size=round(float(eta_sq_g), 4),
-        effect_size_name="η²G (广义eta²)",
-        effect_size_ci=eta_sq_g_ci,
-        assumption_sphericity=sphericity,
-        corrected_table=corrected_table,
-        sphericity=exact_sph,
+        test_type="repeated", table=table, effect_size=t["eta_g"], effect_size_name="η²G (广义eta²)",
+        effect_size_ci=interval, confidence_level=float(confidence), assumption_sphericity=assumption,
+        corrected_table=corrections, sphericity=sph, n_subjects=t["n"],
+        bootstrap_requested=int(draws), bootstrap_valid=t["valid"], bootstrap_seed=int(seed),
+        ci_lower=t["lower"], ci_upper=t["upper"], ss_subject=t["ss_subject"],
     )
 
 
-def _tukey_hsd(groups: list, names: list) -> pd.DataFrame:
-    """Tukey HSD 事后多重比较 — 使用 Studentized range 分布精确计算 p 值"""
-    from itertools import combinations
-    from scipy.stats import studentized_range
+def repeated_inference(result):
+    """报告只使用同一套自由度与 p 值。原始值保留在未校正的方差分析表中。"""
+    effect, error = result.table.iloc[0], result.table.iloc[1]
+    if result.corrected_table is not None and not result.corrected_table.empty:
+        row = result.corrected_table.iloc[0]
+        return row["校正df1"], row["校正df2"], float(row["校正p"])
+    return effect["df"], error["df"], float(effect["p"])
 
-    rows = []
-    n_groups = len(groups)
-    all_data = np.concatenate(groups)
-    df_error = len(all_data) - n_groups
 
-    mse = sum(
-        ((g - g.mean()) ** 2).sum() for g in groups
-    ) / df_error
+def repeated_report(result, english=False):
+    from .group_sample import group_number, group_p_text
 
-    for (i, j) in combinations(range(n_groups), 2):
-        diff = groups[i].mean() - groups[j].mean()
-        # Tukey-Kramer SE (handles unequal group sizes)
-        se = np.sqrt(mse / 2 * (1 / len(groups[i]) + 1 / len(groups[j])))
-        q_stat = abs(diff) / se if se > 0 else 0.0
-        p_val = studentized_range.sf(q_stat, n_groups, df_error) if q_stat > 0 else 1.0
-
-        rows.append({
-            "比较": f"{names[i]} vs {names[j]}",
-            "均值差": float(diff),
-            "SE": float(se),
-            "p (Tukey HSD)": float(p_val),
-        })
-
-    return pd.DataFrame(rows)
+    df1, df2, p = repeated_inference(result)
+    effect = result.table.iloc[0]
+    prefix = ""
+    sph = result.sphericity
+    if result.corrected_table is not None and sph:
+        if sph["passed"] is None:
+            prefix = "Sphericity could not be tested. " if english else "无法检验球形性。"
+        prefix += f"Greenhouse-Geisser (ε = {sph['eps_gg']:.4f}) " if english else (
+            f"采用 Greenhouse-Geisser 校正（ε = {sph['eps_gg']:.4f}）。")
+    if english:
+        headline = "The within-subject effect was " + ("significant" if p < .05 else "not significant")
+    else:
+        headline = "重复测量方差分析显示，时间或条件的主效应" + ("显著" if p < .05 else "不显著")
+    text = (f"{prefix}{headline} (N = {result.n_subjects}), "
+            f"F({df1:.6g}, {df2:.6g}) = {group_number(effect['F'])}, {group_p_text(p, 4)}, "
+            f"ηp² = {group_number(effect['η²p'])}, ηG² = {group_number(result.effect_size)}")
+    if result.effect_size_ci:
+        text += f", {100*result.confidence_level:.10g}% CI {result.effect_size_ci}"
+    if result.bootstrap_requested:
+        method = "subject-level percentile bootstrap" if english else "整行重抽百分位法"
+        text += f" ({method}, {result.bootstrap_valid}/{result.bootstrap_requested})"
+    return text + ("." if english else "。")
 
 
 def welch_anova(
@@ -620,210 +263,90 @@ def welch_anova(
     iv: str,
     confidence: float = 0.95,
 ) -> ANOVAResult:
-    """
-    Welch's ANOVA（方差不齐时的校正单因素方差分析）。
-    使用 pingouin.welch_anova 计算，事后检验用 Games-Howell。
-    """
-    import pingouin as pg
-
-    clean_df, groups, _ = _one_way_sample(df, dv, iv, confidence)
-    if any(len(g) < 2 or np.ptp(g) == 0 or not 0 < g.var(ddof=1) < np.inf for g in groups):
-        raise ValueError("Welch 方差分析每组至少需要 2 个有效测量，且各组样本方差必须为正且有限。")
-
-    # Welch ANOVA
-    aov = pg.welch_anova(dv=dv, between=iv, data=clean_df)
-    f_stat = float(aov["F"].values[0])
-    p_val = float(aov["p_unc"].values[0])
-    df1 = float(aov["ddof1"].values[0])
-    df2 = float(aov["ddof2"].values[0])
-
-    # 效应量 η² (基于组间/总SS)
-    grand_mean = clean_df[dv].mean()
-    ss_between = sum(len(g) * (g.mean() - grand_mean) ** 2 for g in groups)
-    ss_total = ((clean_df[dv] - grand_mean) ** 2).sum()
-    eta_sq = ss_between / ss_total if ss_total > 0 else 0.0
-    if not np.isfinite([f_stat, p_val, df1, df2, ss_total, ss_between]).all() or ss_total <= 0:
-        raise ValueError("Welch 方差分析超出计算范围，请调整测量单位。")
-    # 加权 Welch F 的近似自由度不能用于未加权平方和比值的非中心 F 区间。
-
-    anova_table = pd.DataFrame([
-        {"来源": "组间", "SS": float(ss_between), "df": round(df1, 2),
-         "MS": "", "F": round(float(f_stat), 3), "p": float(p_val)},
-        {"来源": "组内", "SS": "", "df": round(df2, 2),
-         "MS": "", "F": "", "p": ""},
-        {"来源": "总计", "SS": float(ss_total), "df": len(clean_df) - 1,
-         "MS": "", "F": "", "p": ""},
-    ])
-
-    # Games-Howell 事后检验（适合方差不齐情况）
-    post_hoc = None
-    if p_val < 0.05 and len(groups) > 2:
-        try:
-            gh = pg.pairwise_gameshowell(dv=dv, between=iv, data=clean_df)
-            post_rows = []
-            for _, row in gh.iterrows():
-                post_rows.append({
-                    "比较": f"{row['A']} vs {row['B']}",
-                    "均值差": float(row["diff"]),
-                    "SE": float(row["se"]),
-                    # s1008-01 复算订正：pingouin pval=studentized_range.sf(√2·|t|,ng,df)，
-                    # 与 Tukey 同族公式，本为 GH 族校正后 p——44a0"未校正"前提被复算推翻，
-                    # s1007-19 案A"uncorrected"误标还原真名；案B 补 Holm 列不落＝避免双重校正
-                    "p (Games-Howell)": float(row["pval"]),
-                })
-            post_hoc = pd.DataFrame(post_rows)
-        except Exception as exc:
-            logger.debug("welch_anova: 统计回退 %s", exc)
-
-    return ANOVAResult(
-        test_type="one_way",
-        table=anova_table,
-        effect_size=round(float(eta_sq), 4),
-        effect_size_name="η²",
-        effect_size_ci="",
-        is_welch=True,
-        confidence_level=confidence,
-        post_hoc=post_hoc,
-        assumption_homogeneity={
-            "passed": False,
-            "note": "Welch ANOVA 不要求方差齐性假设",
-        },
-    )
+    """Welch 单因素方差分析，按需要给出 Games–Howell 比较。"""
+    return _oneway_fit(df, dv, iv, confidence, welch=True)
 
 
-def mixed_anova(
-    df: pd.DataFrame,
-    dv: str,
-    within: str,
-    subject: str,
-    between: str,
-    confidence: float = 0.95,
-) -> ANOVAResult:
-    """
-    混合设计方差分析（Split-plot ANOVA）。
+def mixed_anova(df: pd.DataFrame, dv, within: Optional[str], subject: Optional[str],
+                between: str, confidence: float = .95, *, n_boot: int = 0, seed: int = 42) -> ANOVAResult:
+    """一个组间和一个组内因素。长表传测量名、时点和编号，宽表传测量列列表。"""
+    from .group_sample import group_interval
+    from .mixed_sample import mixed_records, subject_matrix
+    from .mixed_design import mixed_test
 
-    同时包含组间因子和组内因子，如：
-    2(组间：实验组/对照组) × 3(组内：前测/后测/追踪)
-
-    参数：
-        df: 长格式数据框
-        dv: 因变量列名
-        within: 组内因子列名（如 'time'）
-        subject: 被试 ID 列名
-        between: 组间因子列名（如 'group'）
-        confidence: 置信水平
-    """
-    import pingouin as pg
-
-    cols = [dv, within, subject, between]
-    clean = df[cols].copy()
-    clean[dv] = pd.to_numeric(clean[dv], errors="coerce")
-    clean = clean.dropna()
-
-    n_between = clean[between].nunique()
-    n_within = clean[within].nunique()
-    n_subjects = clean[subject].nunique()
-
-    if n_between < 2:
-        raise ValueError(f"混合设计 ANOVA 要求组间因子至少 2 水平，当前「{between}」只有 {n_between} 水平。")
-    if n_within < 2:
-        raise ValueError(f"混合设计 ANOVA 要求组内因子至少 2 水平，当前「{within}」只有 {n_within} 水平。")
-
-    result = pg.mixed_anova(
-        data=clean, dv=dv, within=within, subject=subject, between=between,
-        correction=True,
-    )
-
-    table_rows = []
-    for _, row in result.iterrows():
-        source = str(row["Source"])
-        p_col = "p-unc" if "p-unc" in row.index else "p_unc"
-        p_gg = row.get("p-GG-corr", row.get("p_GG_corr", None))
-        table_rows.append({
-            "来源": source,
-            "SS": round(float(row.get("SS", 0)), 3) if pd.notna(row.get("SS")) else "-",
-            "df1": int(row.get("DF1", row.get("ddof1", 0))),
-            "df2": int(row.get("DF2", row.get("ddof2", 0))),
-            "MS": round(float(row.get("MS", 0)), 3) if pd.notna(row.get("MS")) else "-",
-            "F": round(float(row["F"]), 3),
-            "p": round(float(row[p_col]), 4),
-            "p (GG校正)": round(float(p_gg), 4) if pd.notna(p_gg) else "-",
-            "ηp²": round(float(row["np2"]), 4),
-            "ε": round(float(row.get("eps", 1.0)), 3) if pd.notna(row.get("eps")) else "-",
+    measures = list(dv) if isinstance(dv, (list, tuple)) else [dv]
+    frame, _ = mixed_records(df, measures, between, within, subject, "pairwise")
+    x, group, names, times = subject_matrix(frame, measures, between, within, subject)
+    main, pairs, sph = mixed_test(x, group, confidence, n_boot, seed)
+    table = []
+    sources = [between, within or "测量条件", "Interaction"]
+    for i, row in enumerate(main.itertuples(index=False)):
+        interval = group_interval(row.lower, row.upper) if np.isfinite(row.lower) else ""
+        table.append({
+            "来源": sources[i], "效应": ["组间", "组内", "交互"][i],
+            "SS": row.ss, "误差SS": row.ss_error, "df1": row.df1, "df2": row.df2,
+            "MS": row.ms, "F": row.f, "p": row.p, "ηp²": row.eta,
+            "ε": row.eps_gg, "p (GG校正)": row.p_gg, "p (HF校正)": row.p_hf,
+            "校正": "Greenhouse-Geisser" if row.adjusted else "无",
+            "报告df1": row.report_df1, "报告df2": row.report_df2, "报告p": row.report_p,
+            "置信区间": interval, "区间下限": row.lower, "区间上限": row.upper,
+            "有效重抽": row.valid,
         })
-
-    anova_table = pd.DataFrame(table_rows)
-
-    interaction_row = result[result["Source"].str.contains(":", na=False)]
-    if not interaction_row.empty:
-        main_eta = float(interaction_row.iloc[0]["np2"])
-    else:
-        main_eta = float(result.iloc[0]["np2"]) if len(result) > 0 else 0.0
-
-    sphericity = None
-    within_rows = result[result["Source"] == within]
-    if not within_rows.empty:
-        wr = within_rows.iloc[0]
-        w_val = wr.get("W_spher", wr.get("W-spher", None))
-        p_sph = wr.get("p_spher", wr.get("p-spher", None))
-        sph_pass = wr.get("sphericity", None)
-        if pd.notna(w_val) and pd.notna(p_sph):
-            sphericity = {
-                "passed": bool(sph_pass) if pd.notna(sph_pass) else (float(p_sph) > 0.05),
-                "W": round(float(w_val), 4),
-                "p": round(float(p_sph), 4),
-                "note": "Mauchly's 球形检验" + ("通过" if (pd.notna(sph_pass) and sph_pass) else "不通过，已用 Greenhouse-Geisser 校正"),
-            }
-
-    post_hoc = None
-    interaction_p = None
-    if not interaction_row.empty:
-        ir = interaction_row.iloc[0]
-        p_col_int = "p-unc" if "p-unc" in ir.index else "p_unc"
-        interaction_p = float(ir[p_col_int])
-
-    if interaction_p is not None and interaction_p < 0.05:
-        try:
-            ph = pg.pairwise_tests(
-                data=clean, dv=dv, within=within, between=between,
-                subject=subject, padjust="bonferroni",
-            )
-            post_rows = []
-            for _, row in ph.iterrows():
-                contrast = row.get("Contrast", "")
-                a_val = row.get("A", "")
-                b_val = row.get("B", "")
-                post_rows.append({
-                    "对比": f"{contrast}: {a_val} vs {b_val}",
-                    "T": round(float(row.get("T", 0)), 3),
-                    "p": round(float(row.get("p-unc", 1)), 4),
-                    "p (校正)": round(float(row.get("p-corr", row.get("p-unc", 1))), 4),
-                    "Cohen's d": round(float(row.get("cohen", row.get("hedges", 0))), 3),
-                })
-            post_hoc = pd.DataFrame(post_rows)
-        except Exception as exc:
-            logger.debug("mixed_anova: 统计回退 %s", exc)
-
-    warning = ""
-    if n_subjects < n_between * n_within * 5:
-        warning = f"⚠ 样本量偏小（{n_subjects} 名被试），建议每条件至少 5 名。"
-
-    exact_mixed_sph = None
-    if n_within >= 3:
-        try:
-            piv = clean.pivot_table(index=subject, columns=within, values=dv, aggfunc="mean").dropna()
-            if len(piv) > n_within:
-                exact_mixed_sph = _mauchly_sphericity(piv.to_numpy(dtype=float))
-        except Exception:
-            pass
-
+    table = pd.DataFrame(table)
+    assumption = corrected = post = None
+    if sph and sph["passed"] is not None:
+        assumption = dict(passed=sph["passed"], statistic=sph["W"], p_value=sph["p"])
+    if main.iloc[2]["adjusted"]:
+        corrected = table.iloc[1:][["来源", "效应", "校正", "ε", "报告df1", "报告df2", "F", "报告p"]].copy()
+    if not pairs.empty:
+        post = pd.DataFrame([{
+            "测量条件": str(times[p.wave-1]), "组1": str(names[p.first-1]), "组2": str(names[p.second-1]),
+            "均值差": p.diff, "T": p.t, "df": p.df, "p": p.p, "p (校正)": p.bonf, "Cohen's d": p.d,
+        } for p in pairs.itertuples(index=False)])
+    interaction = table.iloc[2]
     return ANOVAResult(
-        test_type="mixed",
-        table=anova_table,
-        effect_size=round(main_eta, 4),
-        effect_size_name="ηp²",
-        post_hoc=post_hoc,
-        assumption_sphericity=sphericity,
-        sphericity=exact_mixed_sph or sphericity,
-        simple_effects=post_hoc,
+        test_type="mixed", table=table, effect_size=float(interaction["ηp²"]),
+        effect_size_name="ηp²", effect_size_ci=interaction["置信区间"] or None,
+        confidence_level=float(confidence), post_hoc=post, simple_effects=post,
+        corrected_table=corrected, assumption_sphericity=assumption, sphericity=sph,
+        n_subjects=len(x), bootstrap_requested=int(n_boot),
+        bootstrap_valid=int(interaction["有效重抽"]), bootstrap_seed=int(seed),
+        ci_lower=float(interaction["区间下限"]) if interaction["置信区间"] else None,
+        ci_upper=float(interaction["区间上限"]) if interaction["置信区间"] else None,
+        planned_comparisons=len(times)*len(names)*(len(names)-1)//2 if interaction["报告p"] < .05 else 0,
     )
+
+
+def mixed_report(result, english=False):
+    from .group_sample import group_number, group_p_text
+
+    info = (f"Mixed-design ANOVA (Type II, N = {result.n_subjects})." if english else
+            f"混合设计方差分析（Type II，{result.n_subjects} 名被试）。")
+    if result.corrected_table is not None:
+        if result.sphericity["passed"] is None:
+            info += " Sphericity could not be tested." if english else "无法检验球形性。"
+        eps = result.sphericity["eps_gg"]
+        info += (f" Within and interaction tests use Greenhouse-Geisser (ε = {eps:.4f})." if english else
+                 f"组内与交互检验使用 Greenhouse-Geisser 校正（ε = {eps:.4f}）。")
+    parts = [info]
+    for i, r in result.table.iterrows():
+        if english:
+            label = ("Between groups", "Within subjects", "Interaction")[i]
+            outcome = "significant" if r["报告p"] < .05 else "not significant"
+            line = f"{label} was {outcome}"
+        else:
+            outcome = "显著" if r["报告p"] < .05 else "不显著"
+            line = f"{r['效应']}效应{outcome}"
+        line += (f", F({r['报告df1']:.6g}, {r['报告df2']:.6g}) = {group_number(r['F'])}, "
+                 f"{group_p_text(r['报告p'], 4)}, ηp² = {group_number(r['ηp²'])}")
+        if r["置信区间"]:
+            line += f", {100*result.confidence_level:.10g}% CI {r['置信区间']}"
+        parts.append(line + ("." if english else "。"))
+    if result.bootstrap_requested:
+        parts.append("Intervals use the stratified participant bootstrap." if english else "区间按组分层，以被试为单位重抽，采用百分位法。")
+    if result.planned_comparisons:
+        n = 0 if result.post_hoc is None else len(result.post_hoc)
+        count = f"{n}/{result.planned_comparisons}"
+        parts.append(f"Estimable Welch comparisons with Bonferroni correction ({count})." if english else
+                     f"交互作用显著，按时点做组间 Welch 比较，按全部计划比较作 Bonferroni 校正，可估计 {count} 项。")
+    return (" " if english else "").join(parts)

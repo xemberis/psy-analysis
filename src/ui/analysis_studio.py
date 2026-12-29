@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from inspect import signature
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -49,7 +50,9 @@ STUDIO_METHOD_GROUPS: Dict[str, List[Tuple[str, str, str, str]]] = {
         ("partial_corr", "偏相关分析", "进阶", "控制其余变量后的两两净相关"),
         ("multiple_regression", "多元线性回归", "基础", "多个预测变量同时预测连续因变量（含 VIF）"),
         ("hierarchical_regression", "层次回归", "进阶", "分块加入控制变量与核心预测变量检验 ΔR²"),
-        ("binary_logistic", "二元 Logistic 回归", "进阶", "预测二分类结局变量（OR 与 95% CI）"),
+        ("binary_logistic", "二元 Logistic 回归", "进阶", "选择事件与参照类别，报告优势比、区间及样本内分类表"),
+        ("ordinal_logistic", "有序 Logistic 回归", "进阶", "按指定顺序预测有序结局，报告累积优势比与实际分界点"),
+        ("multinomial_logistic", "多项 Logistic 回归", "进阶", "将各类别与指定的参照类别比较，报告各自的系数和区间"),
     ],
     "📏 问卷信度、效度与共同方法偏差": [
         ("cronbach_alpha", "Cronbach's α 信度", "基础", "量表内部一致性信度与题总相关"),
@@ -60,12 +63,15 @@ STUDIO_METHOD_GROUPS: Dict[str, List[Tuple[str, str, str, str]]] = {
         ("cfa", "验证性因素分析 (CFA)", "硕博", "检验预设因子结构（CFI/TLI/RMSEA 90% CI/SRMR/AVE/CR/HTMT）"),
         ("common_method_bias", "共同方法偏差 (Harman + ULMC)", "硕博", "问卷同源偏差检验：Harman 单因素 + 控制未测方法潜因子法"),
         ("measurement_invariance", "多组 CFA 测量不变性", "硕博", "跨组 Configural → Metric → Scalar 测量等价性检验"),
+        ("test_retest", "重测信度", "基础", "同一批受试者两次测量的 Pearson 相关"),
+        ("cohens_kappa", "Cohen's κ", "基础", "两位评分者的分类一致性，可按等级加权"),
+        ("fleiss_kappa", "Fleiss' κ", "进阶", "三位及以上评分者的分类一致性"),
     ],
     "🔀 中介与调节（PROCESS 家族）": [
-        ("mediation", "简单 / 并列中介 (PROCESS Model 4)", "进阶", "偏差校正 Bootstrap 检验单一或并列间接效应（支持协变量）"),
+        ("mediation", "简单 / 并列中介 (PROCESS Model 4)", "进阶", "Bootstrap 检验单一或并列间接效应（支持协变量）"),
         ("serial_mediation", "链式中介 (PROCESS Model 6)", "硕博", "X → M1 → M2 → Y 串联间接效应与路径差值对比"),
         ("moderation", "调节效应 (PROCESS Model 1 + JN)", "进阶", "交互项检验 + 简单斜率 + Johnson-Neyman 显著域"),
-        ("moderated_mediation", "有调节的中介 (Model 7/8/14/15/58/59)", "硕博", "IMM 指数 + 条件间接效应 95% Bootstrap CI"),
+        ("moderated_mediation", "有调节的中介 (Model 7/8/14/15/58/59)", "硕博", "IMM 指数 + 条件间接效应 Bootstrap CI"),
     ],
     "🏛️ 结构方程 (SEM) 与多层模型 (HLM)": [
         ("sem", "结构方程模型 (SEM)", "硕博", "潜变量测量 + 结构路径（标准化 β / 真实 R² / 间接效应 CI）"),
@@ -73,7 +79,7 @@ STUDIO_METHOD_GROUPS: Dict[str, List[Tuple[str, str, str, str]]] = {
     ],
     "🌐 元分析与纵向追踪": [
         ("meta_analysis", "元分析 (REML / DL + 发表偏倚)", "硕博", "汇总效应量、I² 异质性、Egger 回归、Trim-and-Fill 与漏斗图"),
-        ("clpm", "交叉滞后模型 (CLPM / RI-CLPM)", "硕博", "2–3 波纵向追踪双向预测与随机截距分离"),
+        ("clpm", "交叉滞后模型 (CLPM / RI-CLPM)", "硕博", "2 波起检验纵向双向预测，3 波起可用随机截距模型"),
         ("lgcm", "潜变量增长曲线模型 (LGCM)", "硕博", "3 波及以上纵向数据的初始水平与变化斜率建模"),
     ],
 }
@@ -138,6 +144,26 @@ def parse_factor_structure_text(text: str, valid_columns: List[str]) -> Dict[str
     return factors
 
 
+def _checked_factor_structure(text, columns):
+    """Do not silently discard unknown indicators or overwrite duplicate factors."""
+    factors = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        name, sep, fields = line.replace("：", ":").partition(":")
+        name = name.strip()
+        names = [v.strip() for v in fields.replace("，", ",").replace("+", ",").split(",") if v.strip()]
+        if not sep or not name or not names or name in factors:
+            raise ValueError("请检查因子定义，每个因子只写一行，名称和题项不能为空。")
+        unknown = [v for v in names if v not in columns]
+        if unknown:
+            raise ValueError("没有找到这些题项 " + "、".join(unknown))
+        factors[name] = names
+    if not factors:
+        raise ValueError("请填写因子和题项。")
+    return factors
+
+
 def render_structured_modeler(
     df: pd.DataFrame,
     inspector: Optional[Dict[str, Any]] = None,
@@ -180,9 +206,19 @@ def render_structured_modeler(
         process_model = "model7"
         n_bootstrap = 2000
         bootstrap_seed = 42
+        bootstrap_method = "bc"
+        reference = None
+        category_order = []
+        icc_type = "ICC2"
+        kappa_weights = None
+        mc_method = "holm"
+        threshold = .5
+        logistic_kind = {"binary_logistic":"binary","ordinal_logistic":"ordinal",
+                         "multinomial_logistic":"multinomial"}.get(method_id)
+        outcome_error = ""
         centering = "none"
         random_slopes: List[str] = []
-        meta_cols: Dict[str, str] = {}
+        meta_cols: Dict[str, Any] = {}
         longitudinal_waves: List[Dict[str, Any]] = []
         test_value: Optional[float] = None
         confidence = 0.95
@@ -231,12 +267,79 @@ def render_structured_modeler(
             ivs = [v for v in (v1, v2) if v]
         elif method_id in ("pearson_corr", "spearman_corr", "partial_corr"):
             dvs = st.multiselect("选择分析变量（≥2 列）", num_cols, default=num_cols[:4], key="_st_corr_cols")
-        elif method_id in ("multiple_regression", "hierarchical_regression", "binary_logistic"):
-            dv = st.selectbox("因变量 (Y)", all_cols if method_id == "binary_logistic" else num_cols, key="_st_reg_dv")
+        elif method_id in ("multiple_regression", "hierarchical_regression") or logistic_kind:
+            dv = st.selectbox("因变量 (Y)", all_cols if logistic_kind else num_cols, key="_st_reg_dv")
             ivs = st.multiselect("预测变量 (X)", [c for c in num_cols if c != dv], key="_st_reg_ivs")
             dvs = [dv] if dv else []
+            if logistic_kind and dv:
+                from src.analysis.group_sample import missing_group_mask
+                from src.analysis.logistic_regression import LogisticInputError, outcome_levels, _label
+                series = df.loc[~missing_group_mask(df[dv].astype(object)), dv]
+                try:
+                    if logistic_kind == "ordinal":
+                        choices = [_label(v) for v in pd.unique(series)]
+                        try:
+                            defaults = [_label(v) for v in outcome_levels(series, logistic_kind)]
+                        except LogisticInputError:
+                            defaults = []
+                        category_order = st.multiselect(
+                            "结局类别顺序（按从低到高的顺序逐个选择）", choices, default=defaults,
+                            key=f"_st_logit_order_{dv}")
+                        outcome_levels(series, logistic_kind, order=category_order)
+                        if not category_order:
+                            outcome_error = "请选择完整的类别顺序。"
+                    else:
+                        choices = [_label(v) for v in outcome_levels(series, logistic_kind)]
+                        reference = st.selectbox("参照类别", choices, key=f"_st_logit_ref_{method_id}_{dv}")
+                        if logistic_kind == "binary":
+                            event = next(v for v in choices if v != reference)
+                            st.caption(f"模型估计事件「{event}」相对于「{reference}」的优势。")
+                            threshold = st.slider("判为事件的最低预测概率", .01, .99, .5, .01, key="_st_logit_threshold")
+                except LogisticInputError as exc:
+                    outcome_error = str(exc)
+                if outcome_error:
+                    st.caption(outcome_error)
+        elif method_id == "cohens_kappa":
+            from src.analysis.reliability import prepare_ratings
+            if len(all_cols) < 2:
+                st.info("请选择两位评分者的分类列。")
+                return None
+            left = st.selectbox("评分者一", all_cols, key="_st_k_left")
+            right = st.selectbox("评分者二", [v for v in all_cols if v != left], key="_st_k_right")
+            dvs = [left, right]
+            weights = {"无权": None, "线性加权": "linear", "二次加权": "quadratic"}
+            kappa_weights = weights[st.selectbox("类别权重", list(weights), key="_st_k_weights")]
+            if kappa_weights:
+                clean = prepare_ratings(df, dvs)[dvs].dropna()
+                choices = pd.unique(clean.to_numpy(dtype=object).ravel()).tolist()
+                if len(choices) > 1024:
+                    st.info("类别过多，请核对是否误选了编号或连续分数。")
+                    return None
+                category_order = st.multiselect(
+                    "按实际等级由低到高选全类别", choices, key=f"_st_k_order_{left}_{right}")
+                if len(category_order) < 2 or len(category_order) != len(choices):
+                    outcome_error = "加权 κ 需要按实际等级选择全部有效类别。"
+        elif method_id == "fleiss_kappa":
+            dvs = st.multiselect("选择至少三位评分者的分类列", all_cols, key="_st_fk_items")
+            if len(dvs) < 3:
+                outcome_error = "Fleiss' κ 至少需要三位评分者。"
+        elif method_id == "test_retest":
+            if len(num_cols) < 2:
+                st.info("重测信度需要两个不同的测量列。")
+                return None
+            first = st.selectbox("第一次测量", num_cols, key="_st_retest_first")
+            second = st.selectbox("第二次测量", [v for v in num_cols if v != first], key="_st_retest_second")
+            dvs = [first, second]
         elif method_id in ("cronbach_alpha", "mcdonald_omega", "split_half", "icc", "efa"):
             dvs = st.multiselect("选择题项 / 评分者列", num_cols, default=num_cols[:5], key="_st_rel_items")
+            if method_id == "icc":
+                designs = {"ICC2": "双向随机，绝对一致", "ICC3": "双向混合，相对一致",
+                           "ICC1": "单向随机，绝对一致"}
+                kinds = [name + suffix for suffix in ("", "k") for name in designs]
+                icc_type = st.selectbox("ICC 设计与评分单位", kinds, key="_st_icc_type",
+                    format_func=lambda v: f"{v} · {designs[v.rstrip('k')]} · " +
+                        ("多人均分" if v.endswith("k") else "单次评分"))
+                st.caption("若要把不同评分者的系统性高低差计入误差，请选择绝对一致。")
         elif method_id in ("cfa", "common_method_bias", "measurement_invariance", "sem"):
             if method_id == "common_method_bias":
                 dvs = st.multiselect("全部量表题项（Harman 必选）", num_cols, default=num_cols, key="_st_cmv_items")
@@ -248,6 +351,8 @@ def render_structured_modeler(
                 key=f"_st_factors_{method_id}",
             )
             factor_structure = parse_factor_structure_text(f_txt, all_cols) or None
+            if method_id in ("cfa", "sem") and factor_structure:
+                dvs = list(dict.fromkeys(item for items in factor_structure.values() for item in items))
             if method_id == "measurement_invariance":
                 grouping = st.selectbox("跨组比较变量（如性别/年级）", cat_cols or all_cols, key="_st_inv_grp")
                 ivs = [grouping] if grouping else []
@@ -277,7 +382,9 @@ def render_structured_modeler(
             else:
                 c1, c2, c3 = st.columns(3)
                 m_col = c1.selectbox("中介变量 (M)", rem, key="_st_mm_m")
-                w_col = c2.selectbox("调节变量 (W)", [c for c in rem if c != m_col] or rem, key="_st_mm_w")
+                w_cols = [c for c in all_cols if c not in (x_col, y_col, m_col)
+                          and (c in num_cols or df[c].nunique(dropna=True) == 2)]
+                w_col = c2.selectbox("调节变量 (W)", w_cols, key="_st_mm_w")
                 process_model = c3.selectbox(
                     "PROCESS 模型",
                     ["model7", "model8", "model14", "model15", "model58", "model59"],
@@ -304,24 +411,61 @@ def render_structured_modeler(
             random_slopes = c2.multiselect("随机斜率变量（可选）", ivs, key="_st_hlm_rs")
             dvs = [dv] if dv else []
         elif method_id == "meta_analysis":
+            use_intervals = st.checkbox("用原研究的置信区间换算标准误", key="_st_meta_ci",
+                                         help="仅适用于同一置信水平下、与效应量同尺度的双侧正态区间。")
             c1, c2, c3 = st.columns(3)
             eff_col = c1.selectbox("效应量列 (d/g/r/z)", num_cols, key="_st_meta_eff")
-            se_col = c2.selectbox("标准误列 (SE)", [c for c in num_cols if c != eff_col] or num_cols, key="_st_meta_se")
+            candidates = [c for c in num_cols if c != eff_col]
+            if use_intervals:
+                source_level = c2.selectbox("原研究置信水平", [.90, .95, .99], index=1,
+                                            format_func=lambda x: f"{x:.0%}", key="_st_meta_source")
+            else:
+                se_col = c2.selectbox("标准误列 (SE)", candidates, key="_st_meta_se")
             lbl_col = c3.selectbox("研究标签列（可选）", ["(自动编号)"] + all_cols, key="_st_meta_lbl")
-            meta_cols = {"effect_col": eff_col, "se_col": se_col}
+            if use_intervals:
+                left, right = st.columns(2)
+                low = left.selectbox("原区间下限列", candidates, key="_st_meta_lo")
+                high = right.selectbox("原区间上限列", [c for c in candidates if c != low], key="_st_meta_hi")
+                st.caption("汇总结果的置信水平可在高级选项中单独设置。")
+            names = {"random": "随机效应 · DL", "reml": "随机效应 · REML", "fixed": "固定效应"}
+            meta_model = st.selectbox("元分析模型", list(names), format_func=names.get, key="_st_meta_model")
+            scales = {"d": "Cohen's d", "g": "Hedges' g", "r": "相关系数 r", "z": "Fisher's z", "log_or": "log(OR)"}
+            metric = st.selectbox("输入效应量的单位", list(scales), format_func=scales.get,
+                                  help="选择数据当前使用的单位。各研究的效应量和标准误须在同一尺度上。", key="_st_meta_unit")
+            meta_cols = {"effect_col": eff_col, "model": meta_model, "effect_type": metric}
+            if use_intervals:
+                meta_cols.update(ci_lower_col=low, ci_upper_col=high, input_confidence=source_level)
+                dvs = [eff_col, low, high]
+            else:
+                meta_cols["se_col"] = se_col
+                dvs = [eff_col, se_col]
             if lbl_col != "(自动编号)":
                 meta_cols["label_col"] = lbl_col
-            dvs = [eff_col, se_col]
         elif method_id in ("clpm", "lgcm"):
             if method_id == "clpm":
                 x_waves = st.multiselect("变量 X 各波次列（按时间先后 T1, T2, ...）", num_cols, key="_st_clpm_x")
                 y_waves = st.multiselect("变量 Y 各波次列（按时间先后 T1, T2, ...）", [c for c in num_cols if c not in x_waves], key="_st_clpm_y")
-                use_ri = st.checkbox("使用随机截距交叉滞后 (RI-CLPM，需 ≥3 波)", value=(len(x_waves) >= 3), key="_st_clpm_ri")
+                use_ri = st.checkbox("使用随机截距交叉滞后 (RI-CLPM，需 ≥3 波)", value=False, key="_st_clpm_ri")
                 longitudinal_waves = [{"x_waves": x_waves, "y_waves": y_waves, "random_intercept": use_ri}]
-                dvs = x_waves + y_waves
+                ivs, dvs = x_waves, y_waves
+                if x_waves and y_waves and len(x_waves) == len(y_waves):
+                    st.caption("波次配对按选择顺序排列，首波在前。")
+                    st.dataframe(pd.DataFrame({"波次":range(1,len(x_waves)+1),"X":x_waves,"Y":y_waves}),
+                                 hide_index=True, width="stretch")
+                if use_ri and len(x_waves) < 3:
+                    st.info("随机截距模型至少需要 3 波。仅有 2 波时请取消勾选。")
             else:
                 waves = st.multiselect("追踪指标各波次列（≥3 波，按时间先后）", num_cols, key="_st_lgcm_w")
-                longitudinal_waves = [{"waves": waves}]
+                time_text = st.text_input("测量时间（可留空，默认 0, 1, 2, …）", key="_st_lgcm_times",
+                    help="按波次顺序填写实际时间，例如 0, 1, 3, 6。单位会决定斜率的含义。")
+                tokens = time_text.strip().replace("，",",").replace(",", " ").split()
+                try:
+                    scores = [float(v) for v in tokens] if tokens else None
+                except ValueError:
+                    scores = tokens
+                covs = st.multiselect("时间不变的预测变量（可选）", [c for c in num_cols if c not in waves],
+                                      key="_st_lgcm_predictors")
+                longitudinal_waves = [{"waves": waves, "time_scores": scores, "predictors": covs}]
                 dvs = waves
 
         # 渐进披露选项（仿 JASP/jamovi）
@@ -329,16 +473,73 @@ def render_structured_modeler(
             opt1, opt2, opt3 = st.columns(3)
             missing_strategy = opt1.selectbox(
                 "缺失值策略",
-                ["listwise", "pairwise", "mean_imputation"],
-                format_func=lambda x: {"listwise": "列表删除 (Listwise)", "pairwise": "成对删除 (Pairwise)", "mean_imputation": "均值插补"}[x],
+                (["listwise", "pairwise"] if method_id == "meta_analysis" else
+                 ["listwise"] if method_id in ("cohens_kappa", "fleiss_kappa") else
+                 ["listwise", "mean_imputation"] if method_id in ("cfa", "sem") or logistic_kind else
+                 ["listwise", "pairwise", "mean_imputation"]),
+                format_func=lambda x: ("仅核对所选研究列" if method_id == "meta_analysis" and x == "pairwise" else
+                                       {"listwise": "列表删除 (Listwise)", "pairwise": "成对删除 (Pairwise)", "mean_imputation": "均值插补"}[x]),
                 key="_st_missing_strategy",
             )
-            confidence = opt2.select_slider("置信水平", options=[0.90, 0.95, 0.99], value=0.95, key="_st_conf")
-            if method_id in ("mediation", "serial_mediation", "moderated_mediation", "sem"):
-                n_bootstrap = int(opt3.number_input("Bootstrap 次数", min_value=50, max_value=10000, value=1000, step=100, key="_st_boot_n"))
+            conf_choices = [0.90, 0.95, 0.99]
+            if method_id in ("mediation", "serial_mediation", "moderated_mediation"):
+                conf_choices.append(0.999)
+            if method_id in ("kruskal_wallis", "wilcoxon", "mann_whitney", "friedman"):
+                opt2.caption("报告效应量点估计。")
+                if method_id == "kruskal_wallis":
+                    options = {"holm": "Holm", "bonferroni": "Bonferroni",
+                               "fdr": "FDR-BH", "none": "未校正"}
+                    mc_method = opt3.selectbox("Dunn 多重比较校正", list(options),
+                                               format_func=options.get, key="_st_kw_adjust")
+            elif method_id == "fleiss_kappa":
+                opt2.caption("仅报告 Fleiss κ 点估计。")
+            elif method_id == "cfa":
+                confidence = .90
+                opt2.caption("RMSEA 采用 90% 置信区间。")
+            else:
+                conf_label = "间接效应置信水平" if method_id == "sem" else "置信水平"
+                confidence = opt2.select_slider(conf_label, options=conf_choices, value=0.95, key="_st_conf")
+            if method_id == "sem":
+                bootstrap_seed = int(st.number_input("随机种子", min_value=0, max_value=2147483647,
+                                                    value=42, step=1, key="_st_sem_seed"))
+                st.caption("间接效应使用非标准化路径乘积的百分位区间。RMSEA 另报 90% 区间。")
+            if method_id == "mcdonald_omega":
+                bootstrap_seed = int(st.number_input("随机种子", min_value=0, max_value=2147483647,
+                                                    value=42, step=1, key="_st_omega_seed"))
+                st.caption("标准化单因子模型按被试重抽，报告百分位区间。")
+            if method_id in ("mediation", "serial_mediation", "moderated_mediation", "sem", "mcdonald_omega"):
+                n_bootstrap = int(opt3.number_input("Bootstrap 次数", min_value=50, max_value=20001, value=1000, step=1, key="_st_boot_n"))
 
+            if method_id in ("mediation", "serial_mediation", "moderated_mediation"):
+                ci_options = {"bc": "偏差校正法 (BC)", "percentile": "百分位法"}
+                left_ci, right_ci = st.columns(2)
+                bootstrap_method = left_ci.selectbox("Bootstrap 区间方法", list(ci_options),
+                    format_func=ci_options.get, key="_st_boot_method",
+                    help="中介功效预计算采用百分位法。若要对照功效表，请在此选择相同方法。")
+                bootstrap_seed = int(right_ci.number_input("随机种子", min_value=0, max_value=2147483647,
+                    value=42, step=1, key="_st_boot_seed"))
         run_btn = st.button("🚀 运行可视化建模", type="primary", width="stretch", key="_studio_run_btn")
         if run_btn:
+            if method_id == "meta_analysis" and not all(dvs):
+                st.error("需要效应量和标准误两列，或效应量与区间上下限三列。")
+                return None
+            if method_id in ("cohens_kappa", "fleiss_kappa") and outcome_error:
+                st.error(outcome_error)
+                return None
+            if logistic_kind and (outcome_error or not ivs):
+                st.error(outcome_error or "请选择数值预测变量。")
+                return None
+            if method_id in ("sem", "cfa"):
+                try:
+                    factor_structure = _checked_factor_structure(f_txt, all_cols)
+                    if method_id == "sem":
+                        paths = [v.strip() for v in p_txt.splitlines() if v.strip() and not v.lstrip().startswith("#")]
+                        if not paths or any("~" not in line for line in paths):
+                            raise ValueError("请按每行一条的格式填写结构路径。")
+                        structural_paths = paths
+                except ValueError as exc:
+                    st.error(str(exc))
+                    return None
             plan = AnalysisPlan(
                 test_type=method_id,
                 dependent_vars=dvs,
@@ -357,6 +558,13 @@ def render_structured_modeler(
             plan.process_model = process_model
             plan.n_bootstrap = n_bootstrap
             plan.bootstrap_seed = bootstrap_seed
+            plan.bootstrap_method = bootstrap_method
+            plan.reference_category = reference
+            plan.category_order = category_order
+            plan.icc_type = icc_type
+            plan.kappa_weights = kappa_weights
+            plan.mc_method = mc_method
+            plan.classification_threshold = threshold
             plan.centering = centering
             plan.random_slopes = random_slopes
             plan.meta_cols = meta_cols
@@ -369,6 +577,37 @@ def render_structured_modeler(
                     plan.item_ranges = valid_ranges
 
     return plan
+
+
+def _render_replay_scripts(plan, output, file_name):
+    try:
+        code_bundle = generate_reproducible_code(plan, output, file_name=file_name or "data.csv")
+    except ValueError as exc:
+        st.warning(f"无法生成复算脚本。{exc}")
+        return
+    c_r, c_py = st.columns(2)
+    with c_r:
+        st.markdown("#### R 复现脚本（`bruceR` / `lavaan` / `lme4`）")
+        st.code(code_bundle["r"], language="r")
+        st.download_button(
+            "📥 下载 R 复现脚本 (.R)",
+            data=code_bundle["r"].encode("utf-8"),
+            file_name=f"reproduce_{getattr(plan, 'test_type', 'analysis')}.R",
+            mime="text/plain",
+            key="_dl_repro_r",
+            width="stretch",
+        )
+    with c_py:
+        st.markdown("#### Python 复现脚本")
+        st.code(code_bundle["python"], language="python")
+        st.download_button(
+            "📥 下载 Python 复现脚本 (.py)",
+            data=code_bundle["python"].encode("utf-8"),
+            file_name=f"reproduce_{getattr(plan, 'test_type', 'analysis')}.py",
+            mime="text/x-python",
+            key="_dl_repro_py",
+            width="stretch",
+        )
 
 
 def render_analysis_results_tabs(
@@ -393,13 +632,18 @@ def render_analysis_results_tabs(
     file_name: str = "data.csv",
 ) -> None:
     """JASP / jamovi 风格多 Tab 结果展示区。"""
+    # 预览缺失、改列或生成附件会重绘页面。让同一分析的下载按钮留在当前页签，
+    # 新分析则回到结果页。兼容尚未提供 tabs.key 的 Streamlit 版本。
+    options = {}
+    if "key" in signature(st.tabs).parameters:
+        options["key"] = f"analysis_tabs_{output.get('snapshot_id') or 'current'}"
     tab_res, tab_fig, tab_diag, tab_code, tab_exp = st.tabs([
         "📊 结果与 APA 表",
         "📈 论文图表",
         "🩺 假设与诊断",
         "💻 复现代码 (R / Python)",
         "💡 解读与导出",
-    ])
+    ], **options)
 
     result = output.get("result")
 
@@ -487,30 +731,7 @@ def render_analysis_results_tabs(
     # ---------- Tab 4: jamovi Syntax Mode 实时复现代码 ----------
     with tab_code:
         st.caption("仿 jamovi / JASP Syntax Mode：每次分析自动同步生成可独立运行的 R 与 Python 复现脚本，便于导师核验与审稿人复现。")
-        code_bundle = generate_reproducible_code(plan, output, file_name=file_name or "data.csv")
-        c_r, c_py = st.columns(2)
-        with c_r:
-            st.markdown("#### R 复现脚本（`bruceR` / `lavaan` / `lme4`）")
-            st.code(code_bundle["r"], language="r")
-            st.download_button(
-                "📥 下载 R 复现脚本 (.R)",
-                data=code_bundle["r"].encode("utf-8"),
-                file_name=f"reproduce_{getattr(plan, 'test_type', 'analysis')}.R",
-                mime="text/plain",
-                key="_dl_repro_r",
-                width="stretch",
-            )
-        with c_py:
-            st.markdown("#### Python 复现脚本")
-            st.code(code_bundle["python"], language="python")
-            st.download_button(
-                "📥 下载 Python 复现脚本 (.py)",
-                data=code_bundle["python"].encode("utf-8"),
-                file_name=f"reproduce_{getattr(plan, 'test_type', 'analysis')}.py",
-                mime="text/x-python",
-                key="_dl_repro_py",
-                width="stretch",
-            )
+        _render_replay_scripts(plan, output, file_name)
 
     # ---------- Tab 5: 解读、归档标签与多格式导出 ----------
     with tab_exp:

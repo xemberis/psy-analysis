@@ -128,13 +128,20 @@ def generate_scatter_figure(
     title: str = "",
     figure_id: str = "fig_scatter",
     recommendation_id: str = "",
+    method: str = "pearson_corr",
 ) -> APAFigure:
-    """生成相关散点图。"""
+    """Spearman 散点保留原量尺，不附线性回归线。"""
+    from src.analysis.group_sample import group_p_text
+    x_data, y_data = np.asarray(x_data, dtype=float), np.asarray(y_data, dtype=float)
+    ok = np.isfinite(x_data) & np.isfinite(y_data)
+    x_data, y_data = x_data[ok], y_data[ok]
+    ranked = method in ("spearman_corr", "spearman_correlation")
     fig, ax = plt.subplots(figsize=(5, 4.5), dpi=150)
     ax.scatter(x_data, y_data, alpha=0.6, edgecolors="black", linewidth=0.3,
                s=40, color="#4C72B0")
 
-    if len(x_data) >= 2:
+    fitted = not ranked and len(x_data) >= 2 and np.ptp(x_data) > 0
+    if fitted:
         z = np.polyfit(x_data, y_data, 1)
         p = np.poly1d(z)
         x_line = np.linspace(min(x_data), max(x_data), 100)
@@ -144,15 +151,16 @@ def generate_scatter_figure(
     ax.set_ylabel(y_label, fontsize=10)
     _apply_apa_style(ax)
 
-    if r_value is not None:
-        stat_text = f"r = {r_value:.2f}"
-        if p_value is not None:
-            stat_text += f", p = {p_value:.3f}"
+    if r_value is not None and np.isfinite(r_value):
+        stat_text = f"{'ρ' if ranked else 'r'} = {r_value:.2f}"
+        if p_value is not None and np.isfinite(p_value):
+            stat_text += ", raw " + group_p_text(p_value)
         ax.text(0.05, 0.95, stat_text, transform=ax.transAxes,
                 ha="left", va="top", fontsize=9, style="italic")
 
     fig.tight_layout()
-    caption = title or f"Figure. Scatter plot of {x_label} and {y_label} with best-fit line."
+    extra = " (Spearman rank correlation)" if ranked else " with best-fit line" if fitted else ""
+    caption = title or f"Figure. Scatter plot of {x_label} and {y_label}{extra}."
     buf = io.BytesIO()
     fig.savefig(buf, format="png", bbox_inches="tight")
     plt.close(fig)
@@ -161,7 +169,7 @@ def generate_scatter_figure(
         title=caption,
         caption=caption,
         png_bytes=buf.getvalue(),
-        method="pearson_corr",
+        method="spearman_corr" if ranked else "pearson_corr",
         recommendation_id=recommendation_id,
     )
 
@@ -593,12 +601,12 @@ def generate_figures_from_card(card: dict) -> list[APAFigure]:
             )
             figures.append(fig)
 
-    elif method in ("pearson_corr", "spearman_corr"):
+    elif method in ("pearson_corr", "pearson_correlation", "spearman_corr", "spearman_correlation"):
         x_data = card.get("x_data", [])
         y_data = card.get("y_data", [])
-        if x_data and y_data:
+        if x_data is not None and y_data is not None and len(x_data) and len(x_data) == len(y_data):
             fig = generate_scatter_figure(
-                x_data, y_data,
+                x_data, y_data, method=method,
                 r_value=card.get("r_value"),
                 p_value=card.get("p_value"),
                 x_label=card.get("x_label", "X"),
@@ -680,9 +688,22 @@ def generate_figures_from_card(card: dict) -> list[APAFigure]:
 
     elif method == "moderation":
         slopes = card.get("simple_slopes")
+        if slopes is None:
+            slopes = getattr(card.get("result"), "simple_slopes", None)
+        x_range = card.get("x_range", (1.0, 5.0))
+        if hasattr(slopes, "attrs"):
+            meta = slopes.attrs
+            if not {"简单斜率", "X均值处预测值"}.issubset(slopes) or not {"x_mean", "x_grid"}.issubset(meta):
+                return figures
+            x_range = (min(meta["x_grid"]), max(meta["x_grid"]))
+            slopes = {
+                str(row.iloc[0]): (float(row["X均值处预测值"]-row["简单斜率"]*meta["x_mean"]),
+                                    float(row["简单斜率"]))
+                for _, row in slopes.iterrows()
+            }
         if slopes:
             fig = generate_simple_slopes_figure(
-                x_range=card.get("x_range", (1.0, 5.0)),
+                x_range=x_range,
                 slopes=slopes,
                 x_label=card.get("x_label", "Predictor"),
                 y_label=card.get("y_label", "Outcome"),

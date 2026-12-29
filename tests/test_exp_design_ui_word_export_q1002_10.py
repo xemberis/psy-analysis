@@ -1,44 +1,34 @@
 # -*- coding: utf-8 -*-
-"""s1002-10：experiment_design_ui 详情页/Word 导出分支补面（s922-133 遗留 3 的增量面）。
+"""实验设计 Word 导出回归，真实回读伦理、方案和备注的列表段落。
 
-与兄弟件 test_experiment_design_ui_detail_branch.py（s923-40，17 例）的分工：
-- 兄弟件已钉：详情页 det1-det5 渲染面、Word 导出区静态面、生成失败可见性、
-  `is` 护栏、缺省文件名分支；真实设计点「生成」以 xfail(strict=True) 登记
-  （「静默失明的绿」：SimpleNamespace 夹具面前绿、真实对象前死）。
-- **本件增量（s1002-10 时点实况）**：s930-06 已修 ethics 消费点（:815 isinstance 分支），
-  但 **notes 消费点 :851 仍直喂 List** ⇒ 真设计导出仍 TypeError（本件直探实测）。
-  兄弟件那条 xfail 的「修好即 XPASS」报警到现在还没响——本件把「哪一半修了」钉成
-  **分半断言**，notes 修复落地时本件先行转红提醒把兄弟件 xfail 翻正：
-  ① ethics 侧：真设计的伦理段已能走通（s930-06 修复面回归钉，防回退）；
-  ② notes 侧：xfail(strict=True) 配平登记（与兄弟件同型、点名单独立——notes 修复
-    会同时 XPASS 两条，双保险提醒同步翻 :617 的正向断言）。
-- 产物级断言（完成标准 3）：SimpleNamespace 最小桩直调 build_experiment_protocol_docx
-  ⇒ bytes/PK 魔数/docx zip 成员（word/document.xml 在册）——桩级产物链，不依赖 notes 修复。
-
-零 src 改动；零新增 st.* 宽桩（复用兄弟件 _FakeST）。
+旧 notes TypeError 已修复，原先等待修复的失败断言全部改为正常产物验收。
+保留字符串备注兼容、详情页分支和 ZIP 成员检查，并确认列表不丢项、不写成 repr。
 """
+
 from __future__ import annotations
 
 import io
 import zipfile
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 from tests.test_experiment_design_ui_detail_branch import (  # 兄弟件手桩复用
-    DESIGN_KWARGS, STATE_KEY,
-    _FakeSessionState, _FakeST,
+    DESIGN_KWARGS,
+    STATE_KEY,
+    _FakeSessionState,
+    _FakeST,
 )
 
 WORD_BUTTON_LABEL = "📄 生成实验程序文档"
 ARTIFACT_KEY = "_exp_protocol_docx"
-NOTES_XFAIL_REASON = (
-    "s1002-10 配平登记：docx_exporter.py:851 仍把 notes（ExperimentDesign 里是 List[str]，"
-    "design_engine.py:66 同源）直喂 _add_paragraph_with_inline_format ⇒ TypeError。"
-    "ethics 侧已由 s930-06 修好（:815 isinstance 分支）。修好 notes 后本例 XPASS 当场报警，"
-    "届时同步翻兄弟件 test_real_design_can_actually_be_exported_to_docx 与 "
-    "test_download_button_hidden_until_artifact_exists 两处前提。"
-)
+
+
+def _paragraphs(blob):
+    from docx import Document
+
+    return [paragraph.text for paragraph in Document(io.BytesIO(blob)).paragraphs]
 
 
 @pytest.fixture(scope="module")
@@ -51,37 +41,49 @@ def real_design():
 
 # ---------- ① ethics 侧修复面回归钉（s930-06 已修，防回退） ----------
 
-def test_ethics_side_survives_real_list_but_notes_still_kills(real_design):
-    """分半断言：ethics 过了、notes 仍炸 ⇒ 异常行号必须落在 notes 消费点之后。"""
-    import sys
-    import traceback
+
+def test_real_design_preserves_ethics_plan_and_notes_as_separate_paragraphs(
+    real_design,
+):
+    """实际引擎对象的三个列表都逐条保留，顺序与标题归属不变。"""
     from src.output.docx_exporter import build_experiment_protocol_docx
 
-    try:
-        build_experiment_protocol_docx(real_design)
-        raise AssertionError("真设计已能整链导出——notes 修复落地了！请把本件 ② 翻正"
-                             "并同步兄弟件两处前提（见 NOTES_XFAIL_REASON）")
-    except TypeError as e:
-        tb = traceback.extract_tb(sys.exc_info()[2])
-        last = tb[-2]  # 帧链：本例 → build_experiment_protocol_docx → 消费点
-        # ethics 消费点（:815 区域）已不是炸点；炸点须在 notes（:851 一带）
-        assert last.lineno >= 820, (
-            f"炸点漂移到 ethics 侧（{last.lineno}）＝s930-06 修复回退，先查 :815 分支")
-        assert "notes" in (last.line or ""), (
-            f"炸点不再是 notes 直喂行（{last.lineno}: {last.line}）——形态已变，本件需复检")
+    design = replace(
+        real_design,
+        ethics=["合成伦理第一条", "合成伦理第二条"],
+        analysis_plan=["合成方案第一项", "合成方案第二项"],
+        analysis_plan_detailed="",
+        notes=["合成备注第一条", "合成备注第二条"],
+    )
+    paragraphs = _paragraphs(build_experiment_protocol_docx(design))
+    for heading, items in [
+        ("（一）伦理与保密", design.ethics),
+        ("（三）数据分析方案", design.analysis_plan),
+        ("（四）补充说明", design.notes),
+    ]:
+        start = paragraphs.index(heading)
+        assert paragraphs[start + 1 : start + 3] == items
+        assert all(paragraphs.count(item) == 1 for item in items)
+        assert str(items) not in paragraphs
 
 
-# ---------- ② notes 侧 xfail 配平登记（与兄弟件同型、独立点名单） ----------
+# ---------- ② 实际引擎生成的真实设计整链导出 ----------
 
-@pytest.mark.xfail(strict=True, reason=NOTES_XFAIL_REASON)
-def test_real_design_exports_after_notes_fix_will_xpass(real_design):
+
+def test_real_design_exports_with_all_original_notes(real_design):
     from src.output.docx_exporter import build_experiment_protocol_docx
 
     blob = build_experiment_protocol_docx(real_design)
     assert blob[:4] == b"PK\x03\x04"
+    paragraphs = _paragraphs(blob)
+    assert real_design.title in paragraphs
+    assert real_design.notes and real_design.ethics
+    for text in real_design.notes + real_design.ethics:
+        assert text.replace("**", "") in "\n".join(paragraphs)
 
 
 # ---------- ③ 产物级断言（SimpleNamespace 最小桩直调导出器） ----------
+
 
 def _minimal_design():
     return SimpleNamespace(
@@ -105,7 +107,7 @@ def _minimal_design():
         analysis_plan_detailed="独立样本 t 检验（合成描述）。",
         hypotheses=["光照影响反应时"],
         research_questions=["光照如何影响反应时？"],
-        # str 态：notes 修复前唯一可走全链的出口（兄弟件 SimpleNamespace 同口径）
+        # 兼容旧版字符串备注。
         notes="合成注记（str 态）",
     )
 
@@ -124,6 +126,7 @@ def test_exporter_produces_valid_docx_bytes_and_zip_members():
 
 # ---------- ④ UI 侧：design 置 None 变异刀（默认路径 vs 详情页路径） ----------
 
+
 def _render(monkeypatch, design, pressed=()):
     from src.ui import experiment_design_ui
 
@@ -134,7 +137,9 @@ def _render(monkeypatch, design, pressed=()):
             super().__init__()
             self.design = design
 
-    fake_st = _FakeST(session_state=_FakeSessionState({STATE_KEY: None}), pressed=pressed)
+    fake_st = _FakeST(
+        session_state=_FakeSessionState({STATE_KEY: None}), pressed=pressed
+    )
     monkeypatch.setattr(experiment_design_ui, "st", fake_st)
     monkeypatch.setattr(experiment_design_ui, "ExperimentDesignEngine", _Engine)
     experiment_design_ui.render_experiment_design_ui()
@@ -147,25 +152,46 @@ def test_design_none_mutation_hides_word_export_region(monkeypatch, real_design)
     assert fake_st.of("download_button") == []
     assert ARTIFACT_KEY not in fake_st.session_state
     # 详情页 det 区（design 非空才有）：材料标题不该出现在任何 tab 体内
-    assert not any("实验材料" in str(b) for b in
-                   [w.args[0] for w in fake_st.widgets if w.api == "markdown"]), (
-        "design=None 却渲染了详情内容——变异无效，本件对分支无判别力")
+    assert not any(
+        "实验材料" in str(b)
+        for b in [w.args[0] for w in fake_st.widgets if w.api == "markdown"]
+    ), "design=None 却渲染了详情内容——变异无效，本件对分支无判别力"
 
 
-def test_notes_list_form_raises_typeerror_until_fixed():
-    """notes=List 态负例钉（:851 直喂）：修复落地时本例转红＝提醒同步翻 xfail 两条。"""
-    import sys
-    import traceback
+@pytest.mark.parametrize(
+    "notes",
+    [["合成注记甲", "合成注记乙"], ("合成注记甲", "合成注记乙"), "合成字符串注记"],
+)
+def test_notes_list_tuple_and_legacy_string_survive_docx_roundtrip(notes):
     from src.output.docx_exporter import build_experiment_protocol_docx
 
     d = _minimal_design()
-    d.notes = ["合成注记"]  # List 态
-    try:
-        build_experiment_protocol_docx(d)
-        raise AssertionError("notes List 态已能导出＝:851 修复落地！请翻正本件 ② xfail"
-                             "与兄弟件 test_real_design_can_actually_be_exported_to_docx")
-    except TypeError as e:
-        tb = traceback.extract_tb(sys.exc_info()[2])
-        last = tb[-2]
-        assert "notes" in (last.line or ""), (
-            f"炸点漂移（{last.lineno}: {last.line}）——形态已变，本件需复检")
+    d.notes = notes
+    paragraphs = _paragraphs(build_experiment_protocol_docx(d))
+    expected = list(notes) if isinstance(notes, (list, tuple)) else [notes]
+    start = paragraphs.index("（四）补充说明")
+    assert paragraphs[start + 1 : start + 1 + len(expected)] == expected
+    assert all(paragraphs.count(item) == 1 for item in expected)
+
+
+def test_custom_colab_download_has_shared_name_and_the_selected_parameters(monkeypatch):
+    import json
+    import re
+    from src.ui import experiment_design_ui
+
+    fake_st = _FakeST(session_state=_FakeSessionState({STATE_KEY: None}))
+    values = {"gp_mc_a": 0.31, "gp_mc_b": 0.27, "gp_mc_n": 147}
+    monkeypatch.setattr(fake_st, "number_input", lambda *args, **kw: values[kw["key"]])
+    monkeypatch.setattr(experiment_design_ui, "st", fake_st)
+    experiment_design_ui._render_mediation_planner(0.05, 0.8)
+    downloads = fake_st.of("download_button")
+    assert len(downloads) == 1
+    button = downloads[0]
+    assert button.kwargs["file_name"].startswith("a0.31_b0.27_N147_中介样本量计算单_")
+    assert re.search(r"_\d{8}\.ipynb$", button.kwargs["file_name"])
+    assert button.kwargs["mime"] == "application/x-ipynb+json"
+    notebook = json.loads(button.args[1])
+    assert notebook["nbformat"] == 4
+    code = "".join(notebook["cells"][1]["source"])
+    assert "estimate_mediation_power_mc(0.31, 0.27, 147, alpha=0.05" in code
+    assert notebook["cells"][1]["execution_count"] is None

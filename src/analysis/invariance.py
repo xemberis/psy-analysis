@@ -22,6 +22,7 @@ from scipy import optimize, stats as sp_stats
 @dataclass
 class InvarianceResult:
     """多组 CFA 测量不变性检验结果。"""
+
     test_type: str = "measurement_invariance"
     group_col: str = ""
     groups: List[str] = field(default_factory=list)
@@ -33,6 +34,74 @@ class InvarianceResult:
     highest_level: str = "未通过"
     apa_text_zh: str = ""
     warnings: List[str] = field(default_factory=list)
+    converged: bool = False
+    optimization_diagnostics: List[Dict] = field(default_factory=list)
+
+
+class InvarianceConvergenceError(ValueError):
+    """A model failed both estimators and has no publishable fitted result."""
+
+    def __init__(self, stage: str, diagnostics: List[Dict]):
+        super().__init__(
+            f"测量不变性模型（{stage}）未收敛，已停止生成比较和拟合结论。请核对模型、样本与题项共线性。"
+        )
+        self.optimization_diagnostics = diagnostics
+
+
+def _optimize_checked(objective, initial, stage, iterations, diagnostics=None):
+    """Keep the tuple interfaces below while requiring a finite successful fit."""
+    start = np.asarray(initial, dtype=float)
+    attempts = []
+    for algorithm, settings in (
+        ("BFGS", {"gtol": 1e-6, "maxiter": iterations}),
+        ("L-BFGS-B", {"ftol": 1e-12, "maxiter": iterations, "maxls": 50}),
+    ):
+        result = optimize.minimize(
+            objective, start, method=algorithm, jac="3-point", options=settings
+        )
+        values = np.asarray(getattr(result, "x", []), dtype=float)
+        finite = values.shape == start.shape and np.isfinite(values).all()
+        value = float(getattr(result, "fun", float("nan")))
+        if finite:
+            checked = float(objective(values))
+            finite = np.isfinite(checked) and 0 <= checked < 1e9 and np.isfinite(value)
+            finite = bool(finite and np.isclose(value, checked, rtol=1e-6, atol=1e-6))
+        success = bool(getattr(result, "success", False)) and bool(finite)
+        attempts.append(
+            {
+                "algorithm": algorithm,
+                "success": bool(getattr(result, "success", False)),
+                "valid": success,
+                "status": int(getattr(result, "status", -1)),
+                "message": str(getattr(result, "message", ""))[:200],
+                "objective": value if np.isfinite(value) else None,
+                "iterations": int(getattr(result, "nit", 0)),
+            }
+        )
+        if success:
+            if diagnostics is not None:
+                diagnostics.append(
+                    {
+                        "stage": stage,
+                        "converged": True,
+                        "selected": algorithm,
+                        "attempts": attempts,
+                    }
+                )
+            return result
+        if values.shape == start.shape and np.isfinite(values).all():
+            start = values
+    record = {
+        "stage": stage,
+        "converged": False,
+        "selected": None,
+        "attempts": attempts,
+    }
+    if diagnostics is not None:
+        diagnostics.append(record)
+    raise InvarianceConvergenceError(
+        stage, list(diagnostics) if diagnostics is not None else [record]
+    )
 
 
 def _factor_layout(
@@ -224,6 +293,9 @@ def _fit_single_group_ml(
     n_g: int,
     free_positions: List[Tuple[int, int]],
     fixed_mask: np.ndarray,
+    *,
+    diagnostics: Optional[List[Dict]] = None,
+    stage: str = "configural",
 ) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """拟合单组精确 ML CFA，返回 (chi2_g, lam_free, phi_vec, theta_vec, sigma_hat)。"""
     p, m = fixed_mask.shape
@@ -241,18 +313,20 @@ def _fit_single_group_ml(
         sigma = lam @ phi @ lam.T + np.diag(theta)
         return n_g * _ml_discrepancy_cov(sigma, S, logdet_S)
 
-    res = optimize.minimize(_obj, x0, method="BFGS", options={"gtol": 1e-6, "maxiter": 600})
-    if not res.success:
-        res2 = optimize.minimize(_obj, res.x, method="L-BFGS-B", options={"ftol": 1e-12, "maxiter": 600})
-        if res2.fun < res.fun:
-            res = res2
+    res = _optimize_checked(_obj, x0, stage, 600, diagnostics)
 
     xh = res.x
     lam_h = _build_lambda(xh[:n_lam], free_positions, fixed_mask)
     phi_h = _unpack_phi(xh[n_lam : n_lam + n_phi], m)
     theta_h = np.exp(np.clip(xh[n_lam + n_phi :], -9.0, 9.0))
     sigma_h = lam_h @ phi_h @ lam_h.T + np.diag(theta_h)
-    return float(max(0.0, res.fun)), xh[:n_lam], xh[n_lam : n_lam + n_phi], xh[n_lam + n_phi :], sigma_h
+    return (
+        float(max(0.0, res.fun)),
+        xh[:n_lam],
+        xh[n_lam : n_lam + n_phi],
+        xh[n_lam + n_phi :],
+        sigma_h,
+    )
 
 
 def _fit_joint_ml(
@@ -267,7 +341,15 @@ def _fit_joint_ml(
     theta_inits: List[np.ndarray],
     *,
     constrain_intercepts: bool,
-) -> Tuple[float, np.ndarray, List[np.ndarray], List[np.ndarray], List[np.ndarray], Optional[List[np.ndarray]]]:
+    diagnostics: Optional[List[Dict]] = None,
+) -> Tuple[
+    float,
+    np.ndarray,
+    List[np.ndarray],
+    List[np.ndarray],
+    List[np.ndarray],
+    Optional[List[np.ndarray]],
+]:
     """拟合多组共享载荷（Metric）或共享载荷+共享截距（Scalar）的精确联合 ML 模型。"""
     G = len(Ss)
     p, m = fixed_mask.shape
@@ -314,11 +396,8 @@ def _fit_joint_ml(
                 return 1e10
         return float(total)
 
-    res = optimize.minimize(_obj, x0, method="BFGS", options={"gtol": 1e-6, "maxiter": 800})
-    if not res.success:
-        res2 = optimize.minimize(_obj, res.x, method="L-BFGS-B", options={"ftol": 1e-12, "maxiter": 800})
-        if res2.fun < res.fun:
-            res = res2
+    stage = "scalar" if constrain_intercepts else "metric"
+    res = _optimize_checked(_obj, x0, stage, 800, diagnostics)
 
     lam_h, sigmas_h, phis_h, thetas_h = _unpack_all(res.x)
     mu_list = None
@@ -341,12 +420,16 @@ def _compute_mg_fit_indices(
     cfi = float(np.clip(1.0 - num_cfi / den_cfi, 0.0, 1.0))
 
     if df > 0 and df_null > 0 and (chi2_null / df_null) > 1.0 + 1e-9:
-        tli = float(((chi2_null / df_null) - (chi2 / df)) / ((chi2_null / df_null) - 1.0))
+        tli = float(
+            ((chi2_null / df_null) - (chi2 / df)) / ((chi2_null / df_null) - 1.0)
+        )
         tli = float(np.clip(tli, 0.0, 1.05))
     else:
         tli = cfi
 
-    rmsea = float(np.sqrt((n_groups * max(0.0, chi2 - df)) / max(1.0, df * (n_total - n_groups))))
+    rmsea = float(
+        np.sqrt((n_groups * max(0.0, chi2 - df)) / max(1.0, df * (n_total - n_groups)))
+    )
     return cfi, tli, rmsea
 
 
@@ -385,7 +468,9 @@ def measurement_invariance(
     n_per_group = {g: int((sub[group_col] == g).sum()) for g in groups}
     warns: List[str] = []
     if min(n_per_group.values()) < 30:
-        warns.append(f"部分组样本量偏小（最小组 n = {min(n_per_group.values())}），多组 CFA 结果请谨慎解读。")
+        warns.append(
+            f"部分组样本量偏小（最小组 n = {min(n_per_group.values())}），多组 CFA 结果请谨慎解读。"
+        )
 
     # 准备各组充分统计量（ML 协方差 ddof=0 + 样本均值）
     Ss: List[np.ndarray] = []
@@ -396,7 +481,9 @@ def measurement_invariance(
         X = sub[sub[group_col] == g][all_items].to_numpy(dtype=float)
         n_g = X.shape[0]
         if n_g <= p:
-            raise ValueError(f"组「{g}」有效样本量（n={n_g}）过小，无法估计 {p} 题项协方差矩阵。")
+            raise ValueError(
+                f"组「{g}」有效样本量（n={n_g}）过小，无法估计 {p} 题项协方差矩阵。"
+            )
         S_g = np.cov(X, rowvar=False, ddof=0)
         # 确保正定
         eigvals = np.linalg.eigvalsh(S_g)
@@ -421,34 +508,62 @@ def measurement_invariance(
     n_free_loadings = len(free_positions)
     df_single = (p * (p + 1) // 2) - n_free_loadings - (m * (m + 1) // 2) - p
     if df_single <= 0:
-        raise ValueError(f"单组 CFA 自由度不足（df={df_single}），请检查每因子题项数（单因子至少 3 题，多因子每因子至少 2 题）。")
+        raise ValueError(
+            f"单组 CFA 自由度不足（df={df_single}），请检查每因子题项数（单因子至少 3 题，多因子每因子至少 2 题）。"
+        )
     df_cfg = G * df_single
     df_metric = df_cfg + (G - 1) * n_free_loadings
     df_scalar = df_metric + (G - 1) * n_free_loadings
 
     # M1: Configural（各组独立精确 ML）
     chi2_cfg = 0.0
+    optimization_diagnostics: List[Dict] = []
     cfg_lams, cfg_phis, cfg_thetas, cfg_sigmas = [], [], [], []
     for g in range(G):
-        c_g, l_g, p_g, t_g, sig_g = _fit_single_group_ml(Ss[g], ns[g], free_positions, fixed_mask)
+        c_g, l_g, p_g, t_g, sig_g = _fit_single_group_ml(
+            Ss[g],
+            ns[g],
+            free_positions,
+            fixed_mask,
+            diagnostics=optimization_diagnostics,
+            stage=f"configural:{g + 1}",
+        )
         chi2_cfg += c_g
         cfg_lams.append(l_g)
         cfg_phis.append(p_g)
         cfg_thetas.append(t_g)
         cfg_sigmas.append(sig_g)
 
-    cfi_cfg, tli_cfg, rmsea_cfg = _compute_mg_fit_indices(chi2_cfg, df_cfg, chi2_null, df_null, n_total, G)
-    srmr_cfg = float(sum(ns[g] * _bentler_srmr_group(Ss[g], cfg_sigmas[g]) for g in range(G)) / n_total)
+    cfi_cfg, tli_cfg, rmsea_cfg = _compute_mg_fit_indices(
+        chi2_cfg, df_cfg, chi2_null, df_null, n_total, G
+    )
+    srmr_cfg = float(
+        sum(ns[g] * _bentler_srmr_group(Ss[g], cfg_sigmas[g]) for g in range(G))
+        / n_total
+    )
     configural_pass = (cfi_cfg >= 0.90) and (rmsea_cfg <= 0.08)
 
     # M2: Metric（跨组共享载荷 Λ，以 Configural 均值热启动）
     lam_avg = np.mean(np.vstack(cfg_lams), axis=0)
     chi2_metric, lam_m, phis_m, thetas_m, sigmas_m, _ = _fit_joint_ml(
-        Ss, logdets, means, ns, free_positions, fixed_mask,
-        lam_avg, cfg_phis, cfg_thetas, constrain_intercepts=False,
+        Ss,
+        logdets,
+        means,
+        ns,
+        free_positions,
+        fixed_mask,
+        lam_avg,
+        cfg_phis,
+        cfg_thetas,
+        constrain_intercepts=False,
+        diagnostics=optimization_diagnostics,
     )
-    cfi_metric, tli_metric, rmsea_metric = _compute_mg_fit_indices(chi2_metric, df_metric, chi2_null, df_null, n_total, G)
-    srmr_metric = float(sum(ns[g] * _bentler_srmr_group(Ss[g], sigmas_m[g]) for g in range(G)) / n_total)
+    cfi_metric, tli_metric, rmsea_metric = _compute_mg_fit_indices(
+        chi2_metric, df_metric, chi2_null, df_null, n_total, G
+    )
+    srmr_metric = float(
+        sum(ns[g] * _bentler_srmr_group(Ss[g], sigmas_m[g]) for g in range(G)) / n_total
+    )
 
     d_chi2_m2 = max(0.0, chi2_metric - chi2_cfg)
     d_df_m2 = df_metric - df_cfg
@@ -456,17 +571,33 @@ def measurement_invariance(
     d_cfi_metric = round(cfi_metric - cfi_cfg, 4)
     d_rmsea_metric = round(rmsea_metric - rmsea_cfg, 4)
     # Chen (2007) 方向性退化判据：ΔCFI >= -0.010 且 ΔRMSEA <= +0.015 视为测量不变性成立
-    metric_pass = configural_pass and (d_cfi_metric >= -0.010) and (d_rmsea_metric <= 0.015)
+    metric_pass = (
+        configural_pass and (d_cfi_metric >= -0.010) and (d_rmsea_metric <= 0.015)
+    )
 
     # M3: Scalar（跨组共享载荷 Λ 与截距 τ，解析轮廓化 τ 与 α_2..α_G，以 Metric 热启动）
     chi2_scalar, _, _, _, sigmas_s, mus_s = _fit_joint_ml(
-        Ss, logdets, means, ns, free_positions, fixed_mask,
-        lam_m, phis_m, thetas_m, constrain_intercepts=True,
+        Ss,
+        logdets,
+        means,
+        ns,
+        free_positions,
+        fixed_mask,
+        lam_m,
+        phis_m,
+        thetas_m,
+        constrain_intercepts=True,
+        diagnostics=optimization_diagnostics,
     )
-    cfi_scalar, tli_scalar, rmsea_scalar = _compute_mg_fit_indices(chi2_scalar, df_scalar, chi2_null, df_null, n_total, G)
+    cfi_scalar, tli_scalar, rmsea_scalar = _compute_mg_fit_indices(
+        chi2_scalar, df_scalar, chi2_null, df_null, n_total, G
+    )
     srmr_scalar = float(
         sum(
-            ns[g] * _bentler_srmr_group(Ss[g], sigmas_s[g], means[g], mus_s[g] if mus_s else None)
+            ns[g]
+            * _bentler_srmr_group(
+                Ss[g], sigmas_s[g], means[g], mus_s[g] if mus_s else None
+            )
             for g in range(G)
         )
         / n_total
@@ -479,65 +610,75 @@ def measurement_invariance(
     d_rmsea_scalar = round(rmsea_scalar - rmsea_metric, 4)
     scalar_pass = metric_pass and (d_cfi_scalar >= -0.010) and (d_rmsea_scalar <= 0.015)
 
-    comp = pd.DataFrame([
-        {
-            "模型": "M1 形态不变性 (Configural)",
-            "χ²": round(chi2_cfg, 3),
-            "df": int(df_cfg),
-            "CFI": round(cfi_cfg, 3),
-            "TLI": round(tli_cfg, 3),
-            "RMSEA": round(rmsea_cfg, 3),
-            "SRMR": round(srmr_cfg, 3),
-            "Δχ²": "-",
-            "Δdf": "-",
-            "Δp": "-",
-            "ΔCFI": "-",
-            "ΔRMSEA": "-",
-            "判读": "✅ 通过" if configural_pass else "⚠ 未达标",
-        },
-        {
-            "模型": "M2 弱不变性 (Metric)",
-            "χ²": round(chi2_metric, 3),
-            "df": int(df_metric),
-            "CFI": round(cfi_metric, 3),
-            "TLI": round(tli_metric, 3),
-            "RMSEA": round(rmsea_metric, 3),
-            "SRMR": round(srmr_metric, 3),
-            "Δχ²": round(d_chi2_m2, 3),
-            "Δdf": int(d_df_m2),
-            "Δp": round(d_p_m2, 4),
-            "ΔCFI": f"{d_cfi_metric:+.3f}",
-            "ΔRMSEA": f"{d_rmsea_metric:+.3f}",
-            "判读": "✅ 通过" if metric_pass else "⚠ 未通过",
-        },
-        {
-            "模型": "M3 强不变性 (Scalar)",
-            "χ²": round(chi2_scalar, 3),
-            "df": int(df_scalar),
-            "CFI": round(cfi_scalar, 3),
-            "TLI": round(tli_scalar, 3),
-            "RMSEA": round(rmsea_scalar, 3),
-            "SRMR": round(srmr_scalar, 3),
-            "Δχ²": round(d_chi2_m3, 3),
-            "Δdf": int(d_df_m3),
-            "Δp": round(d_p_m3, 4),
-            "ΔCFI": f"{d_cfi_scalar:+.3f}",
-            "ΔRMSEA": f"{d_rmsea_scalar:+.3f}",
-            "判读": "✅ 通过" if scalar_pass else "⚠ 未通过",
-        },
-    ])
+    comp = pd.DataFrame(
+        [
+            {
+                "模型": "M1 形态不变性 (Configural)",
+                "χ²": round(chi2_cfg, 3),
+                "df": int(df_cfg),
+                "CFI": round(cfi_cfg, 3),
+                "TLI": round(tli_cfg, 3),
+                "RMSEA": round(rmsea_cfg, 3),
+                "SRMR": round(srmr_cfg, 3),
+                "Δχ²": "-",
+                "Δdf": "-",
+                "Δp": "-",
+                "ΔCFI": "-",
+                "ΔRMSEA": "-",
+                "判读": "✅ 通过" if configural_pass else "⚠ 未达标",
+            },
+            {
+                "模型": "M2 弱不变性 (Metric)",
+                "χ²": round(chi2_metric, 3),
+                "df": int(df_metric),
+                "CFI": round(cfi_metric, 3),
+                "TLI": round(tli_metric, 3),
+                "RMSEA": round(rmsea_metric, 3),
+                "SRMR": round(srmr_metric, 3),
+                "Δχ²": round(d_chi2_m2, 3),
+                "Δdf": int(d_df_m2),
+                "Δp": round(d_p_m2, 4),
+                "ΔCFI": f"{d_cfi_metric:+.3f}",
+                "ΔRMSEA": f"{d_rmsea_metric:+.3f}",
+                "判读": "✅ 通过" if metric_pass else "⚠ 未通过",
+            },
+            {
+                "模型": "M3 强不变性 (Scalar)",
+                "χ²": round(chi2_scalar, 3),
+                "df": int(df_scalar),
+                "CFI": round(cfi_scalar, 3),
+                "TLI": round(tli_scalar, 3),
+                "RMSEA": round(rmsea_scalar, 3),
+                "SRMR": round(srmr_scalar, 3),
+                "Δχ²": round(d_chi2_m3, 3),
+                "Δdf": int(d_df_m3),
+                "Δp": round(d_p_m3, 4),
+                "ΔCFI": f"{d_cfi_scalar:+.3f}",
+                "ΔRMSEA": f"{d_rmsea_scalar:+.3f}",
+                "判读": "✅ 通过" if scalar_pass else "⚠ 未通过",
+            },
+        ]
+    )
 
     highest = (
         "强不变性 (Scalar)"
         if scalar_pass
-        else ("弱不变性 (Metric)" if metric_pass else ("形态不变性 (Configural)" if configural_pass else "未通过"))
+        else (
+            "弱不变性 (Metric)"
+            if metric_pass
+            else ("形态不变性 (Configural)" if configural_pass else "未通过")
+        )
     )
     apa_text = (
         f"跨「{group_col}」（{G} 组，N = {n_total}）多组 CFA 测量不变性检验（精确 ML 联合估计）达到「{highest}」水平"
         f"（M1→M2: Δχ²({d_df_m2}) = {d_chi2_m2:.3f}, Δp = {d_p_m2:.4f}, ΔCFI = {d_cfi_metric:+.3f}, ΔRMSEA = {d_rmsea_metric:+.3f}；"
         f"M2→M3: Δχ²({d_df_m3}) = {d_chi2_m3:.3f}, Δp = {d_p_m3:.4f}, ΔCFI = {d_cfi_scalar:+.3f}, ΔRMSEA = {d_rmsea_scalar:+.3f}；"
         "按 Chen, 2007 准则 |ΔCFI| ≤ .010 且 |ΔRMSEA| ≤ .015）。"
-        + ("满足跨组潜变量均值比较前提。" if scalar_pass else "建议谨慎进行跨组均值直接比较。")
+        + (
+            "满足跨组潜变量均值比较前提。"
+            if scalar_pass
+            else "建议谨慎进行跨组均值直接比较。"
+        )
     )
 
     return InvarianceResult(
@@ -551,4 +692,6 @@ def measurement_invariance(
         highest_level=highest,
         apa_text_zh=apa_text,
         warnings=warns,
+        converged=True,
+        optimization_diagnostics=optimization_diagnostics,
     )

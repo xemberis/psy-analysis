@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from src.utils.project_health import (
@@ -20,6 +21,39 @@ from src.ui.state_keys import (
     PAPER_BUNDLE_KEY,
     PAPER_DIFF_SELECTION_KEY,
 )
+
+
+def analysis_privacy_text(output: Any) -> str:
+    """Build a scan-only view without converting arbitrary text or changing saved results."""
+    if not isinstance(output, dict) or output.get("data_quality") is None:
+        return str(output)
+    from src.analysis.data_quality import DataQualityReport
+
+    quality = output["data_quality"]
+    if isinstance(quality, DataQualityReport):
+        checks = quality.normality_checks
+    elif isinstance(quality, dict):
+        checks = quality.get("normality_checks")
+    else:
+        return str(output)
+    if not isinstance(checks, dict):
+        return str(output)
+
+    # A probability can have 18 consecutive decimal digits. Only format typed
+    # values in this known field. Keep labels, messages and all strings intact.
+    view = checks.copy()
+    for name, record in checks.items():
+        if not isinstance(record, dict):
+            continue
+        p = record.get("p_value")
+        if type(p) is float and 0.0 <= p <= 1.0:
+            view[name] = {**record, "p_value": f"{p:.8e}"}
+    scanned = (
+        replace(quality, normality_checks=view)
+        if isinstance(quality, DataQualityReport)
+        else {**quality, "normality_checks": view}
+    )
+    return str({**output, "data_quality": scanned})
 
 
 def collect_project_state(session_state: dict) -> dict:
@@ -90,7 +124,9 @@ def run_export_gate(session_state: dict) -> tuple[bool, list[str], list[ProjectH
     for key in ("analysis_output", PAPER_BUNDLE_KEY, "research_deliverable_bundle"):
         value = session_state.get(key)
         if value is not None:
-            export_text_parts.append(str(value))
+            export_text_parts.append(
+                analysis_privacy_text(value) if key == "analysis_output" else str(value)
+            )
     if export_text_parts:
         privacy = export_pre_check("\n".join(export_text_parts), source="正式交付物")
         if not privacy["safe"]:

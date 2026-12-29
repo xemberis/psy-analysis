@@ -7,11 +7,10 @@
 - to_markdown() 可用
 """
 
-import pytest
 from dataclasses import dataclass
 from typing import Optional
 
-from src.analysis.result_card import AnalysisResultCard, build_card_from_output
+from src.analysis.result_card import build_card_from_output
 
 
 # ---------------------------------------------------------------------------
@@ -100,6 +99,17 @@ class TestResultCardRunnerContract:
         assert card.method_id == "descriptive"
         assert card.apa_text
         assert card.to_markdown()
+
+    def test_descriptive_uses_real_valid_row_counts(self):
+        import pandas as pd
+        from src.analysis.descriptive import descriptive_stats
+
+        df = pd.DataFrame({"x": [1, 2, 3, 4, 5, 6], "y": [1, 2, None, 4, 5, None]})
+        for columns, expected in [(["x"], "1个变量进行了描述统计分析（N=6）"),
+                                  (["x", "y"], "2个变量进行了描述统计分析（各变量有效 N=4–6）")]:
+            result = descriptive_stats(df, columns)
+            card = build_card_from_output({"test_type": "descriptive", "descriptive": result})
+            assert expected in card.apa_text
 
     def test_independent_ttest(self):
         output = {

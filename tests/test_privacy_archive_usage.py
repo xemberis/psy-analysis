@@ -42,6 +42,34 @@ def test_dataframe_scan_can_limit_itself_to_column_names():
     assert {finding.pattern_type for finding in full} >= {"column_name", "email", "phone"}
 
 
+def test_scan_does_not_miss_a_late_row_or_duplicate_header():
+    df = pd.DataFrame([["正常", "正常"]] * 120 + [["正常", "student@example.com"]],
+                      columns=["备注", "备注"])
+    assert not privacy_ethics.scan_dataframe_for_sensitive(df, column_names_only=True)
+    findings = privacy_ethics.scan_dataframe_for_sensitive(df)
+    assert [item.pattern_type for item in findings] == ["email"]
+
+
+@pytest.mark.parametrize("raw, kind, secret", [
+    ("联系student@example.com请保密", "email", "student@example.com"),
+    ('{"password": "synthetic token", "method": "anova"}', "password", "synthetic token"),
+    ("密码：仅供回归测试", "password", "仅供回归测试"),
+])
+def test_embedded_private_fields_are_blocked_and_redacted(raw, kind, secret):
+    assert not privacy_ethics.export_pre_check(raw)["safe"]
+    clean, counts = privacy_ethics.redact_sensitive_text(raw)
+    assert counts == {kind: 1} and secret not in clean
+    if "anova" in raw:
+        assert "anova" in clean
+
+
+def test_qq_plot_keys_are_not_accounts_but_messenger_values_stay_blocked():
+    chart = json.dumps({"qq_show_test": False, "qq_col": "score", "qq_normality_test": True})
+    assert privacy_ethics.export_pre_check(chart)["safe"]
+    for raw in ("QQ123456789", "QQ：123456789", "QQ号liulab_2023", '{"qq": "liulab_2023"}'):
+        assert not privacy_ethics.export_pre_check(raw)["safe"]
+
+
 def test_export_pre_check_distinguishes_medium_from_high_severity():
     """pd01 / 20260922-1830 后口径：档位仍分 medium／high，但 email 这类 medium **也纳入拦截**。
 

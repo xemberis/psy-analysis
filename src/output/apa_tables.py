@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 from src.analysis.group_sample import group_p_text, group_number, group_interval
+from src.output.mediation_summary import interval_info
 
 
 @dataclass
@@ -91,44 +92,59 @@ def descriptive_stats_table(
 
 
 def correlation_matrix_table(
-    df: pd.DataFrame,
+    df: Optional[pd.DataFrame],
     variables: list[str],
     table_id: str = "corr",
+    *,
+    result=None,
+    method: str = "pearson_corr",
 ) -> APATable:
-    """生成相关矩阵表（下三角 + 对角线描述统计）。"""
-    numeric_df = df[variables].apply(pd.to_numeric, errors="coerce").dropna()
-    corr = numeric_df.corr()
-    n = len(numeric_df)
+    """复用分析的逐对样本和校正标记，避免把秩相关或偏相关重算为 Pearson。"""
+    from src.analysis.correlation import correlation_matrix, partial_correlation, point_biserial_corr
+    from src.analysis.group_sample import finite_measurement
 
-    from scipy import stats as sp_stats
-
-    rows = []
+    summary = None
+    if result is None:
+        if df is None:
+            raise ValueError("相关表需要分析结果或原始数据。")
+        if method == "point_biserial":
+            result = point_biserial_corr(df, *variables)
+        else:
+            summary = df[variables].apply(finite_measurement).dropna()
+            if method in ("partial_corr", "partial_correlation"):
+                result = partial_correlation(summary, variables)
+            else:
+                kind = "spearman" if method in ("spearman_corr", "spearman_correlation") else "pearson"
+                result = correlation_matrix(summary, variables, kind)
+    variables = list(result.corr_matrix.columns)
+    rows, counts = [], set()
     for i, var in enumerate(variables):
         row = {"变量": f"{i+1}. {var}"}
-        for j, other in enumerate(variables):
+        for j in range(len(variables)):
             if j < i:
-                r_val = corr.loc[var, other]
-                _, p_val = sp_stats.pearsonr(numeric_df[var], numeric_df[other])
-                star = "***" if p_val < 0.001 else "**" if p_val < 0.01 else "*" if p_val < 0.05 else ""
-                row[str(j + 1)] = f"{r_val:.2f}{star}"
-            elif j == i:
-                row[str(j + 1)] = "—"
+                value = result.corr_matrix.iat[i, j]
+                counts.add(int(result.n_matrix.iat[i, j]))
+                cell = f"{value:.2f}{result.sig_mask.iat[i,j]}" if np.isfinite(value) else "—"
             else:
-                row[str(j + 1)] = ""
-        row["M"] = _fmt_num(numeric_df[var].mean())
-        row["SD"] = _fmt_num(numeric_df[var].std())
+                cell = "—" if j == i else ""
+            row[str(j+1)] = cell
+        if summary is not None:
+            row["M"] = _fmt_num(summary[var].mean())
+            row["SD"] = _fmt_num(summary[var].std())
         rows.append(row)
-
-    columns = ["变量"] + [str(k + 1) for k in range(len(variables))] + ["M", "SD"]
-
-    return APATable(
-        table_id=table_id,
-        method_id="correlation",
-        title="Correlations Among Study Variables",
-        note=f"N = {n}. *p < .05. **p < .01. ***p < .001.",
-        columns=columns,
-        rows=rows,
-    )
+    columns = ["变量"] + [str(k + 1) for k in range(len(variables))]
+    if summary is not None:
+        columns.extend(["M", "SD"])
+    n_text = "–".join(str(v) for v in sorted({min(counts),max(counts)})) if counts else "—"
+    basis = "Holm-adjusted" if result.uses_holm else "unadjusted"
+    note = f"N = {n_text}. Stars use {basis} p values. *p < .05. **p < .01. ***p < .001."
+    if result.test_type.startswith("partial_"):
+        note += " Each pair controls for all other listed variables."
+    if result.coding_label:
+        note += " " + result.coding_label
+    return APATable(table_id=table_id, method_id="correlation",
+                    title=result.method_label("en") + " matrix", note=note,
+                    columns=columns, rows=rows)
 
 
 def ttest_result_table(
@@ -184,10 +200,53 @@ def anova_result_table(
     table_id: str = "anova",
 ) -> APATable:
     """从方差分析结果生成 APA 表格。"""
+    if getattr(result, "test_type", "") == "mixed" and getattr(result, "n_subjects", None):
+        rows = []
+        for _, r in result.table.iterrows():
+            row = {"来源": r["来源"], "效应": r["效应"], "df1": f"{r['报告df1']:.8g}",
+                   "df2": f"{r['报告df2']:.8g}", "F": group_number(r["F"]),
+                   "p": group_p_text(r["报告p"], 4).removeprefix("p ").removeprefix("= "),
+                   "ηp²": group_number(r["ηp²"]), "校正": r["校正"]}
+            if result.bootstrap_requested:
+                row[f"{100*result.confidence_level:.10g}% CI"] = r["置信区间"] or "-"
+                row["有效重抽"] = str(r["有效重抽"])
+            rows.append(row)
+        note = f"Type II 平方和，{result.n_subjects} 名被试。"
+        if result.corrected_table is not None:
+            if result.sphericity["passed"] is None:
+                note += "无法检验球形性。"
+            note += f"组内和交互的自由度及 p 已校正（ε = {result.sphericity['eps_gg']:.6g}）。"
+        if result.bootstrap_requested:
+            note += f"按组分层重抽被试 {result.bootstrap_requested} 次，采用百分位法，种子 {result.bootstrap_seed}。"
+        return APATable(table_id=table_id, method_id="mixed", title="Mixed-Design ANOVA Results",
+                        note=note, columns=list(rows[0]), rows=rows)
+    if getattr(result, "test_type", "") == "repeated" and getattr(result, "n_subjects", None):
+        from src.analysis.anova import repeated_inference
+
+        v1, v2, p = repeated_inference(result)
+        effect = result.table.iloc[0]
+        row = {"来源": effect["来源"], "N": str(result.n_subjects), "df1": f"{v1:.8g}",
+               "df2": f"{v2:.8g}", "F": group_number(effect["F"]),
+               "p": group_p_text(p, 4).removeprefix("p ").removeprefix("= "),
+               "ηp²": group_number(effect["η²p"]), "ηG²": group_number(result.effect_size)}
+        note = "ηp² 为偏 eta 平方，ηG² 为广义 eta 平方。"
+        if result.corrected_table is not None:
+            if result.sphericity["passed"] is None:
+                note += "无法检验球形性。"
+            note += f"自由度和 p 经 Greenhouse-Geisser 校正（ε = {result.sphericity['eps_gg']:.5g}）。"
+        if result.effect_size_ci:
+            row[f"ηG² {100*result.confidence_level:.10g}% CI"] = result.effect_size_ci
+        if result.bootstrap_requested:
+            note += (f"按被试整行重抽，采用百分位法，有效 {result.bootstrap_valid}/"
+                     f"{result.bootstrap_requested} 次，随机种子 {result.bootstrap_seed}。")
+        return APATable(table_id=table_id, method_id="repeated", title="Repeated-Measures ANOVA Results",
+                        note=note, columns=list(row), rows=[row])
     rows = []
 
     table = result.table
     one_way = getattr(result, "test_type", "") == "one_way"
+    two_way = getattr(result, "test_type", "") == "two_way"
+    ci_column = f"{100*getattr(result, 'confidence_level', .95):.10g}% CI"
     welch = getattr(result, "is_welch", False)
     if table is not None:
         source_col = "来源" if "来源" in table.columns else table.columns[0]
@@ -198,17 +257,19 @@ def anova_result_table(
                     val = row[col]
                     if val == "-" or val == "" or (isinstance(val, float) and np.isnan(val)):
                         apa_row[col] = "-"
-                    elif one_way and col in ("SS", "MS"):
+                    elif (one_way or two_way) and col in ("SS", "MS"):
                         apa_row[col] = group_number(float(val))
                     elif col == "p":
-                        apa_row[col] = _group_p(float(val)) if one_way else _fmt_p(float(val))
+                        apa_row[col] = _group_p(float(val)) if one_way or two_way else _fmt_p(float(val))
                     elif col in ("df", "df1", "df2"):
                         apa_row[col] = f"{float(val):g}" if welch else str(int(float(val)))
                     else:
                         apa_row[col] = _fmt_num(float(val), 3)
+            if two_way and "置信区间" in row.index:
+                apa_row[ci_column] = row["置信区间"] or "-"
             rows.append(apa_row)
 
-    columns = [c for c in ["来源", "SS", "df", "df1", "df2", "MS", "F", "p", "ηp²", "η²"]
+    columns = [c for c in ["来源", "SS", "df", "df1", "df2", "MS", "F", "p", "ηp²", "η²", ci_column]
                if any(c in r for r in rows)]
 
     test_type = result.test_type if hasattr(result, "test_type") else "anova"
@@ -224,6 +285,7 @@ def anova_result_table(
         method_id=test_type,
         title=("Welch " if welch else "") + title_map.get(test_type, "ANOVA Results"),
         note=(f"η² = {result.effect_size:.4f}." if one_way else
+              "Type III sums of squares. ηp² = partial eta-squared. CI from noncentral F." if two_way else
               "ηp² = partial eta-squared. Interpretation: small (.01), medium (.06), large (.14)."),
         columns=columns,
         rows=rows,
@@ -284,14 +346,35 @@ def reliability_table(
 ) -> APATable:
     """从信度结果生成 APA 表格。"""
     is_alpha = result.test_type == "cronbach_alpha"
-    omega_no_ci = result.test_type in ("mcdonald_omega", "mcdonalds_omega") and (
-        result.ci_lower is None or result.ci_upper is None or not result.ci_lower < result.ci_upper
-    )
-    fmt = group_number if is_alpha else _fmt_num
+    label = f"{getattr(result, 'confidence_label', '95%')} CI"
+    estimable = getattr(result, "is_estimable", True)
+    has_ci = estimable and getattr(result, "has_interval", None)
+    if has_ci is None:
+        has_ci = result.ci_lower is not None and result.ci_upper is not None and result.ci_lower < result.ci_upper
+    fmt = group_number
+    if result.test_type in ("test_retest", "split_half", "cronbach_alpha", "mcdonald_omega"):
+        from src.analysis.reliability import retest_text
+
+        fmt = retest_text
+    method_label = getattr(result, "metric_label", result.test_type.replace("_", " ").title())
+    if is_alpha:
+        note = f"{label} 采用 Feldt 法。删除题项后的 α 使用同一批完整作答，- 表示无法估计。"
+    elif has_ci:
+        method = getattr(result, "ci_method", "").strip() or "bootstrap"
+        note = f"{label} 采用 {method}。"
+    else:
+        note = "未估计置信区间。"
+    if getattr(result, "agreement_design", ""):
+        note += f" {result.agreement_design}。"
+        if result.kappa_weights and result.category_order:
+            note += "类别顺序按 " + " → ".join(map(str, result.category_order)) + "。"
+    if getattr(result, "bootstrap_requested", 0):
+        note += f"有效重抽 {result.bootstrap_valid}/{result.bootstrap_requested} 次，随机种子 {result.bootstrap_seed}。"
     rows = [{
-        "指标": "Cronbach's α" if is_alpha else result.test_type.replace("_", " ").title(),
-        "值": fmt(result.alpha if hasattr(result, "alpha") else result.omega_value, 3),
-        "95% CI": "-" if omega_no_ci else f"[{fmt(result.ci_lower, 3)}, {fmt(result.ci_upper, 3)}]",
+        "指标": method_label,
+        "值": fmt(result.estimate if result.test_type in ("test_retest", "split_half", "cronbach_alpha", "mcdonald_omega") else
+                 result.alpha if hasattr(result, "alpha") else result.omega_value, 3) if estimable else "-",
+        label: "-" if not has_ci else f"[{fmt(result.ci_lower, 3)}, {fmt(result.ci_upper, 3)}]",
         "题目数": str(result.n_items),
         "样本量": str(result.n_cases),
     }]
@@ -301,18 +384,26 @@ def reliability_table(
             rows.append({
                 "指标": f"  删除 {item_row.get('题目', item_row.iloc[0])}",
                 "值": fmt(item_row.get("删除后α", item_row.get("alpha_if_deleted", None if is_alpha else 0)), 3),
-                "95% CI": "",
+                label: "",
                 "题目数": "",
                 "样本量": "",
             })
 
+    columns = ["指标", "值", label, "题目数", "样本量"]
+    if result.test_type in ("cohens_kappa", "fleiss_kappa", "icc"):
+        columns[3] = "评分者数"
+        for row in rows:
+            row["评分者数"] = row.pop("题目数")
+    if result.test_type == "fleiss_kappa":
+        columns.remove(label)
+        for row in rows:
+            row.pop(label, None)
     return APATable(
         table_id=table_id,
         method_id=result.test_type,
         title="Reliability Analysis Results",
-        note=("95% CI 采用 Feldt 法。删除题项后的 α 使用同一批完整作答，- 表示无法估计。"
-              if is_alpha else "未估计置信区间。" if omega_no_ci else "CI = confidence interval (bootstrap)."),
-        columns=["指标", "值", "95% CI", "题目数", "样本量"],
+        note=note,
+        columns=columns,
         rows=rows,
     )
 
@@ -616,34 +707,44 @@ def chi_square_result_table(
     table_id: str = "chi_sq",
 ) -> APATable:
     """从卡方检验结果生成 APA 表格。"""
-    rows = []
-
-    if hasattr(result, "contingency_table") and result.contingency_table is not None:
-        ct = result.contingency_table
-        for idx, row in ct.iterrows():
-            r = {"": str(idx)}
-            for col in ct.columns:
-                r[str(col)] = str(int(row[col])) if pd.notna(row[col]) else "-"
-            rows.append(r)
-
-    stat_row = {
-        "χ²": _fmt_num(result.chi_sq, 2),
-        "df": str(result.df),
-        "p": _fmt_p(result.p_value),
-        result.effect_size_name: _fmt_num(result.effect_size, 3),
+    independence = result.test_type == "independence"
+    stat = {
+        "χ²": _fmt_num(result.chi_sq, 2), "df": str(result.df),
+        "p": _group_p(result.p_value), result.effect_size_name: _fmt_num(result.effect_size, 3),
+        "95% CI": "-",
     }
-    rows.append(stat_row)
-
-    title = "Chi-Square Test of Independence" if result.test_type == "independence" else "Chi-Square Goodness-of-Fit Test"
-
-    return APATable(
-        table_id=table_id,
-        method_id="chi_square",
-        title=title,
-        note=f"{result.effect_size_name} interpretation: small (.1), medium (.3), large (.5).",
-        columns=list(rows[0].keys()) if rows else [],
-        rows=rows,
-    )
+    low = getattr(result, "effect_size_ci_lower", None)
+    high = getattr(result, "effect_size_ci_upper", None)
+    if low is not None and high is not None:
+        stat["95% CI"] = f"[{low:.3f}, {high:.3f}]"
+    ct = getattr(result, "contingency_table", None)
+    rows, labels = [], []
+    if ct is not None:
+        if independence:
+            # Distinguish numeric labels, duplicated display strings and statistic names.
+            labels.append("类别")
+            for name in ct.columns:
+                label = str(name)
+                while label in labels or label in stat:
+                    label = "组 " + label
+                labels.append(label)
+            for key, values in zip(ct.index, ct.itertuples(index=False, name=None)):
+                rows.append(dict(zip(labels, [str(key)] + [str(int(x)) for x in values])))
+        else:
+            labels = list(ct.columns)
+            for values in ct.itertuples(index=False, name=None):
+                rows.append({key: (str(value) if key == "类别" or key == "观测频数"
+                                   else f"{value:.8g}") for key, value in zip(labels, values)})
+    rows.append(stat)
+    columns = labels + list(stat)
+    rows = [{key: row.get(key, "") for key in columns} for row in rows]
+    title = "Chi-Square Test of Independence" if independence else "Chi-Square Goodness-of-Fit Test"
+    note = f"95% CI reports the approximate interval for {result.effect_size_name}."
+    if getattr(result, "yates_corrected", False):
+        note += " Yates' correction applies to the test. V and its interval use uncorrected Pearson χ²."
+    warning = getattr(result, "warning", "")
+    return APATable(table_id=table_id, method_id="chi_square", title=title, note=note,
+                    columns=columns, rows=rows, warnings=[warning] if warning else [])
 
 
 def mediation_result_table(
@@ -652,6 +753,7 @@ def mediation_result_table(
 ) -> List[APATable]:
     """从中介分析结果生成 APA 表格（路径系数表 + Bootstrap CI 表）。"""
     from src.output.mediation_summary import bootstrap_count, interval_table
+    level, method_label = interval_info(result, en=True)
 
     tables = []
 
@@ -700,7 +802,7 @@ def mediation_result_table(
             table_id=f"{table_id}_ci",
             method_id="mediation",
             title="Bootstrap Confidence Intervals for Indirect Effects",
-            note=(count + ". " if count else "") + "Bias-corrected percentile method.",
+            note=(count + ". " if count else "") + f"{method_label} bootstrap {level} confidence intervals.",
             columns=list(intervals.columns),
             rows=ci_rows,
         ))
@@ -714,6 +816,7 @@ def moderation_result_table(
 ) -> List[APATable]:
     """从调节分析结果生成 APA 表格（回归系数表 + 简单斜率表）。"""
     tables = []
+    level = f"{100*getattr(result, 'confidence_level', .95):g}%"
 
     if hasattr(result, "coef_table") and result.coef_table is not None:
         rows = []
@@ -724,7 +827,7 @@ def moderation_result_table(
                 if col == "p" and isinstance(val, float):
                     r[col] = _fmt_p(val)
                 elif isinstance(val, float):
-                    r[col] = _fmt_num(val, 3)
+                    r[col] = group_number(val)
                 else:
                     r[col] = str(val)
             rows.append(r)
@@ -733,7 +836,7 @@ def moderation_result_table(
             table_id=f"{table_id}_coef",
             method_id="moderation",
             title="Moderation Analysis: Regression Coefficients",
-            note="Variables are mean-centered. Interaction term tests moderation effect.",
+            note=f"Mean-centered predictors. {level} confidence intervals in the original units.",
             columns=list(result.coef_table.columns),
             rows=rows,
         ))
@@ -747,7 +850,7 @@ def moderation_result_table(
                 if col == "p" and isinstance(val, float):
                     r[col] = _fmt_p(val)
                 elif isinstance(val, float):
-                    r[col] = _fmt_num(val, 3)
+                    r[col] = group_number(val)
                 else:
                     r[col] = str(val)
             ss_rows.append(r)
@@ -756,7 +859,7 @@ def moderation_result_table(
             table_id=f"{table_id}_slopes",
             method_id="moderation",
             title="Simple Slopes Analysis",
-            note="Simple slopes at -1SD, mean, and +1SD of moderator.",
+            note=f"{level} pointwise confidence intervals at the displayed moderator values.",
             columns=list(result.simple_slopes.columns),
             rows=ss_rows,
         ))
@@ -771,6 +874,16 @@ def logistic_result_table(
     """从 Logistic 回归结果生成 APA 表格（系数 + OR 表）。"""
     tables = []
 
+    from src.analysis.logistic_regression import LogisticResult
+    if isinstance(result, LogisticResult) and result.counts:
+        from src.output.logistic_summary import direction_text
+        return [_df_to_apa_table(
+            result.coef_table, table_id=f"{table_id}_coef", method_id=result.test_type+"_logistic",
+            title="Logistic 回归系数",
+            note=(direction_text(result) + f"区间为 {result.ci_label} Wald 区间。"
+                  f"似然比 χ²({result.model_df}) = {group_number(result.model_chi2)}，"
+                  f"{group_p_text(result.p_value)}。样本内正确率 {result.accuracy:.1%}。" + result.warning),
+        )]
     if hasattr(result, "coef_table") and result.coef_table is not None:
         rows = []
         for _, row in result.coef_table.iterrows():
@@ -804,6 +917,11 @@ def logistic_result_table(
     return tables
 
 
+def _bootstrap_note(result):
+    level, method = interval_info(result, en=True)
+    return f"{method} bootstrap {level} confidence intervals."
+
+
 def generate_tables_from_card(card: dict) -> list[APATable]:
     """根据结果卡的 method 字段自动生成对应的 APA 表格。"""
     from src.analysis.method_ids import resolve_method_id
@@ -824,15 +942,15 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
             )
             tables.append(table)
 
-    elif method in ("pearson_corr", "pearson_correlation", "spearman_corr"):
-        df = card.get("df")
+    elif method in ("pearson_corr", "pearson_correlation", "spearman_corr", "spearman_correlation",
+                    "partial_corr", "partial_correlation", "point_biserial"):
+        result, df = card.get("result"), card.get("df")
         variables = card.get("variables", [])
-        if df is not None and variables:
-            table = correlation_matrix_table(
-                df, variables,
-                table_id=f"tbl_{method}_1",
-            )
-            tables.append(table)
+        if getattr(result, "corr_matrix", None) is not None or (df is not None and variables):
+            tables.append(correlation_matrix_table(
+                df, variables, table_id=f"tbl_{method}_1", method=method,
+                result=result if getattr(result, "corr_matrix", None) is not None else None,
+            ))
 
     elif method in ("independent_ttest", "paired_ttest", "one_sample_ttest"):
         result = card.get("result")
@@ -845,6 +963,11 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
         if result is not None:
             table = nonparametric_result_table(result, table_id=f"tbl_{method}_1")
             tables.append(table)
+            post = getattr(result, "post_hoc", None)
+            if method == "kruskal_wallis" and isinstance(post, pd.DataFrame) and not post.empty:
+                tables.append(_df_to_apa_table(
+                    post, table_id="tbl_dunn_1", method_id=method, title="Dunn pairwise comparisons",
+                    note=f"Use {result.dunn_p_column} for inference."))
 
     elif method in ("chi_square", "chi_square_independence", "chi_square_gof"):
         result = card.get("result")
@@ -852,7 +975,7 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
             table = chi_square_result_table(result, table_id=f"tbl_{method}_1")
             tables.append(table)
 
-    elif method in ("one_way_anova", "welch_anova", "two_way_anova", "repeated_measures_anova", "mixed_anova"):
+    elif method in ("one_way_anova", "welch_anova", "two_way_anova", "repeated_anova", "repeated_measures_anova", "rm_anova", "mixed_anova"):
         result = card.get("result")
         if result is not None:
             table = anova_result_table(result, table_id=f"tbl_{method}_1")
@@ -867,7 +990,7 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
             )
             tables.append(table)
 
-    elif method in ("cronbach_alpha", "mcdonalds_omega"):
+    elif method in ("cronbach_alpha", "mcdonalds_omega", "split_half", "test_retest", "cohens_kappa", "fleiss_kappa"):
         result = card.get("result")
         if result is not None:
             table = reliability_table(
@@ -889,6 +1012,14 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
             tables.append(table)
 
     elif method in ("cfa", "sem"):
+        from src.output.latent_summary import latent_tables
+        if getattr(card.get("result"), "fit_indices", None):
+            for idx, (name, values) in enumerate(latent_tables(card["result"]).items(), 1):
+                tables.append(_df_to_apa_table(
+                    values, table_id=f"tbl_{method}_{idx}", method_id=method, title=name,
+                    note="Bootstrap 区间对应非标准化乘积。" if name == "间接效应" else "",
+                ))
+            return tables
         fit_indices = card.get("fit_indices", {})
         if fit_indices:
             table = model_fit_table(
@@ -911,20 +1042,29 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
         if result is not None:
             tables.extend(moderation_result_table(result, table_id=f"tbl_{method}"))
 
-    elif method in ("logistic_regression", "binary_logistic"):
+    elif method in ("logistic_regression", "binary_logistic", "ordinal_logistic", "multinomial_logistic"):
         result = card.get("result")
         if result is not None:
             tables.extend(logistic_result_table(result, table_id=f"tbl_{method}"))
 
-    elif method == "manova":
+    elif method in ("manova", "mancova"):
         result = card.get("result")
         mv = getattr(result, "multivariate_tests", None) if result is not None else None
         if isinstance(mv, pd.DataFrame) and not mv.empty:
+            adjusted = getattr(result, "test_type", None) == "mancova"
             tables.append(_df_to_apa_table(
                 mv, table_id="tbl_manova_1", method_id="manova",
-                title="Multivariate Analysis of Variance (MANOVA)",
+                title=("Multivariate Analysis of Covariance (MANCOVA)" if adjusted else
+                       "Multivariate Analysis of Variance (MANOVA)"),
                 note="Multivariate tests including Wilks' Lambda, Pillai's Trace, Hotelling-Lawley, and Roy's Greatest Root.",
             ))
+            uni = getattr(result, "univariate_tests", None)
+            if isinstance(uni, pd.DataFrame) and not uni.empty:
+                tables.append(_df_to_apa_table(
+                    uni, table_id="tbl_manova_2", method_id="manova",
+                    title="Univariate ANCOVAs" if adjusted else "Univariate ANOVAs",
+                    note="Exploratory tests on the same sample. The p values are unadjusted.",
+                ))
 
     elif method == "icc":
         result = card.get("result")
@@ -934,18 +1074,21 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
                 val = getattr(result, "alpha", None)
             ci_lo = getattr(result, "ci_lower", None)
             ci_hi = getattr(result, "ci_upper", None)
+            label = f"{getattr(result, 'confidence_label', '95%')} CI"
+            available = getattr(result, "has_interval", ci_lo is not None and ci_hi is not None)
             rows = [{
                 "ICC Type": str(getattr(result, "icc_type", "ICC2") or "ICC2"),
                 "ICC": _fmt_num(val, 3) if val is not None else "-",
-                "95% CI": f"[{_fmt_num(ci_lo, 3)}, {_fmt_num(ci_hi, 3)}]" if (ci_lo is not None and ci_hi is not None) else "-",
+                label: f"[{_fmt_num(ci_lo, 3)}, {_fmt_num(ci_hi, 3)}]" if available else "-",
                 "Raters": str(getattr(result, "n_items", "")),
                 "N": str(getattr(result, "n_cases", "")),
             }]
             tables.append(APATable(
                 table_id="tbl_icc_1", method_id="icc",
                 title="Intraclass Correlation Coefficient (ICC)",
-                note="Interpretation criteria: < .50 poor, .50-.75 moderate, .75-.90 good, >= .90 excellent (Koo & Li, 2016).",
-                columns=["ICC Type", "ICC", "95% CI", "Raters", "N"],
+                note=(getattr(result, "agreement_design", "") + "。按所选设计解释 ICC 和区间，须考虑抽样不确定性。"
+                      if getattr(result, "agreement_design", "") else "ICC = intraclass correlation coefficient."),
+                columns=["ICC Type", "ICC", label, "Raters", "N"],
                 rows=rows,
             ))
 
@@ -960,28 +1103,36 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
             ))
 
     elif method == "common_method_bias":
+        from src.analysis.cmv import display_comparison, harman_pct
         result = card.get("result")
-        if result is not None:
+        if isinstance(result, dict):
+            from types import SimpleNamespace
+            result = SimpleNamespace(**{k: result.get(k) for k in (
+                "harman_first_factor_pct", "harman_pass", "harman_first_eigenvalue",
+                "harman_n_factors_gt1", "ulmc_comparison")})
+        if (getattr(result, "harman_first_factor_pct", None) is not None
+                and getattr(result, "harman_pass", None) is not None):
+            count = getattr(result, "harman_n_factors_gt1", None)
             rows = [{
                 "Test": "Harman Single-Factor",
-                "First Eigenvalue": _fmt_num(getattr(result, "harman_first_eigenvalue", 0.0), 3),
-                "Variance Explained (%)": _fmt_num(getattr(result, "harman_first_factor_pct", 0.0), 2),
-                "Factors > 1": str(getattr(result, "harman_n_factors_gt1", 0)),
-                "Status": "Pass (< 40%)" if getattr(result, "harman_pass", True) else "Warning (>= 40%)",
+                "First Eigenvalue": _fmt_num(getattr(result, "harman_first_eigenvalue", None), 3),
+                "Variance Explained (%)": harman_pct(result.harman_first_factor_pct),
+                "Factors > 1": str(count) if count is not None else "—",
+                "Status": "Below 40%" if result.harman_pass else "At or above 40%",
             }]
             tables.append(APATable(
                 table_id="tbl_cmv_harman", method_id="common_method_bias",
                 title="Common Method Bias Test (Harman Single-Factor)",
-                note="Harman single-factor threshold: < 40% variance explained by the first unrotated factor.",
+                note="The 40% reference for the first unrotated principal component is a screening aid only.",
                 columns=list(rows[0].keys()),
                 rows=rows,
             ))
             ulmc = getattr(result, "ulmc_comparison", None)
             if isinstance(ulmc, pd.DataFrame) and not ulmc.empty:
                 tables.append(_df_to_apa_table(
-                    ulmc, table_id="tbl_cmv_ulmc", method_id="common_method_bias",
+                    display_comparison(ulmc), table_id="tbl_cmv_ulmc", method_id="common_method_bias",
                     title="ULMC Model Fit Comparison",
-                    note="Criteria: |ΔCFI| < .010 and |ΔRMSEA| < .015 indicate no severe common method bias.",
+                    note="Use |ΔCFI| < .010 and |ΔRMSEA| < .015 as guides. Consider direction and study design.",
                 ))
 
     elif method == "serial_mediation":
@@ -997,14 +1148,15 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
                     tables.append(_df_to_apa_table(
                         df_part, table_id=f"tbl_serial_mediation_{suffix}",
                         method_id="serial_mediation", title=title,
-                        note="Bias-corrected bootstrap 95% confidence intervals.",
+                        note=_bootstrap_note(result) if suffix != "paths" else "",
                     ))
 
     elif method == "moderated_mediation":
         result = card.get("result")
         if result is not None:
             for suffix, attr, title in (
-                ("imm", "imm_table", "Index of Moderated Mediation (IMM)"),
+                ("imm", "imm_table", "Conditional Indirect Effect Difference"
+                 if "差" in str(getattr(result, "effect_size_name", "")) else "Index of Moderated Mediation (IMM)"),
                 ("cond", "conditional_indirect", "Conditional Indirect Effects Across Moderator Levels"),
                 ("paths", "coef_table", "Moderated Mediation Path Coefficients"),
             ):
@@ -1013,7 +1165,7 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
                     tables.append(_df_to_apa_table(
                         df_part, table_id=f"tbl_moderated_mediation_{suffix}",
                         method_id="moderated_mediation", title=title,
-                        note="Bias-corrected bootstrap 95% confidence intervals.",
+                        note=_bootstrap_note(result) if suffix != "paths" else "",
                     ))
 
     elif method == "measurement_invariance":
@@ -1030,25 +1182,28 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
     elif method == "meta_analysis":
         result = card.get("result")
         if result is not None:
+            if hasattr(result, "full_precision"):
+                result = result.full_precision()
+            ci_label = getattr(result, "ci_label", "95% CI")
             rows = []
             for i in range(result.k):
                 rows.append({
                     "Study": str(result.study_labels[i]),
-                    "Effect": _fmt_num(result.study_effects[i], 3),
-                    "95% CI": f"[{_fmt_num(result.study_cis[i][0], 3)}, {_fmt_num(result.study_cis[i][1], 3)}]",
+                    "Effect": group_number(result.study_effects[i]),
+                    ci_label: group_interval(*result.study_cis[i]),
                     "Weight (%)": _fmt_num(result.study_weights[i], 1),
                 })
             rows.append({
                 "Study": f"Pooled ({result.model.upper()})",
-                "Effect": _fmt_num(result.pooled_effect, 3),
-                "95% CI": f"[{_fmt_num(result.ci_lower, 3)}, {_fmt_num(result.ci_upper, 3)}]",
+                "Effect": group_number(result.pooled_effect),
+                ci_label: group_interval(result.ci_lower, result.ci_upper),
                 "Weight (%)": "100.0",
             })
             tables.append(APATable(
                 table_id="tbl_meta_analysis_1", method_id="meta_analysis",
                 title="Meta-Analysis Summary Table",
-                note=f"Q({result.q_df}) = {result.q_statistic:.3f}, p = {result.q_p_value:.4f}, I² = {result.i_squared:.1f}%, τ² = {result.tau_squared:.4f}.",
-                columns=["Study", "Effect", "95% CI", "Weight (%)"],
+                note=f"Q({result.q_df}) = {result.q_statistic:.3f}, {group_p_text(result.q_p_value)}, I² = {result.i_squared:.1f}%, τ² = {group_number(result.tau_squared, 4)}.",
+                columns=["Study", "Effect", ci_label, "Weight (%)"],
                 rows=rows,
             ))
 
@@ -1058,12 +1213,21 @@ def generate_tables_from_card(card: dict) -> list[APATable]:
             fit = getattr(result, "fit_indices", None) or {}
             if fit:
                 tables.append(model_fit_table(fit, model_name=getattr(result, "subtype", method.upper()), table_id=f"tbl_{method}_fit"))
+            level = f"{100*getattr(result, 'confidence_level', .95):g}%"
+            growth = getattr(result, "growth_params", None)
+            if isinstance(growth, pd.DataFrame) and not growth.empty:
+                tables.append(_df_to_apa_table(
+                    growth, table_id="tbl_lgcm_growth", method_id="lgcm",
+                    title="Latent Growth Parameters",
+                    note=f"{level} normal intervals for the means at centered predictors. "
+                         "The intercept refers to time zero. Variance estimates are not tested here.",
+                ))
             pt = getattr(result, "path_table", None)
             if isinstance(pt, pd.DataFrame) and not pt.empty:
                 tables.append(_df_to_apa_table(
                     pt, table_id=f"tbl_{method}_paths", method_id=method,
                     title=f"{getattr(result, 'subtype', method.upper())} Parameter Estimates",
-                    note="Maximum likelihood estimates.",
+                    note=f"Maximum likelihood estimates and {level} normal confidence intervals for structural paths.",
                 ))
 
     return tables
@@ -1083,7 +1247,19 @@ def _df_to_apa_table(
         item = {}
         for c in df.columns:
             v = r[c]
-            if isinstance(v, float):
+            if method_id == "manova" and pd.isna(v):
+                item[str(c)] = "—"
+                continue
+            if method_id == "kruskal_wallis" and str(c).startswith("p ("):
+                item[str(c)] = _group_p(float(v))
+                continue
+            if method_id in ("lgcm","clpm","sem","cfa","binary_logistic","ordinal_logistic","multinomial_logistic") and pd.isna(v):
+                item[str(c)] = "—"
+            elif method_id in ("lgcm","clpm","sem","cfa","binary_logistic","ordinal_logistic","multinomial_logistic") and isinstance(v,float):
+                item[str(c)] = _fmt_p(v) if c=="p" else group_number(v)
+            elif c in ("CI下限", "CI上限") and method_id in ("serial_mediation","moderated_mediation"):
+                item[str(c)] = group_number(v)
+            elif isinstance(v, float):
                 item[str(c)] = _fmt_p(v) if str(c).lower() in ("p", "p值", "Δp") else _fmt_num(v, 3)
             else:
                 item[str(c)] = str(v)

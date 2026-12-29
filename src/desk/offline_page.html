@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'"><title>__TITLE_TEXT__</title>
+<style>
+:root{font:16px/1.7 "Segoe UI","Microsoft YaHei",sans-serif;color:#173b38;background:#f1f6f4}*{box-sizing:border-box}body{margin:0}main{max-width:760px;margin:48px auto;padding:32px;background:#fff;border:1px solid #d9e4df;border-radius:20px}h1{font-size:27px;line-height:1.4;margin:10px 0}h2{font-size:21px}small,.muted{color:#5b746e}p{white-space:pre-wrap}button{font:inherit;border:1px solid #b6ccc4;background:#fff;color:#173b38;border-radius:8px;padding:10px 18px;cursor:pointer}button.primary{background:#126e5c;color:white;border-color:#126e5c}.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}button:focus-visible,input:focus-visible{outline:3px solid #d59238;outline-offset:3px}.question{border-top:1px solid #dde6e2;padding:21px 0}fieldset{padding:0;border:0;margin:0}legend{font-weight:600;margin-bottom:12px}.choices{display:flex;gap:10px;flex-wrap:wrap}.choice{display:flex;align-items:center;gap:6px;background:#f1f6f4;padding:10px;border-radius:7px;cursor:pointer}.choice input{accent-color:#126e5c}.stimulus{font-size:56px;text-align:center;min-height:200px;display:grid;place-items:center;white-space:pre-wrap}.status{background:#eef5f2;padding:12px 16px;border-radius:8px;margin:16px 0}.error{color:#ac3c21}[hidden]{display:none!important}footer{margin-top:24px;border-top:1px solid #dde6e2;padding-top:18px}progress{width:100%;accent-color:#126e5c}#task:focus{outline:none}@media(max-width:600px){main{margin:12px;padding:20px}.stimulus{font-size:40px}}@media(prefers-reduced-motion:no-preference){button{transition:background .15s}}
+</style></head><body><main>
+<small>本地研究任务 · 答案保存在此设备</small><h1 id="title"></h1><p id="instructions"></p>
+<section id="intro"><div class="status">请勿填写姓名、电话等身份资料。系统随机生成匿名编号。完成后请下载结果文件，交给研究者。关闭页面前也可保存中断记录。</div><div id="group-panel" hidden class="status"><label>研究组别 <select id="group-select"></select></label><p id="group-help" class="muted"></p></div><div id="resume" hidden class="status">发现此任务尚未提交的本地记录，可继续作答。<button type="button" id="forget">清除草稿并重新开始</button></div><p><label><input type="checkbox" id="consent"> 我已阅读研究者提供的说明，同意参加本次任务。</label></p><button class="primary" id="start" type="button">开始任务</button></section>
+<section id="task" hidden tabindex="-1"><div class="row"><strong id="phase"></strong><span id="counter" class="muted"></span></div><progress id="progress" max="1" value="0" aria-label="完成进度"></progress><form id="survey" hidden></form><div id="experiment" hidden><div id="stimulus" class="stimulus" aria-live="polite"></div><div class="row"><button type="button" id="left">F</button><span>按键盘 F 或 J，或点击按钮作答</span><button type="button" id="right">J</button></div><p class="muted">计时从画面显示后开始。浏览器和设备可能影响计时，研究者需根据实验要求校验。</p></div><footer class="row"><button type="button" id="pause">保存中断记录</button><button type="button" class="primary" id="submit" hidden>完成并下载结果</button></footer></section>
+<section id="finished" hidden><h2 id="finish-title">任务完成</h2><p id="finish-text">请将刚下载的 JSON 结果文件交给研究者。文件包含匿名编号和本次记录。</p><button type="button" id="again" class="primary">再次下载本次结果</button><p><button type="button" id="clear">确认已保存，清除此设备的本次记录</button></p></section>
+<p id="message" class="error" role="alert"></p><p id="storage-warning" hidden class="error">此浏览器不能保留本地草稿。请在关闭页面前下载中断记录。</p>
+</main><script id="study-config" type="application/json">__CONFIG_JSON__</script><script>
+(()=>{'use strict';
+const config=JSON.parse(document.getElementById('study-config').textContent),design=config.design;
+const assignment=design.assignment||{mode:'within',groups:[]};
+const by=id=>document.getElementById(id),uid=()=>crypto.randomUUID?crypto.randomUUID():Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
+const storageKey='psy-local-v1:'+config.project_id+':'+config.study_id+':'+design.version;
+let state=null,active=false,timer=null,startAt=0,wallAt=0,current=-1,ended=false,lastReceipt=null;
+const fresh=()=>({participant_id:uid(),receipt_id:uid(),record_revision:0,answers:{},trials:[],assigned_group:null,assignment_draw:null,elapsed:0,started_at:new Date().toISOString(),finished:false});
+function read(){try{const s=JSON.parse(localStorage.getItem(storageKey)||'null');if(s&&typeof s.receipt_id==='string'&&s.answers&&Array.isArray(s.trials)&&s.trials.length<=1000&&typeof s.elapsed==='number'&&s.elapsed>=0)state=s}catch(e){by('storage-warning').hidden=false}}
+read();
+function persist(){try{localStorage.setItem(storageKey,JSON.stringify(state));return true}catch(e){by('storage-warning').hidden=false;return false}}
+function elapsed(){return state.elapsed+(active?Math.max(0,Date.now()-wallAt):0)}
+function commitClock(){if(active){state.elapsed=elapsed();wallAt=Date.now()}}
+function message(t){by('message').textContent=t}
+function receipt(status){commitClock();state.record_revision=(state.record_revision||0)+1;return {schema:'psy-local-v1',project_id:config.project_id,study_id:config.study_id,design_id:design.id,design_version:design.version,participant_id:state.participant_id,receipt_id:state.receipt_id,record_revision:state.record_revision,status,assigned_group:state.assigned_group,assignment_method:assignment.mode,assignment_draw:assignment.mode==='random'?state.assignment_draw:null,assignment_algorithm:assignment.mode==='random'?'uint32-rejection-v1':null,started_at:state.started_at,exported_at:new Date().toISOString(),duration_ms:Math.round(state.elapsed),answers:state.answers,trials:state.trials}}
+function download(value){const blob=new Blob([JSON.stringify(value,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='research_'+state.participant_id.slice(0,8)+'_'+state.receipt_id.slice(0,8)+'.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000)}
+function finish(status){clearTimeout(timer);ended=true;lastReceipt=receipt(status);active=false;state.finished=status==='completed';state.lastReceipt=lastReceipt;persist();by('task').hidden=true;by('finished').hidden=false;by('finish-title').textContent=status==='completed'?'任务完成':'中断记录已保存';by('finish-text').textContent=status==='completed'?'请将下载的 JSON 文件交给研究者。完成状态与匿名编号已写入文件。':'已完成的答案与试次写入文件。可以稍后重新打开此页面继续，研究者会将它识别为中断记录。';download(lastReceipt)}
+by('title').textContent=design.title;by('instructions').textContent=design.instructions;
+function groupUI(){
+ const select=by('group-select');select.replaceChildren();
+ if(design.kind!=='experiment'||assignment.mode==='within'){by('group-panel').hidden=true;return}
+ by('group-panel').hidden=false;
+ if(assignment.mode==='random'){
+   select.hidden=true;
+   by('group-help').textContent=state?.assigned_group?'本次已独立随机分配至「'+state.assigned_group+'」，刷新与继续作答沿用本次组别。不保证组间人数相等或盲法。':'首次开始时将在各组间独立等概率分配；不按配额平衡，也不保证盲法。';
+   return;
+ }
+ select.hidden=false;
+ const groups=assignment.mode==='fixed'?[assignment.fixed_group]:assignment.groups;
+ if(!state?.assigned_group&&assignment.mode==='participant'){const option=document.createElement('option');option.value='';option.textContent='请按研究者安排选择';select.append(option)}
+ groups.forEach(group=>{const option=document.createElement('option');option.value=group;option.textContent=group;select.append(option)});
+ select.value=state?.assigned_group||assignment.fixed_group||'';
+ select.disabled=assignment.mode==='fixed'||Boolean(state?.assigned_group);
+ by('group-help').textContent=assignment.mode==='fixed'?'该程序由研究者固定指定组别，不属于随机分配。':'请按研究者告知的组别选择。该选择会记录在结果中，不属于随机分配。';
+}
+groupUI();
+function randomGroup(){
+ const count=assignment.groups.length,limit=Math.floor(4294967296/count)*count;
+ const word=new Uint32Array(1);
+ for(let tries=0;tries<1024;tries++){
+  crypto.getRandomValues(word);
+  if(word[0]<limit)return {group:assignment.groups[word[0]%count],draw:word[0]};
+ }
+ throw new Error('无法生成可靠的分组记录，请联系研究者。');
+}
+function validRandomAssignment(){
+ const count=assignment.groups.length,draw=state.assignment_draw;
+ return Number.isInteger(draw)&&draw>=0&&draw<Math.floor(4294967296/count)*count&&state.assigned_group===assignment.groups[draw%count];
+}
+by('resume').hidden=!state||state.finished;
+if(state?.finished&&state.lastReceipt){lastReceipt=state.lastReceipt;by('intro').hidden=true;by('finished').hidden=false}
+by('forget').onclick=()=>{if(confirm('清除本机草稿？已经下载的文件不会改变。')){state=fresh();persist();by('resume').hidden=true;groupUI()}};
+function survey(){by('survey').hidden=false;const form=by('survey');form.replaceChildren();design.items.forEach((item,index)=>{const box=document.createElement('fieldset');box.className='question';const title=document.createElement('legend');title.textContent=(index+1)+'. '+item.text;box.append(title);const choices=document.createElement('div');choices.className='choices';for(let n=item.min;n<=item.max;n++){const label=document.createElement('label');label.className='choice';const input=document.createElement('input');input.type='radio';input.name=item.id;input.value=String(n);input.checked=state.answers[item.id]===n;input.onchange=()=>{state.answers[item.id]=n;persist();progress()};label.append(input,document.createTextNode(String(n)));choices.append(label)}box.append(choices);form.append(box)});by('submit').hidden=false;by('phase').textContent='问卷作答';progress()}
+function applicable(){return design.trials.filter(t=>!t.group||t.group===state.assigned_group)}
+function progress(){const total=design.kind==='survey'?design.items.length:applicable().length,done=design.kind==='survey'?design.items.filter(i=>state.answers[i.id]!==undefined).length:state.trials.length;by('progress').max=total;by('progress').value=done;by('counter').textContent=done+' / '+total}
+async function next(){if(ended)return;const trials=applicable(),n=state.trials.length;if(n>=trials.length){finish('completed');return}current=n;const trial=trials[n];by('phase').textContent=(trial.practice?'练习试次':'正式试次')+(state.assigned_group?' · '+state.assigned_group:'');by('stimulus').replaceChildren();progress();by('left').disabled=true;by('right').disabled=true;
+ if(trial.image_id){const image=design.images.find(i=>i.id===trial.image_id),img=document.createElement('img');img.alt=trial.stimulus||image.name;img.style.maxWidth='100%';img.style.maxHeight='320px';img.style.objectFit='contain';img.src=image.data;try{await img.decode()}catch(e){message('图片无法显示，请保存中断记录并联系研究者。');return}if(ended||!active)return;by('stimulus').append(img)}else by('stimulus').textContent=trial.stimulus;
+ requestAnimationFrame(()=>requestAnimationFrame(()=>{if(ended||!active)return;startAt=performance.now();by('left').disabled=false;by('right').disabled=false;timer=setTimeout(()=>response(null),design.timeout_ms)}))}
+function response(key){if(!active||ended||current<0||startAt===0)return;const elapsedMs=Math.min(design.timeout_ms,Math.max(0,performance.now()-startAt));if(key!==null&&elapsedMs>=design.timeout_ms)key=null;clearTimeout(timer);const index=current;current=-1;startAt=0;state.trials.push({index,response:key,rt_ms:key===null?design.timeout_ms:Math.round(elapsedMs*1000)/1000});commitClock();persist();by('stimulus').textContent='+';by('left').disabled=true;by('right').disabled=true;timer=setTimeout(next,350)}
+by('start').onclick=()=>{message('');if(!by('consent').checked){message('请先阅读研究说明并确认是否参加。');return}if(!state||state.finished)state=fresh();if(design.kind==='experiment'&&assignment.mode!=='within'){
+ if(assignment.mode==='random'){
+  if(!state.assigned_group){
+   if(state.trials.length||state.record_revision||state.assignment_draw!==null&&state.assignment_draw!==undefined){message('已有记录缺少一致的分组信息，请联系研究者，不能重新抽组。');return}
+   try{const choice=randomGroup();state.assigned_group=choice.group;state.assignment_draw=choice.draw}catch(e){message(e.message||'分组失败，请联系研究者。');return}
+  }
+  if(!validRandomAssignment()){message('已有组别与随机抽取记录不一致，不能继续或重新抽组。请联系研究者。');return}
+  if(!persist()){message('无法在此设备保存分组记录，请启用本地存储后再开始，避免刷新后改变分组。');return}
+ }else{
+  const group=state.assigned_group||assignment.fixed_group||by('group-select').value;
+  if(!assignment.groups.includes(group)||assignment.mode==='fixed'&&group!==assignment.fixed_group){message('组别与研究者安排不一致，请核对后开始。');return}
+  state.assigned_group=group;
+ }
+}active=true;ended=false;wallAt=Date.now();by('intro').hidden=true;by('task').hidden=false;by('task').focus();persist();if(design.kind==='survey')survey();else{by('experiment').hidden=false;next()}};
+by('submit').onclick=()=>{if(design.items.some(i=>state.answers[i.id]===undefined)){message('还有未完成题目，请检查后再提交。');return}message('');finish('completed')};
+by('pause').onclick=()=>finish('interrupted');by('again').onclick=()=>{if(lastReceipt)download(lastReceipt)};
+by('clear').onclick=()=>{if(confirm('确认已保存下载文件？清除后将开始新的匿名作答。')){try{localStorage.removeItem(storageKey)}catch(e){}location.reload()}};
+by('left').onclick=()=>response('f');by('right').onclick=()=>response('j');
+document.addEventListener('keydown',e=>{if(design.kind==='experiment'&&active&&!ended&&['f','j'].includes(e.key.toLowerCase())&&!e.repeat){e.preventDefault();response(e.key.toLowerCase())}});
+window.addEventListener('pagehide',()=>{if(active){commitClock();persist()}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&active&&design.kind==='experiment'){clearTimeout(timer);current=-1;startAt=0;commitClock();active=false;persist();by('task').hidden=true;by('intro').hidden=false;by('resume').hidden=false;groupUI();message('页面离开前台，当前试次未记入。返回后点击开始任务继续。')}});
+})();
+</script></body></html>

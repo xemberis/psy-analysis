@@ -29,3 +29,8 @@ RELIABILITY_BANDS: tuple[AlphaBand, ...] = (EXCELLENT, GOOD, ACCEPTABLE, EXPLORA
 
 # 「< 0.60」这一档：psychometrics 侧叫「需要修订」，reasoning 侧叫「不可接受」，同阈值不同话
 UNACCEPTABLE = AlphaBand(0.60, "0.60", "不可接受")
+
+
+def alpha_grade(estimate: float) -> str:
+    """供信度结果卡和答辩共用，调用方传入未舍入的有限估计值。"""
+    return next((band.label for band in RELIABILITY_BANDS if estimate >= band.threshold), "偏低")

@@ -333,7 +333,7 @@ def test_stray_brace_reverse_check_still_bites():
 
     原 `test_entries_without_placeholders_have_no_braces` 里 `cid in PLACEHOLDER_MISMATCH_IDS`
     那一支随白名单清空变成永不命中的死支 ⇒ 用同一单源判据（_stray_brace_ids）亲见
-    "没声明却带花括号"会被点名，并钉住 67 条真在反向判据的扫描面里。
+    "没声明却带花括号"会被点名，并钉住 61 条真在反向判据的扫描面里。
     """
     probe_stray = ("probe-stray", "PROBE", QATemplate(
         question="探针 {orphan}", answer_template="纯文案正文", category="limit",
@@ -343,7 +343,7 @@ def test_stray_brace_reverse_check_still_bites():
     assert _stray_brace_ids([probe_stray]) == ["probe-stray"]
     assert _stray_brace_ids([probe_clean]) == []
     assert _stray_brace_ids([*ENTRIES, probe_stray]) == ["probe-stray"]
-    assert sum(1 for _, _, t in ENTRIES if not t.placeholders) == TOTAL_ENTRIES - 70 == 67
+    assert sum(1 for _, _, t in ENTRIES if not t.placeholders) == TOTAL_ENTRIES - 76 == 61
 
 
 @pytest.mark.parametrize("case_id,source,tmpl", ENTRIES, ids=CASE_IDS)
@@ -354,7 +354,7 @@ def test_entry_declared_placeholders_are_substitutable(case_id, source, tmpl):
 
 
 def test_entries_without_placeholders_have_no_braces():
-    """反向对账（67/137 条不声明占位符）：这些条目正文里不得出现孤立花括号。
+    """反向对账（61/137 条不声明占位符）：这些条目正文里不得出现孤立花括号。
 
     s924-57：friedman-02 补上 {effect_size}/{effect_label} 的声明后，原"白名单里的唯一
     例外"文案作废（例外集已空），判据改为单源 `_stray_brace_ids() == []`；
@@ -364,18 +364,20 @@ def test_entries_without_placeholders_have_no_braces():
 
 
 def test_stray_brace_entries_count_snapshot():
-    """现状计数（s924-57 起两侧闭合）：67 条正文不含花括号；70 条有花括号＝70 条声明了占位符。
-
-    s924-56 补 2 条兜底 ⇒ brace_full 68→70、with_decl 67→69；
-    s924-57 修 friedman-02 的声明 ⇒ with_decl 69→70 ⇒ 70 - 70 = 0 = 空白名单。
-    原"68 - 1 = 67"的减式（第四确证）自此**消失**，两侧必须同时读 70，
-    任一侧重复出现不符项即红。
+    """调节模型与协方差分析各增加三项动态回答，声明和使用数均从 70 增至 76。
+    同时锁定两组实际字段，防止用无关条目的变化抵消漏掉的回答。
     """
     brace_free = sum(1 for _, _, t in ENTRIES
                      if "{" not in t.answer_template and "{" not in t.question)
     brace_full = TOTAL_ENTRIES - brace_free
     with_decl = sum(1 for _, _, t in ENTRIES if t.placeholders)
-    assert (brace_free, brace_full, with_decl) == (67, 70, 70)
+    assert (brace_free, brace_full, with_decl) == (61, 76, 76)
+    assert [t.placeholders for t in TEST_SPECIFIC_QA["ancova"]] == [
+        ["ancova_model"], [], [], ["ancova_means"], ["ancova_sample"], ["ancova_test"],
+    ]
+    assert [t.placeholders for t in TEST_SPECIFIC_QA["moderation"]] == [
+        ["moderation_model"], [], ["moderation_slopes"], ["moderation_test"], ["moderation_n"],
+    ]
     assert brace_full - with_decl == len(PLACEHOLDER_MISMATCH_IDS) == 0
 
 

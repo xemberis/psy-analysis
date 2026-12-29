@@ -1,0 +1,1147 @@
+"""Aggregate adapters for categorical tests, diagnostics and multivariate designs."""
+
+from __future__ import annotations
+
+import math
+from copy import deepcopy
+
+
+def _field(key, label, kind, default, **extra):
+    return dict(key=key, label=label, type=kind, default=default, **extra)
+
+
+def catalog():
+    missing = _field(
+        "missing_strategy",
+        "缺失处理",
+        "select",
+        "listwise",
+        choices=[
+            {"value": "listwise", "label": "所选列完整观测（混合设计按完整被试）"}
+        ],
+    )
+    alpha = _field("alpha", "显著性阈值", "number", 0.05, min=0.001, max=0.2, step=0.01)
+    confidence = _field(
+        "confidence", "置信水平", "number", 0.95, min=0.8, max=0.999, step=0.01
+    )
+    entries = [
+        (
+            "chi_square_gof",
+            "卡方拟合优度",
+            "分类数据",
+            1,
+            1,
+            0,
+            "选择一列逐人类别。默认比较已观测类别的均匀分布；自定义类别顺序可包含零频类别。",
+            [
+                _field(
+                    "category_order",
+                    "类别顺序（可选）",
+                    "json",
+                    [],
+                    example='["A", "B", "C"]',
+                ),
+                _field(
+                    "expected_props",
+                    "期望比例（可选，按上述顺序）",
+                    "json",
+                    [],
+                    example="[0.5, 0.3, 0.2]",
+                ),
+            ],
+        ),
+        (
+            "fisher_exact",
+            "Fisher 精确检验",
+            "分类数据",
+            2,
+            2,
+            0,
+            "依次选择行、列两个二分类变量，输入逐人记录；默认双侧，展示实际列联表顺序。",
+            [
+                _field(
+                    "alternative",
+                    "备择假设",
+                    "select",
+                    "two-sided",
+                    choices=[
+                        {"value": "two-sided", "label": "双侧"},
+                        {"value": "less", "label": "OR < 1"},
+                        {"value": "greater", "label": "OR > 1"},
+                    ],
+                ),
+                _field(
+                    "row_order",
+                    "行类别顺序（可选）",
+                    "json",
+                    [],
+                    example='["对照", "实验"]',
+                ),
+                _field(
+                    "column_order",
+                    "列类别顺序（可选）",
+                    "json",
+                    [],
+                    example='["否", "是"]',
+                ),
+            ],
+        ),
+        (
+            "point_biserial",
+            "点二列相关",
+            "描述与关系",
+            1,
+            1,
+            1,
+            "选择一个连续变量和一个二分类分组列；结果显示二分类的 0/1 编码。",
+            [confidence],
+        ),
+        (
+            "normality_test",
+            "正态性检验",
+            "假设与诊断",
+            1,
+            30,
+            0,
+            "选择数值列，按所选列完整观测检验。自动模式在 N≤5000 用 Shapiro，更多用 D’Agostino K²。",
+            [
+                alpha,
+                _field(
+                    "test",
+                    "检验方法",
+                    "select",
+                    "auto",
+                    choices=[
+                        {"value": "auto", "label": "自动选择"},
+                        {"value": "shapiro", "label": "Shapiro–Wilk（N≤5000）"},
+                        {"value": "dagostino", "label": "D’Agostino–Pearson K²（N≥8）"},
+                    ],
+                ),
+            ],
+        ),
+        (
+            "levene_test",
+            "Levene 方差齐性检验",
+            "假设与诊断",
+            1,
+            1,
+            1,
+            "选择一个数值变量及分组列。默认以组内中位数为中心（Brown–Forsythe）。",
+            [
+                alpha,
+                _field(
+                    "center",
+                    "中心",
+                    "select",
+                    "median",
+                    choices=[
+                        {"value": "median", "label": "中位数（稳健）"},
+                        {"value": "mean", "label": "均值（经典 Levene）"},
+                    ],
+                ),
+            ],
+        ),
+        (
+            "manova",
+            "多元方差分析 MANOVA",
+            "组间与前后测",
+            2,
+            12,
+            1,
+            "选择至少两个连续因变量和一个分类分组列；共同完整观测，默认优先查看 Pillai’s trace。",
+            [],
+        ),
+        (
+            "mixed_anova",
+            "混合设计方差分析",
+            "组间与前后测",
+            1,
+            30,
+            2,
+            "长表：选择一个因变量，分组依次选组内、组间因素，填写被试编号。宽表：按时点顺序选择至少两个测量列，另选一个组间因素，每行一名被试。",
+            [
+                _field(
+                    "data_layout",
+                    "数据形态",
+                    "select",
+                    "auto",
+                    choices=[
+                        {
+                            "value": "auto",
+                            "label": "自动（一个测量列为长表，多列为宽表）",
+                        },
+                        {"value": "long", "label": "长表：每人每条件一行"},
+                        {"value": "wide", "label": "宽表：每人一行，时点分别成列"},
+                    ],
+                ),
+                _field(
+                    "subject",
+                    "被试编号列名",
+                    "json",
+                    "",
+                    required=False,
+                    example='"participant_id"',
+                    help='长表必填，如 "participant_id"。宽表可选，指定后将核对每人仅一行。',
+                ),
+                confidence,
+                _field(
+                    "n_bootstrap",
+                    "偏 η² 分层被试重抽样次数（0 不计算区间）",
+                    "number",
+                    0,
+                    min=0,
+                    max=10000,
+                    step=100,
+                ),
+                _field(
+                    "seed",
+                    "重抽样随机种子",
+                    "number",
+                    42,
+                    min=0,
+                    max=2147483647,
+                    step=1,
+                ),
+                _field(
+                    "item_ranges",
+                    "所选测量的合法范围（均值插补时使用）",
+                    "json",
+                    {},
+                    example='{"pre":[1,7],"post":[1,7]}',
+                ),
+            ],
+        ),
+    ]
+    return [
+        {
+            "id": i,
+            "label": label,
+            "category": cat,
+            "min_vars": low,
+            "max_vars": high,
+            "group_count": groups,
+            "description": hint,
+            "variables_hint": hint,
+            "groups_hint": "按方法说明依次选择分组列。",
+            "fields": deepcopy(
+                [
+                    dict(
+                        missing,
+                        choices=[
+                            {"value": "listwise", "label": "完整被试"},
+                            {
+                                "value": "pairwise",
+                                "label": "完整混合设计（不保留单次观测）",
+                            },
+                            {
+                                "value": "mean_imputation",
+                                "label": "按测量条件均值插补（保留记录）",
+                            },
+                            {
+                                "value": "drop_column",
+                                "label": "沿用旧列缺失策略（不能移除设计所需列）",
+                            },
+                        ],
+                    )
+                    if i == "mixed_anova"
+                    else missing,
+                    *fields,
+                ]
+            ),
+            **(
+                {
+                    "layouts": {
+                        "long": {"min_vars": 1, "max_vars": 1, "group_count": 2},
+                        "wide": {"min_vars": 2, "max_vars": 30, "group_count": 1},
+                    }
+                }
+                if i == "mixed_anova"
+                else {}
+            ),
+        }
+        for i, label, cat, low, high, groups, hint, fields in entries
+    ]
+
+
+def _finite(value, label, default):
+    from numbers import Real
+
+    value = default if value is None else value
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, Real)
+        or not math.isfinite(value)
+        or not 0 < value < 1
+    ):
+        raise ValueError(f"{label}必须是 0 到 1 之间的有限数值。")
+    return float(value)
+
+
+def _validated(df, plan):
+    import pandas as pd
+
+    if not isinstance(df, pd.DataFrame) or df.empty or not df.columns.is_unique:
+        raise ValueError("需要非空且没有重名列的数据表。")
+    if not isinstance(plan, dict):
+        raise ValueError("分析设置应为对象。")  # noqa: TRY004 - HTTP validation contract
+    definition = next((x for x in catalog() if x["id"] == plan.get("method")), None)
+    if definition is None:
+        raise ValueError("未找到此统计方法。")
+    variables, groups = plan.get("variables"), plan.get("groups", [])
+    if not isinstance(variables, list) or not isinstance(groups, list):
+        raise ValueError("变量和分组应为列名列表。")  # noqa: TRY004 - HTTP validation contract
+    columns = variables + groups
+    if any(not isinstance(c, str) or c not in df for c in columns) or len(
+        set(columns)
+    ) != len(columns):
+        raise ValueError("变量不存在或被重复分配。")
+    if definition["id"] == "mixed_anova":
+        from .engine import effective_definition
+
+        definition = effective_definition(definition, plan)
+    if (
+        not definition["min_vars"] <= len(variables) <= definition["max_vars"]
+        or len(groups) != definition["group_count"]
+    ):
+        raise ValueError("变量或分组数量与方法不符，请查看操作说明。")
+    options = plan.get("options", {})
+    if not isinstance(options, dict):
+        raise ValueError("高级设置应为对象。")  # noqa: TRY004 - HTTP validation contract
+    allowed = {f["key"] for f in definition["fields"]}
+    if set(options) - allowed:
+        raise ValueError("此方法含不支持的高级设置。")
+    if definition["id"] == "mixed_anova":
+        if options.get("missing_strategy", "listwise") not in {
+            "listwise",
+            "pairwise",
+            "mean_imputation",
+            "drop_column",
+        }:
+            raise ValueError("混合设计的缺失处理设置无法识别。")
+    elif options.get("missing_strategy", "listwise") != "listwise":
+        raise ValueError("此方法只支持完整观测，未进行自动插补。")
+    return definition, variables, groups, options
+
+
+def _numeric(df, columns):
+    import numpy as np
+    import pandas as pd
+
+    out = df.copy(deep=True)
+    for column in columns:
+        if pd.api.types.is_bool_dtype(out[column]):
+            raise ValueError(f"「{column}」是布尔变量，请核对连续变量编码。")
+        values = pd.to_numeric(out[column], errors="coerce")
+        if (out[column].notna() & values.isna()).any():
+            raise ValueError(f"「{column}」含非数值答案，请先清洗或编码。")
+        out[column] = values.replace([np.inf, -np.inf], np.nan).astype(float)
+    return out
+
+
+def _clean(df, columns, numeric=()):
+    from src.analysis.group_sample import missing_group_mask
+
+    out = _numeric(df.loc[:, columns], numeric)
+    for col in set(columns) - set(numeric):
+        out = out.loc[~missing_group_mask(out[col])]
+    return out.dropna().copy()
+
+
+def _levels(series, configured=None):
+    from numbers import Real
+
+    import pandas as pd
+
+    values = series.unique().tolist()
+    if configured:
+        if not isinstance(configured, list) or any(
+            isinstance(v, (list, dict, tuple))
+            or v is None
+            or (isinstance(v, Real) and not math.isfinite(v))
+            for v in configured
+        ):
+            raise ValueError("类别顺序应为无缺失、无重复的类别列表。")
+        if (
+            not pd.Index(configured).is_unique
+            or not pd.Index(values).isin(configured).all()
+        ):
+            raise ValueError("类别顺序必须包含全部观测类别，且不能重复。")
+        return list(configured)
+    if configured is not None and not isinstance(configured, list):
+        raise ValueError("类别顺序应为列表。")
+    try:
+        return sorted(values)
+    except TypeError:
+        return sorted(values, key=lambda x: (type(x).__name__, str(x)))
+
+
+def _table(title, columns, rows):
+    from .engine import _cell
+
+    return {
+        "title": title,
+        "columns": columns,
+        "rows": [[_cell(v) for v in row] for row in rows],
+    }
+
+
+def _frame(title, frame):
+    from .engine import _table as convert
+
+    return convert(title, frame)
+
+
+def _safe(value):
+    from .engine import _cell
+
+    if isinstance(value, dict):
+        return {str(k): _safe(v) for k, v in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_safe(v) for v in value]
+    return _cell(value)
+
+
+def _base(definition, source_n, n, settings, tables, summary, warnings=(), **extra):
+    import importlib.metadata
+
+    versions = {}
+    for name in ("scipy", "pandas", "statsmodels", "pingouin"):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    return _safe(
+        dict(
+            title=definition["label"],
+            n=int(n),
+            tables=[t for t in tables if t],
+            summary=summary,
+            warnings=list(warnings),
+            settings=deepcopy(settings),
+            unit="观测",
+            preprocessing={
+                "n_before": int(source_n),
+                "n_after": int(n),
+                "excluded": int(source_n - n),
+            },
+            versions=versions,
+            schema="psy-desk/aggregate-result/v1",
+            **extra,
+        )
+    )
+
+
+def _gof(df, definition, variables, options):
+    import pandas as pd
+
+    from src.analysis.chi_square import chi_square_gof
+
+    column = variables[0]
+    clean = _clean(df, variables)
+    levels = _levels(clean[column], options.get("category_order"))
+    if not 2 <= len(levels) <= 100:
+        raise ValueError("拟合优度需要 2 到 100 个类别；编号列不适合当作分类结果。")
+    clean[column] = pd.Categorical(clean[column], categories=levels, ordered=True)
+    proportions = options.get("expected_props")
+    if proportions is not None and not isinstance(proportions, list):
+        raise ValueError("期望比例应为数值列表。")
+    if proportions and any(isinstance(v, bool) for v in proportions):
+        raise ValueError("期望比例不能使用布尔值。")
+    result = chi_square_gof(clean, column, expected_props=proportions or None)
+    settings = {
+        "method": definition["id"],
+        "category_order": levels,
+        "expected_props": result.contingency_table["期望比例"].tolist(),
+        "missing_strategy": "listwise",
+        "confidence": 0.95,
+    }
+    stats = {
+        "chi_square": result.chi_sq,
+        "df": result.df,
+        "p": result.p_value,
+        "cohen_w": result.effect_size,
+    }
+    tables = [
+        _frame("类别与期望分布", result.contingency_table),
+        _table(
+            "拟合优度检验",
+            ["χ²", "df", "p", "Cohen w", "95% CI 下限", "95% CI 上限"],
+            [
+                [
+                    result.chi_sq,
+                    result.df,
+                    result.p_value,
+                    result.effect_size,
+                    result.effect_size_ci_lower,
+                    result.effect_size_ci_upper,
+                ]
+            ],
+        ),
+    ]
+    return _base(
+        definition,
+        len(df),
+        len(clean),
+        settings,
+        tables,
+        "比较逐人类别频数与指定期望分布。类别顺序和期望比例见表，未从数据估计分布参数。",
+        [result.warning] if result.warning else [],
+        statistics=stats,
+    )
+
+
+def _fisher(df, definition, variables, options):
+    import pandas as pd
+    from scipy.stats import fisher_exact
+
+    clean = _clean(df, variables)
+    rows = _levels(clean[variables[0]], options.get("row_order"))
+    cols = _levels(clean[variables[1]], options.get("column_order"))
+    if (
+        len(rows) != 2
+        or len(cols) != 2
+        or any(x not in clean[variables[0]].values for x in rows)
+        or any(x not in clean[variables[1]].values for x in cols)
+    ):
+        raise ValueError("Fisher 精确检验需要两个实际各含两个水平的变量。")
+    table = pd.crosstab(clean[variables[0]], clean[variables[1]]).reindex(
+        index=rows, columns=cols, fill_value=0
+    )
+    alternative = options.get("alternative", "two-sided")
+    if alternative not in {"two-sided", "less", "greater"}:
+        raise ValueError("请选择有效的备择假设。")
+    result = fisher_exact(table.to_numpy(), alternative=alternative)
+    odds = float(result.statistic)
+    warnings = (
+        []
+        if math.isfinite(odds)
+        else ["样本比值比因零单元格为无穷大；p 值仍为精确检验结果。"]
+    )
+    return _base(
+        definition,
+        len(df),
+        len(clean),
+        {
+            "method": definition["id"],
+            "row_order": rows,
+            "column_order": cols,
+            "alternative": alternative,
+            "missing_strategy": "listwise",
+        },
+        [
+            _table(
+                "2×2 列联表",
+                [variables[0] + " / " + variables[1], *map(str, cols)],
+                [[label, *table.loc[label].tolist()] for label in rows],
+            ),
+            _table(
+                "Fisher 精确检验",
+                ["样本 OR", "p", "备择假设"],
+                [[odds if math.isfinite(odds) else "∞", result.pvalue, alternative]],
+            ),
+        ],
+        "OR 按显示的 2×2 表计算为 a×d/(b×c)。单侧方向依赖行列顺序；检验未使用连续性校正。",
+        warnings,
+        statistics={
+            "odds_ratio": odds if math.isfinite(odds) else None,
+            "p": float(result.pvalue),
+        },
+    )
+
+
+def _point(df, definition, variables, groups, options):
+    import numpy as np
+    from scipy.stats import pointbiserialr
+
+    from src.analysis.correlation import point_biserial_corr
+    from src.analysis.correlation_math import fisher_limits
+
+    dv, iv = variables[0], groups[0]
+    clean = _clean(df, [dv, iv], [dv])
+    if len(clean) < 3 or clean[dv].nunique() < 2 or clean[iv].nunique() != 2:
+        raise ValueError(
+            "点二列相关需要至少三条有效观测、非常量数值变量及两个分组水平。"
+        )
+    confidence = _finite(options.get("confidence"), "置信水平", 0.95)
+    result = point_biserial_corr(clean, dv, iv, confidence=confidence)
+    levels = result.binary_levels
+    binary = clean[iv].map({levels[0]: 0, levels[1]: 1}).to_numpy(dtype=float)
+    raw = pointbiserialr(binary, clean[dv].to_numpy(dtype=float))
+    if not np.isfinite([raw.statistic, raw.pvalue]).all():
+        raise ValueError("相关检验未得到有限结果，请检查变量和样本。")
+    low, high = fisher_limits(float(raw.statistic), len(clean), confidence)
+    warns = (
+        [] if low is not None else ["有效观测不足四条，未计算 Fisher-z 近似置信区间。"]
+    )
+    table = _table(
+        "点二列相关",
+        ["连续变量", "二分类变量", "N", "r_pb", "p", "CI 下限", "CI 上限"],
+        [[dv, iv, len(clean), raw.statistic, raw.pvalue, low, high]],
+    )
+    coding = _table(
+        "编码与组内描述",
+        ["原类别", "编码", "N", "均值", "SD"],
+        [
+            [
+                level,
+                i,
+                int(clean[iv].eq(level).sum()),
+                clean.loc[clean[iv].eq(level), dv].mean(),
+                clean.loc[clean[iv].eq(level), dv].std(),
+            ]
+            for i, level in enumerate(levels)
+        ],
+    )
+    return _base(
+        definition,
+        len(df),
+        len(clean),
+        {
+            "method": definition["id"],
+            "confidence": confidence,
+            "binary_order": list(levels),
+            "missing_strategy": "listwise",
+        },
+        [table, coding],
+        "按表中类别编码计算连续变量与二分类变量的 Pearson 等价相关。区间使用 Fisher-z 近似。",
+        warns,
+        statistics={
+            "r": float(raw.statistic),
+            "p": float(raw.pvalue),
+            "ci_low": low,
+            "ci_high": high,
+        },
+    )
+
+
+def _diagnostic(df, definition, variables, groups, options):
+    import numpy as np
+    from scipy import stats
+
+    alpha = _finite(options.get("alpha"), "显著性阈值", 0.05)
+    clean = _clean(df, variables + groups, variables)
+    rows, warnings, statistics = [], [], {}
+    if definition["id"] == "normality_test":
+        chosen = options.get("test", "auto")
+        if chosen not in {"auto", "shapiro", "dagostino"}:
+            raise ValueError("正态性检验方法无效。")
+        method = (
+            "shapiro"
+            if chosen == "auto" and len(clean) <= 5000
+            else "dagostino"
+            if chosen == "auto"
+            else chosen
+        )
+        if len(clean) < (3 if method == "shapiro" else 8) or (
+            method == "shapiro" and len(clean) > 5000
+        ):
+            raise ValueError(
+                "Shapiro 需要 3–5000 条完整观测；D’Agostino K² 至少需要 8 条。"
+            )
+        if method == "dagostino" and len(clean) < 20:
+            warnings.append("D’Agostino K² 在少于 20 条观测时近似可能不够准确。")
+        for column in variables:
+            if clean[column].nunique() < 2:
+                raise ValueError(f"「{column}」没有有效变异，无法检验正态性。")
+            estimate = (
+                stats.shapiro(clean[column])
+                if method == "shapiro"
+                else stats.normaltest(clean[column])
+            )
+            if not np.isfinite(estimate).all():
+                raise ValueError("未得到有限的正态性检验结果。")
+            rows.append(
+                [
+                    column,
+                    len(clean),
+                    "Shapiro–Wilk" if method == "shapiro" else "D’Agostino K²",
+                    estimate.statistic,
+                    estimate.pvalue,
+                    "发现显著偏离" if estimate.pvalue < alpha else "未发现显著偏离",
+                ]
+            )
+            statistics[column] = {
+                "statistic": float(estimate.statistic),
+                "p": float(estimate.pvalue),
+            }
+        settings = {
+            "method": definition["id"],
+            "test": method,
+            "alpha": alpha,
+            "missing_strategy": "listwise",
+        }
+        table = _table(
+            "正态性检验", ["变量", "N", "检验", "统计量", "p", "按 α 的提示"], rows
+        )
+        summary = "所选数值列共同完整观测。p 不显著不证明正态，亦不单凭正态性检验自动改换统计方法。多变量诊断未进行多重比较校正。"
+    else:
+        center = options.get("center", "median")
+        if center not in {"median", "mean"}:
+            raise ValueError("Levene 中心应为 median 或 mean。")
+        levels = _levels(clean[groups[0]])
+        values = [
+            clean.loc[clean[groups[0]].eq(g), variables[0]].to_numpy() for g in levels
+        ]
+        if len(values) < 2 or any(len(v) < 2 for v in values):
+            raise ValueError("Levene 检验至少需要两组，每组至少两条有效观测。")
+        estimate = stats.levene(*values, center=center)
+        if not np.isfinite(estimate).all():
+            raise ValueError("组内绝对偏差没有足够变异，Levene 检验无法计算。")
+        statistics = {
+            "F": float(estimate.statistic),
+            "p": float(estimate.pvalue),
+            "df1": len(levels) - 1,
+            "df2": len(clean) - len(levels),
+        }
+        table = _table(
+            "方差齐性检验",
+            ["变量", "中心", "N", "组数", "F", "df1", "df2", "p"],
+            [
+                [
+                    variables[0],
+                    center,
+                    len(clean),
+                    len(levels),
+                    statistics["F"],
+                    statistics["df1"],
+                    statistics["df2"],
+                    statistics["p"],
+                ]
+            ],
+        )
+        settings = {
+            "method": definition["id"],
+            "center": center,
+            "alpha": alpha,
+            "missing_strategy": "listwise",
+        }
+        summary = (
+            "以组内中位数为中心的检验亦称 Brown–Forsythe；未发现差异不证明方差相等，结果仅作诊断。"
+            if center == "median"
+            else "经典 Levene 检验以组内均值为中心。结果仅作诊断，不自动改变原分析方法。"
+        )
+    return _base(
+        definition,
+        len(df),
+        len(clean),
+        settings,
+        [table],
+        summary,
+        warnings,
+        statistics=statistics,
+    )
+
+
+def _multivariate(df, definition, variables, groups, options):
+    import numpy as np
+    import pandas as pd
+    from statsmodels.multivariate.manova import MANOVA
+
+    from src.analysis.manova import manova
+
+    clean = _clean(df, variables + groups, variables)
+    levels = _levels(clean[groups[0]])
+    if len(levels) < 2 or any(clean[groups[0]].eq(g).sum() < 2 for g in levels):
+        raise ValueError("MANOVA 至少需要两组且每组至少两条有效观测。")
+    names = [f"dv_{i}" for i in range(len(variables))]
+    safe = clean.rename(
+        columns=dict(zip(variables, names)) | {groups[0]: "factor_group"}
+    )
+    safe["factor_group"] = pd.Categorical(
+        safe["factor_group"].map({g: f"group_{i}" for i, g in enumerate(levels)})
+    )
+    residual = np.vstack(
+        [
+            safe.loc[safe.factor_group.eq(f"group_{i}"), names].to_numpy()
+            - safe.loc[safe.factor_group.eq(f"group_{i}"), names].mean().to_numpy()
+            for i in range(len(levels))
+        ]
+    )
+    if len(clean) - len(levels) <= len(variables) or np.linalg.matrix_rank(
+        residual
+    ) < len(variables):
+        raise ValueError(
+            "MANOVA 残差自由度不足或因变量线性依赖，请增加样本或调整变量。"
+        )
+    centers = [
+        safe.loc[safe.factor_group.eq(f"group_{i}"), names].mean().to_numpy()
+        for i in range(len(levels))
+    ]
+    if all(np.array_equal(center, centers[0]) for center in centers[1:]):
+        # H is exactly zero. Statsmodels drops all zero roots before Roy's
+        # maximum and can fail; Pillai's exact V=0,F=0,p=1 remains defined.
+        p, q, v = len(variables), len(levels) - 1, len(clean) - len(levels)
+        s = min(p, q)
+        return _base(
+            definition,
+            len(df),
+            len(clean),
+            {
+                "method": definition["id"],
+                "group_order": levels,
+                "missing_strategy": "listwise",
+                "primary_test": "Pillai's trace",
+            },
+            [
+                _table(
+                    "分组的多元检验（原始精度）",
+                    ["检验", "统计量", "F", "假设 df", "误差 df", "p"],
+                    [["Pillai's trace", 0.0, 0.0, p * q, s * (v - p + s), 1.0]],
+                )
+            ],
+            "各组观测均值向量完全相同，Pillai’s trace 为 0，F 为 0，p 为 1。",
+            [
+                "零效应的特征根分解仅报告 Pillai 检验；其他多元统计量及单变量后续检验未提供。"
+            ],
+            statistics={"Pillai's trace": {"value": 0.0, "F": 0.0, "p": 1.0}},
+        )
+    try:
+        legacy = manova(safe, names, "factor_group")
+        raw = (
+            MANOVA.from_formula(" + ".join(names) + " ~ factor_group", data=safe)
+            .mv_test()
+            .results["factor_group"]["stat"]
+        )
+    except (ValueError, np.linalg.LinAlgError, ArithmeticError) as exc:
+        raise ValueError(
+            "多元模型数值分解失败，请核对因变量尺度、样本和线性依赖。"
+        ) from exc
+    if not np.isfinite(
+        raw[["Value", "F Value", "Num DF", "Den DF", "Pr > F"]].to_numpy(dtype=float)
+    ).all():
+        raise ValueError("多元检验未得到有限结果，请检查设计与残差。")
+    multi = _table(
+        "分组的多元检验（原始精度）",
+        ["检验", "统计量", "F", "假设 df", "误差 df", "p"],
+        [
+            [
+                name,
+                row["Value"],
+                row["F Value"],
+                row["Num DF"],
+                row["Den DF"],
+                row["Pr > F"],
+            ]
+            for name, row in raw.iterrows()
+        ],
+    )
+    desc = legacy.descriptive.copy()
+    desc["因变量"] = desc["因变量"].replace(dict(zip(names, variables)))
+    desc["组别"] = desc["组别"].replace(
+        {f"group_{i}": str(g) for i, g in enumerate(levels)}
+    )
+    uni = legacy.univariate_tests.copy()
+    uni["因变量"] = uni["因变量"].replace(dict(zip(names, variables)))
+    warnings = [legacy.warning] if legacy.warning else []
+    warnings.append(
+        "单变量后续 ANOVA 为探索性、未校正多重比较，使用现有内核的显示精度；主要推断请查看原始精度多元检验。"
+    )
+    return _base(
+        definition,
+        len(df),
+        len(clean),
+        {
+            "method": definition["id"],
+            "group_order": levels,
+            "missing_strategy": "listwise",
+            "primary_test": "Pillai's trace",
+        },
+        [multi, _frame("分组描述", desc), _frame("探索性单变量 ANOVA", uni)],
+        "以多个因变量联合比较分类组别，默认优先查看 Pillai’s trace；不把数值组码当连续协变量。",
+        warnings,
+        statistics={
+            name: {
+                "value": float(row["Value"]),
+                "F": float(row["F Value"]),
+                "p": float(row["Pr > F"]),
+            }
+            for name, row in raw.iterrows()
+        },
+    )
+
+
+def _mixed(df, definition, variables, groups, options):
+    from numbers import Integral
+
+    import numpy as np
+
+    from src.analysis.group_sample import missing_group_mask
+    from src.analysis.mixed_design import mixed_test
+    from src.analysis.mixed_sample import mixed_records, subject_matrix
+
+    layout = options.get("data_layout", "auto")
+    if layout == "auto":
+        layout = "wide" if len(variables) >= 2 else "long"
+    subject = options.get("subject") or None
+    columns = variables + groups
+    if (layout == "long" and subject is None) or (
+        subject is not None
+        and (not isinstance(subject, str) or subject not in df or subject in columns)
+    ):
+        raise ValueError("请填写独立的被试编号列名，不能与因变量或因素重复。")
+    within, between = groups if layout == "long" else (None, groups[0])
+    source = _numeric(df[columns + ([subject] if subject else [])], variables)
+    total_subjects = (
+        int(source.loc[~missing_group_mask(source[subject]), subject].nunique())
+        if subject
+        else len(source)
+    )
+    policy = options.get("missing_strategy", "listwise")
+    bounds = options.get("item_ranges") or {}
+    if not isinstance(bounds, dict) or any(c not in variables for c in bounds):
+        raise ValueError("测量范围只能对应所选的连续测量变量。")
+    for low_high in bounds.values():
+        if (
+            not isinstance(low_high, (list, tuple))
+            or len(low_high) != 2
+            or any(
+                isinstance(x, bool)
+                or not isinstance(x, (int, float))
+                or not np.isfinite(x)
+                for x in low_high
+            )
+            or low_high[0] > low_high[1]
+        ):
+            raise ValueError("每项测量范围需要有限且递增的上下限。")
+    confidence = _finite(options.get("confidence"), "置信水平", 0.95)
+    repeats, seed = options.get("n_bootstrap", 0), options.get("seed", 42)
+    if (
+        isinstance(repeats, bool)
+        or not isinstance(repeats, Integral)
+        or not 0 <= repeats <= 10000
+        or repeats == 1
+    ):
+        raise ValueError("重抽样次数应为 0 或 2 到 10000 的整数。")
+    if (
+        isinstance(seed, bool)
+        or not isinstance(seed, Integral)
+        or not 0 <= seed <= 2147483647
+    ):
+        raise ValueError("随机种子应为 0 到 2147483647 的整数。")
+    complete, preparation = mixed_records(
+        source, variables, between, within, subject, policy, bounds
+    )
+    matrix, codes, levels, time_levels = subject_matrix(
+        complete, variables, between, within, subject
+    )
+    sizes = np.bincount(codes)
+    if min(sizes) < 2:
+        raise ValueError("混合设计每组至少需要两名所有条件完整的被试。")
+
+    # Use the same within-group residual covariance for the test, the two
+    # repeated effects, the summary and the downloaded numerical results.
+    effects, pairs, sph = mixed_test(matrix, codes, confidence, repeats, seed)
+    if not np.isfinite(effects[["f", "p", "report_p"]].to_numpy()).all():
+        raise ValueError("混合设计检验没有有限的 F 或 p，请检查残差和样本变异。")
+    within_label = within or "测量条件"
+    names = {
+        "between": between,
+        "within": within_label,
+        "interaction": f"{within_label} × {between}",
+    }
+    rows, metrics = [], {}
+    for r in effects.itertuples(index=False):
+        label = names[r.term]
+        applicable = r.term != "between" and sph is not None
+        corrected_p = r.p_gg if applicable else None
+        epsilon = r.eps_gg if applicable else None
+        rows.append(
+            [
+                label,
+                r.ss,
+                r.df1,
+                r.df2,
+                r.f,
+                r.p,
+                corrected_p,
+                r.eta,
+                epsilon,
+                r.report_df1,
+                r.report_df2,
+                r.report_p,
+                "GG" if r.adjusted else "无",
+                r.lower,
+                r.upper,
+                r.valid,
+            ]
+        )
+        metrics[label] = {
+            "F": r.f,
+            "p": r.report_p,
+            "p_raw": r.p,
+            "p_gg": corrected_p,
+            "df1": r.report_df1,
+            "df2": r.report_df2,
+            "partial_eta_squared": r.eta,
+            "eps_gg": epsilon,
+            "adjusted": bool(r.adjusted),
+            "eta_interval": [r.lower, r.upper] if repeats else None,
+            "bootstrap_valid": int(r.valid),
+        }
+
+    counts_table = _table(
+        "完整被试与观测",
+        ["组别", "被试 N", "记录行数", "组内条件数"],
+        [
+            [
+                g,
+                size,
+                size * len(time_levels) if layout == "long" else size,
+                len(time_levels),
+            ]
+            for g, size in zip(levels, sizes)
+        ],
+    )
+    table = _table(
+        "混合设计 ANOVA",
+        [
+            "效应",
+            "SS",
+            "df1",
+            "df2",
+            "F",
+            "原始 p",
+            "GG 校正 p",
+            "偏 η²",
+            "ε",
+            "报告 df1",
+            "报告 df2",
+            "报告 p",
+            "采用校正",
+            "偏 η² CI 下限",
+            "偏 η² CI 上限",
+            "有效重抽",
+        ],
+        rows,
+    )
+    warnings = [
+        "N 按所有组内条件完整的被试计数。缺少任一条件的被试整体排除，未自动插补或平均重复记录。"
+    ]
+    if policy == "mean_imputation":
+        warnings = [
+            "按已选择的均值插补策略填充所选测量缺失。长表按测量条件均值、宽表按各测量列均值；未平均重复被试记录。"
+        ]
+    elif policy == "drop_column":
+        warnings.append("旧列缺失策略仅在不删除设计所需测量列时可运行。")
+    if layout == "wide":
+        warnings.append(
+            "宽表按所选测量列顺序作为组内水平。每行是一名被试，不从数据值推断被试配对。"
+        )
+    if repeats == 0:
+        warnings.append("未请求偏 η² 重抽样区间，区间列留空。")
+    elif effects["valid"].min() < repeats:
+        warnings.append(
+            f"部分被试重抽样无法估计误差。各效应有效重抽为 "
+            f"{int(effects['valid'].min())}–{int(effects['valid'].max())}/{int(repeats)}，"
+            "区间按有效重抽计算；不足时留空。"
+        )
+    interaction = effects.iloc[2]
+    if sph is not None:
+        if sph["passed"] is not True:
+            reason = (
+                "未通过球形性检验" if sph["passed"] is False else "无法可靠检验球形性"
+            )
+            warnings.append(
+                f"{reason}，组内效应和交互效应均使用 Greenhouse–Geisser 校正后的自由度和 p。"
+            )
+        else:
+            warnings.append(
+                "球形性检验未拒绝原假设。报告原始自由度和 p，另列 GG 校正值供核对。"
+            )
+    tables = [table, counts_table]
+    if interaction.report_p < 0.05:
+        planned = len(time_levels) * len(levels) * (len(levels) - 1) // 2
+        if not pairs.empty:
+            tables.append(
+                _table(
+                    "交互作用后的组间比较（按测量条件）",
+                    [
+                        "测量条件",
+                        "组 1",
+                        "组 2",
+                        "均值差",
+                        "Welch t",
+                        "df",
+                        "原始 p",
+                        "Bonferroni p",
+                        "Cohen's d",
+                    ],
+                    [
+                        [
+                            time_levels[r.wave - 1],
+                            levels[r.first - 1],
+                            levels[r.second - 1],
+                            r.diff,
+                            r.t,
+                            r.df,
+                            r.p,
+                            r.bonf,
+                            r.d,
+                        ]
+                        for r in pairs.itertuples(index=False)
+                    ],
+                )
+            )
+        warnings.append(
+            f"交互作用的报告 p 小于 .05。各时点的组间 Welch 比较按全部 {planned} 对做 Bonferroni 校正。"
+            "差值为组 1 减组 2，组别及测量顺序按完整记录中首次出现的顺序。"
+        )
+        if len(pairs) != planned:
+            warnings.append(
+                f"另有 {planned - len(pairs)} 对误差无法估计，未列入比较表。"
+            )
+
+    caption = "GG 校正后" if interaction.adjusted else "未校正"
+    n = len(matrix)
+    result = _base(
+        definition,
+        total_subjects,
+        n,
+        {
+            "method": definition["id"],
+            "data_layout": layout,
+            "subject": subject,
+            "within": within,
+            "between": between,
+            "within_order": time_levels,
+            "group_order": levels,
+            "missing_strategy": policy,
+            "confidence": confidence,
+            "n_bootstrap": int(repeats),
+            "seed": int(seed),
+            "item_ranges": bounds,
+            "correction": "Greenhouse-Geisser" if interaction.adjusted else "none",
+            "ss_type": "II",
+        },
+        tables,
+        f"{n} 名完整被试。{within_label} × {between} 交互效应（{caption}）"
+        f" F({interaction.report_df1:.6g}, {interaction.report_df2:.6g}) = {interaction.f:.6g}，"
+        f"p = {interaction.report_p:.6g}，偏 η² = {interaction.eta:.6g}。",
+        warnings,
+        statistics=metrics,
+    )
+    result["unit"] = "被试"
+    result["preprocessing"].update(
+        rows_before=len(df),
+        rows_after=len(complete),
+        sphericity=_safe(sph),
+        missing_details=_safe(preparation),
+        data_layout=layout,
+    )
+    return result
+
+
+def analyze(df, plan):
+    definition, variables, groups, options = _validated(df, plan)
+    method = definition["id"]
+    if method == "chi_square_gof":
+        return _gof(df, definition, variables, options)
+    if method == "fisher_exact":
+        return _fisher(df, definition, variables, options)
+    if method == "point_biserial":
+        return _point(df, definition, variables, groups, options)
+    if method in {"normality_test", "levene_test"}:
+        return _diagnostic(df, definition, variables, groups, options)
+    if method == "manova":
+        return _multivariate(df, definition, variables, groups, options)
+    return _mixed(df, definition, variables, groups, options)

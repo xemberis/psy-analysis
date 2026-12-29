@@ -94,8 +94,9 @@ def test_mixed_or_damaged_archive_rejected(root, filename):
 def test_short_windows_locks_and_persistent_failure_leave_previous_archive_intact(root, monkeypatch, locks):
     first = _save()
     index = (root / "index.json").read_bytes()
-    calls, waits = [], []
+    calls, waits, system_locks = [], [], []
     real_rename = Path.rename
+    real_sleep = archives.time.sleep
 
     def temporarily_locked(source, destination):
         calls.append(source)
@@ -103,13 +104,27 @@ def test_short_windows_locks_and_persistent_failure_leave_previous_archive_intac
             err = PermissionError("briefly held")
             err.winerror = 5
             raise err
-        return real_rename(source, destination)
+        try:
+            return real_rename(source, destination)
+        except PermissionError as exc:
+            # Windows indexing can briefly keep the freshly written directory
+            # open even after the two simulated lock failures.
+            system_locks.append(exc.winerror)
+            raise
+
+    def record_wait(delay):
+        waits.append(delay)
+        if locks == 2:
+            real_sleep(delay)
 
     monkeypatch.setattr(Path, "rename", temporarily_locked)
-    monkeypatch.setattr(archives.time, "sleep", waits.append)
+    monkeypatch.setattr(archives.time, "sleep", record_wait)
     if locks == 2:
         second = _save()
-        assert len(calls) == 3 and archives.load_archive(second["archive_id"])
+        assert all(code in (5, 32, 33) for code in system_locks)
+        assert len(calls) == 3 + len(system_locks) <= 5
+        assert waits == [0.02, 0.05, 0.10, 0.20][:len(calls) - 1]
+        assert archives.load_archive(second["archive_id"])
     else:
         with pytest.raises(PermissionError):
             _save()

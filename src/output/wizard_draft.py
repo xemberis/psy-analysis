@@ -2,6 +2,12 @@
 
 from math import isfinite
 
+from src.analysis.cfa import CFAResult
+from src.analysis.sem import SEMResult
+from src.analysis.logistic_regression import LogisticResult
+from src.output.logistic_summary import logistic_summary
+from src.output.latent_summary import latent_summary
+from src.analysis.longitudinal import LongitudinalResult
 from src.analysis.group_sample import group_p_text, group_number, group_interval
 from src.analysis.anova import ANOVAResult
 from src.analysis.advanced import AdvancedResult
@@ -52,6 +58,12 @@ def result_paragraph(output):
     """只报告可识别的统计量，未记录的项不猜测。"""
     result = output.get("result")
     label = output.get("test_name_zh") or output.get("test_type") or "分析"
+    if isinstance(result, LogisticResult):
+        return logistic_summary(result)
+    if isinstance(result, (CFAResult, SEMResult)):
+        return latent_summary(result)
+    if isinstance(result, LongitudinalResult):
+        return "\n".join([result.apa_text_zh, *(result.warnings or [])])
     if isinstance(result, TTestResult):
         welch = "（Welch 校正）" if result.is_welch else ""
         return (
@@ -76,6 +88,8 @@ def result_paragraph(output):
         audit = correlation_audit_rows(result)
         basis = "Holm 校正后" if result.uses_holm else "未校正"
         lines = [f"{result.method_label()}。下列 p 值为原始值，星号采用{basis}的 p 值。"]
+        if result.coding_label:
+            lines.append("分组编码 " + result.coding_label + "。")
         for _, row in audit.head(20).iterrows():
             pair = f"{row['变量 1']}与{row['变量 2']}"
             if row.get("控制变量"):
@@ -83,18 +97,22 @@ def result_paragraph(output):
             p = row["原始 p（未校正）"]
             p_text = "p 未计算" if p == "—" else f"p {p}" if p.startswith("<") else f"p = {p}"
             stars = row.get("显著性标记（Holm 校正）", row.get("显著性标记（未校正）", ""))
-            lines.append(f"{pair}，N = {row['使用 N']}，相关系数 = {_display(row['相关系数'])}{stars}，{p_text}。")
+            label = result.confidence_label
+            lo, hi = row.get(f"{label} CI 下限"), row.get(f"{label} CI 上限")
+            ci = f"，{label} CI [{lo:.3f}, {hi:.3f}]" if lo is not None and hi is not None and isfinite(lo) and isfinite(hi) else ""
+            lines.append(f"{pair}，N = {row['使用 N']}，相关系数 = {_display(row['相关系数'])}{stars}，{p_text}{ci}。")
         if len(audit) > 20:
             lines.append(f"此处仅列出前 20 对，完整的 {len(audit)} 对结果见逐对明细。")
         return "\n\n".join(lines)
-    if isinstance(result, (NonParamResult, ChiSquareResult)):
-        statistic = (
-            f"χ²({result.df}) = {_display(result.chi_sq)}" if isinstance(result, ChiSquareResult)
-            else f"统计量 = {_display(result.statistic)}"
-        )
+    if isinstance(result, NonParamResult):
+        from src.output.formatter import rank_summary
+        return rank_summary(result)
+    if isinstance(result, ChiSquareResult):
+        statistic = f"χ²({result.df}) = {_display(result.chi_sq)}"
         return f"{label}，{statistic}，{_p(result.p_value)}，{result.effect_size_name} = {_display(result.effect_size)}。"
     if isinstance(result, ReliabilityResult):
-        return f"{label}，N = {result.n_cases}，主指标为 {_display(result.alpha)}。"
+        from src.output.formatter import reliability_summary
+        return f"{label}，{reliability_summary(result)}"
     if isinstance(result, AdvancedResult) and result.test_type == "mediation":
         from src.output.mediation_summary import mediation_summary
 

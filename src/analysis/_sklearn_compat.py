@@ -15,9 +15,21 @@ TypeError: check_array() got an unexpected keyword argument 'force_all_finite'�
 from __future__ import annotations
 
 import functools
+import sys
 
 _PATCHED = False
 _ORIGINAL = None
+_WRAPPER = None
+_FACTOR_ALIASES = []
+
+
+def _patch_loaded_factor_aliases(original, wrapper):
+    """Handle factor_analyzer imported before this deferred compatibility shim."""
+    for name, module in tuple(sys.modules.items()):
+        if (name == "factor_analyzer" or name.startswith("factor_analyzer.")) and module is not None:
+            if getattr(module, "check_array", None) is original:
+                module.check_array = wrapper
+                _FACTOR_ALIASES.append((module, original, wrapper))
 
 
 def _supports_legacy_kwarg(fn) -> bool:
@@ -35,8 +47,10 @@ def _supports_legacy_kwarg(fn) -> bool:
 
 def install() -> bool:
     """幂等地把 check_array 的旧参数名转发到新名字。返回是否已完成补丁。"""
-    global _PATCHED, _ORIGINAL
+    global _PATCHED, _ORIGINAL, _WRAPPER
     if _PATCHED:
+        if _ORIGINAL is not None and _WRAPPER is not None:
+            _patch_loaded_factor_aliases(_ORIGINAL[0], _WRAPPER)
         return True
     try:
         from sklearn.utils import validation as _validation
@@ -63,13 +77,15 @@ def install() -> bool:
     except Exception:
         pass
     _ORIGINAL = (original, _validation)
+    _WRAPPER = _check_array_compat
+    _patch_loaded_factor_aliases(original, _check_array_compat)
     _PATCHED = True
     return True
 
 
 def uninstall() -> bool:
     """还原被替换的 check_array（测试/排查用）。"""
-    global _PATCHED, _ORIGINAL
+    global _PATCHED, _ORIGINAL, _WRAPPER
     if not _PATCHED or _ORIGINAL is None:
         return False
     original, module = _ORIGINAL
@@ -83,6 +99,11 @@ def uninstall() -> bool:
         pass
     _PATCHED = False
     _ORIGINAL = None
+    _WRAPPER = None
+    for alias_module, alias_original, alias_wrapper in _FACTOR_ALIASES:
+        if getattr(alias_module, "check_array", None) is alias_wrapper:
+            alias_module.check_array = alias_original
+    _FACTOR_ALIASES.clear()
     return True
 
 

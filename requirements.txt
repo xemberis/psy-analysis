@@ -4,6 +4,12 @@
 # v5.9: width="stretch" 替代 use_container_width（后者 2025-12-31 移除）；
 # 1.50+ 全量支持 width 参数，requirements-lock 锁定 1.57.0（已实测）。
 streamlit>=1.50.0,<2.0.0
+# Local research desk alongside the original Streamlit entry point.
+fastapi==0.163.2
+uvicorn>=0.41,<1
+python-multipart>=0.0.22
+pyarrow>=18,<26
+matplotlib>=3.8,<4
 pandas>=2.0.0,<4.0.0
 numpy>=1.24.0,<3.0.0
 scipy>=1.10.0,<2.0.0

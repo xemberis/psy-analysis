@@ -7,8 +7,9 @@
 """
 
 import hashlib
-from typing import Dict, List, Optional, Tuple
-from dataclasses import dataclass, field
+import re
+from typing import Dict, List
+from dataclasses import dataclass
 
 
 # ── 检验方法 ↔ 数据类型要求映射 ──
@@ -176,7 +177,7 @@ def check_variable_type_match(
                     passed=False,
                     severity="block",
                     title="⚠️ 变量类型不匹配",
-                    message=f"当前检验方法要求因变量为连续数值型，但检测到分类变量。请选择合适的分析方法。",
+                    message="当前检验方法要求因变量为连续数值型，但检测到分类变量。请选择合适的分析方法。",
                 )
 
     # 检查自变量类型
@@ -190,7 +191,7 @@ def check_variable_type_match(
                         passed=False,
                         severity="block",
                         title="⚠️ 分组变量类型不匹配",
-                        message=f"该检验要求分组变量为分类变量（如性别、年级），但检测到的变量类型不符合要求。",
+                        message="该检验要求分组变量为分类变量（如性别、年级），但检测到的变量类型不符合要求。",
                     )
 
     return GuardrailResult(passed=True, severity="info", title="", message="")
@@ -333,7 +334,6 @@ def hash_column(df, col_name: str):
 
 def detect_name_columns(df) -> List[str]:
     """检测可能的姓名列"""
-    import pandas as pd
     name_keywords = ["姓名", "名字", "name", "被试", "学生", "编号", "学号", "ID", "id"]
     candidates = []
     for col in df.columns:
@@ -346,16 +346,60 @@ def detect_name_columns(df) -> List[str]:
 # v3.9 U5: PII 风险分级
 _PII_PATTERNS = {
     "high": {
-        "keywords": ["身份证", "身份号", "id_card", "idcard", "护照", "passport",
-                     "手机号", "电话", "手机", "phone", "mobile", "tel",
-                     "邮箱", "email", "微信", "wechat", "qq",
-                     "家庭住址", "住址", "address"],
+        "keywords": [
+            "身份证",
+            "身份号",
+            "id_card",
+            "idcard",
+            "护照",
+            "passport",
+            "手机号",
+            "电话",
+            "手机",
+            "phone",
+            "mobile",
+            "tel",
+            "邮箱",
+            "email",
+            "微信",
+            "wechat",
+            "qq",
+            "家庭住址",
+            "家庭地址",
+            "住址",
+            "address",
+            "证件号",
+            "联系方式",
+            "通讯方式",
+        ],
         "label": "高敏感",
         "advice": "建议直接删除，不留在数据集中。",
     },
     "medium": {
-        "keywords": ["姓名", "名字", "fullname", "full_name", "学号",
-                     "student_id", "工号", "员工号", "employee_id"],
+        "keywords": [
+            "姓名",
+            "名字",
+            "fullname",
+            "full_name",
+            "学号",
+            "student_id",
+            "student_number",
+            "studentnumber",
+            "sno",
+            "学籍号",
+            "工号",
+            "员工号",
+            "employee_id",
+            "employee_number",
+            "job_no",
+            "jobno",
+            "病历号",
+            "就诊号",
+            "门诊号",
+            "住院号",
+            "medical_record_number",
+            "mrn",
+        ],
         "label": "可识别身份",
         "advice": "建议哈希脱敏或匿名化处理（系统在保存档案时会自动哈希）。",
     },
@@ -374,7 +418,12 @@ def detect_pii_columns(df) -> dict:
         {"high": [col, ...], "medium": [col, ...], "low": [col, ...], "any": bool}
     """
     result: dict = {"high": [], "medium": [], "low": []}
-    cols_lower = {col: str(col).lower() for col in df.columns}
+    # Respect English word boundaries. "id" in "validity" and "tel" in
+    # "hotel_score" are measurements, not identifier columns.
+    cols_lower = {
+        col: re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(col)).lower()
+        for col in df.columns
+    }
     used = set()  # 同一列只归到最高 severity
     for severity in ("high", "medium", "low"):
         cfg = _PII_PATTERNS[severity]
@@ -382,7 +431,12 @@ def detect_pii_columns(df) -> dict:
             if col in used:
                 continue
             for kw in cfg["keywords"]:
-                if kw in lower:
+                if (re.search(r"[\u4e00-\u9fff]", kw) and kw in lower) or (
+                    not re.search(r"[\u4e00-\u9fff]", kw)
+                    and re.search(
+                        r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", lower
+                    )
+                ):
                     result[severity].append(col)
                     used.add(col)
                     break

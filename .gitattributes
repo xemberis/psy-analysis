@@ -1,0 +1,5 @@
+# Windows launchers and the exact bytes emitted by Vite must survive checkout.
+/run.bat text eol=crlf
+/run-desk.bat text eol=crlf
+/install.bat text eol=crlf
+/desktop/dist/** -text

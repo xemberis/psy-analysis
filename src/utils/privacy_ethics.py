@@ -51,25 +51,99 @@ class SensitiveFinding:
     pattern_type: str   # id_card / phone / email / api_key / password
     location: str       # 文件名或字段名
     masked_sample: str  # 脱敏后的样本
-    severity: str       # high / medium / low
+    severity: str  # high / medium / low
 
+
+# Labels occur in prose as well as serialized JSON field names. Quotes and a
+# field separator are accepted only between an explicit label and its value.
+_VALUE_SEPARATOR = r"""[ \t]*["']?[ \t]*[：:=]?[ \t]*["']?[ \t]*"""
 
 # 敏感信息正则
 _PATTERNS = {
-    "id_card": (r"(?<!\d)\d{17}[\dXx](?!\w)", "high"),
-    "phone": (r"(?<!\d)1[3-9]\d{9}(?!\d)", "high"),
+    "id_card": (
+        r"(?<!\d)(?:\d{17}[\dXx]|\d{6}[ \t-](?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[ \t-]\d{3}[\dXx])(?![A-Za-z0-9_])"
+        r"|(?:身份证(?:号码?|号)?|证件(?:号码?|号)?)"
+        + _VALUE_SEPARATOR
+        + r"\d{6}\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}(?!\d)",
+        "high",
+    ),
+    "phone": (
+        r"(?<!\d)(?:\+?86[ \t-]?)?1[3-9]\d[ \t-]?\d{4}[ \t-]?\d{4}(?!\d)",
+        "high",
+    ),
     # pd01（20260922-1830）：座机后挂的分机号一并吞进替换段——旧写法只到 \d{7,8}，
     # 脱敏后 "转 802" 原样留在导出文本里（s922-124 探针 test_landline_extension_... 钉的就是这条泄漏现状）。
     # 只许收紧：新增的是"多盖一段数字"，不缩小任何既有匹配面。
     "landline": (
-        r"(?i)(?:电话|座机|tel(?:ephone)?)\s*[：:=]?\s*0\d{2,3}-?\d{7,8}"
+        r"(?i)(?:(?:电话|座机|tel(?:ephone)?)"
+        + _VALUE_SEPARATOR
+        + r"0\d{2,3}[ \t-]?\d{3,4}[ \t-]?\d{4}|(?<![A-Za-z0-9_.])0\d{2,3}-\d{7,8})"
         r"(?:\s*[（(]?\s*(?:转|分机号?|extension|ext\.?|#)\s*[：:]?\s*\d{1,6}\s*[)）]?)?(?!\d)",
         "high",
     ),
-    "email": (r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b", "medium"),
-    "api_key": (r"\b(sk-|ak_|AKIA)[A-Za-z0-9]{20,}\b", "high"),
-    "password": (r"(?i)(password|passwd|pwd)\s*[=:]\s*\S+", "medium"),
-    "messenger": (r"(?i)(微信|wechat|qq)\s*[：:=]?\s*[A-Za-z0-9_-]{5,20}", "high"),
+    # Chinese characters are word characters in Python. ASCII token boundaries
+    # also cover identifiers embedded directly in Chinese sentences.
+    "email": (
+        r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9_])",
+        "medium",
+    ),
+    "api_key": (r"(?<![A-Za-z0-9])(?:sk-|ak_|AKIA)[A-Za-z0-9_-]{20,}", "high"),
+    "password": (
+        r"""(?i)(?:password|passwd|pwd|密码)["']?\s*[=:：]\s*"""
+        r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)""",
+        "medium",
+    ),
+    "messenger": (
+        # A bare QQ account is numeric. An alias needs a label separator.
+        # This prevents Q-Q chart keys like qq_show_test being read as accounts.
+        r"(?i)(?:(?:微信(?:号)?|(?<![A-Za-z])(?:wechat(?:[ \t]+id)?|qq号|qq(?=[\d\s:：=\"'])))"
+        + _VALUE_SEPARATOR
+        + r"|(?<![A-Za-z])vx[ \t]*[\"']?[ \t]*[：:=][ \t]*[\"']?[ \t]*)[A-Za-z0-9_-]{5,20}(?![A-Za-z0-9_-])",
+        "high",
+    ),
+    "address": (
+        r"(?:家住|家庭地址|家庭住址|居住地址|通讯地址|联系地址|住址)"
+        + _VALUE_SEPARATOR
+        + r"[\u4e00-\u9fffA-Za-z·]{2,60}(?:\d{1,6}(?:号楼|号院|号|弄|栋|幢|楼|单元|室|层)){1,8}\d{0,5}",
+        "high",
+    ),
+    "student_id": (
+        r"(?i)(?:学号|学籍号|student[ _-]?(?:id|number))"
+        + _VALUE_SEPARATOR
+        + r"[A-Za-z]?\d{6,15}(?![A-Za-z0-9])"
+        r"|(?<![A-Za-z0-9])S(?:19|20)\d{8}(?![A-Za-z0-9])",
+        "medium",
+    ),
+    "employee_id": (
+        r"(?i)(?:工号|员工号|employee[ _-]?(?:id|number)|job[ _-]?(?:id|no))"
+        + _VALUE_SEPARATOR
+        + r"[A-Za-z]?\d{4,15}(?![A-Za-z0-9])",
+        "medium",
+    ),
+    "medical_record": (
+        r"(?i)(?:病历号|就诊号|门诊号|住院号|(?<![A-Za-z])mrn)"
+        + _VALUE_SEPARATOR
+        + r"(?=[A-Za-z0-9_-]{0,31}\d)[A-Za-z0-9][A-Za-z0-9_-]{3,31}(?![A-Za-z0-9_-])",
+        "medium",
+    ),
+    "subject_id": (
+        r"(?i)(?:被试(?:编号|代码)|参与者(?:编号|代码)|subject[ _-]?id|participant[ _-]?id)"
+        + _VALUE_SEPARATOR
+        + r"[A-Za-z]\d{2,8}(?![A-Za-z0-9])",
+        "low",
+    ),
+    "birth_date": (
+        r"(?i)(?:出生日期|出生年月日|生日|date[ _-]?of[ _-]?birth|(?<![A-Za-z])dob)"
+        + _VALUE_SEPARATOR
+        + r"(?:19|20)\d{2}[-/](?:0[1-9]|1[0-2])[-/](?:0[1-9]|[12]\d|3[01])(?!\d)",
+        "medium",
+    ),
+    "bank_card": (
+        r"(?i)(?:银行卡号?|卡号|银行账户|bank[ _-]?(?:card|account))"
+        + _VALUE_SEPARATOR
+        + r"\d{16,19}(?!\d)",
+        "high",
+    ),
 }
 
 #: 除全部 high 档之外，另外点名拦的两档（用户 2026-09-22 18:2x 拍板「把 safe 判据扩到含
@@ -127,12 +201,16 @@ def scan_dataframe_for_sensitive(df, column_names_only: bool = False) -> list[Se
                 break
 
     if not column_names_only:
-        # 抽样检查前 100 行
-        sample = df.head(100)
-        for col in sample.columns:
-            text = " ".join(sample[col].astype(str).tolist())
-            col_findings = scan_text_for_sensitive(text, source=f"列: {col}")
-            findings.extend(col_findings)
+        # 逐单元检查，不能把多行拼成一个号码。items() 也能遍历同名列。
+        for col, values in df.items():
+            location = f"列: {col}"
+            for value in values:
+                if value is None:
+                    continue
+                text = str(value)
+                if not isinstance(value, str) and len(text) < 11:
+                    continue
+                findings.extend(scan_text_for_sensitive(text, source=location))
 
     return findings
 

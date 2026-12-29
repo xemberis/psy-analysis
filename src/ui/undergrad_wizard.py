@@ -1710,7 +1710,7 @@ def _render_docx_download(method_md: str, result_md: str, output: dict,
                     st.error(f"生成失败：{e}")
 
         if st.session_state.get("_docx_bytes"):
-            _render_official_download(
+            shown = _render_official_download(
                 "⬇ 下载 Word 文档",
                 artifact_state_keys=("_docx_bytes", "_docx_filename"),
                 data=st.session_state["_docx_bytes"],
@@ -1722,7 +1722,8 @@ def _render_docx_download(method_md: str, result_md: str, output: dict,
                     "Word", st.session_state.get("_docx_filename", "论文初稿.docx")
                 ),
             )
-            st.caption("💡 已生成。请用 Word 2016+ 或 WPS 打开；中文字体使用宋体/黑体。")
+            if shown:
+                st.caption("💡 已生成。请用 Word 2016+ 或 WPS 打开，中文字体使用宋体/黑体。")
 
 
 def _build_figure_specs(output: dict, ctx: dict, wiz_data: dict, *, limit=None) -> list:
@@ -1857,7 +1858,7 @@ def render_common_mistake_warnings(output, df, plan):
         st.markdown("""
         <div class="info-box">
         <strong>📋 中介效应分析前提：</strong>核对自变量、中介变量、因变量的顺序与取值。<br>
-        本工具按间接效应的 Bootstrap 偏差校正区间显示判断。请同时核对有效重采样次数。<br>
+        请核对所选 Bootstrap 区间方法、置信水平及有效重抽次数。<br>
         有多个中介变量时，分别查看各条路径和总间接效应，避免用第一条路径代替总量。
         </div>
         """, unsafe_allow_html=True)
@@ -1868,7 +1869,7 @@ def render_common_mistake_warnings(output, df, plan):
         <div class="info-box">
         <strong>📋 调节效应分析提示：</strong><br>
         - 调节变量影响的是 X→Y 关系的<strong>强度或方向</strong><br>
-        - 请报告简单斜率检验结果（调节变量在 ±1SD 处的效应）<br>
+        - 连续变量可报告观测范围内的简单斜率，二分类变量应报告实际两组的斜率<br>
         - 交互项显著只是第一步，还需要看简单斜率图来理解调节模式
         </div>
         """, unsafe_allow_html=True)

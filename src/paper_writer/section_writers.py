@@ -375,11 +375,10 @@ def _format_statistical_result(result, test_key: str) -> str:
         adjusted = getattr(result, "adj_r_squared", None)
         return (text + f"，调整 R² = {adjusted:.3f}") if adjusted is not None else text
     if hasattr(result, "kmo") and hasattr(result, "n_factors"):
-        values = [f"KMO = {result.kmo}", f"提取因素数 = {result.n_factors}"]
-        for field_name, label in (("bartlett_chi2", "Bartlett χ²"), ("bartlett_df", "df"), ("bartlett_p", "p")):
-            if getattr(result, field_name, None) is not None:
-                values.append(f"{label} = {getattr(result, field_name)}")
-        return "，".join(values)
+        from src.analysis.efa_evidence import Diagnostics
+
+        diag = Diagnostics(result)
+        return f"KMO = {diag.kmo_text}，提取因素数 = {diag.factors or '未提供'}，{diag.bartlett}"
     return ""
 
 

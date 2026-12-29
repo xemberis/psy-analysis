@@ -110,3 +110,44 @@ class TestPostHocPowerUnsupported:
         # 至少有 footnote 和 observed_n
         if ph is not None:
             assert ph["observed_n"] > 0
+
+
+def test_paired_t_counts_complete_pairs_once_even_with_difference_row():
+    from src.analysis.ttest import paired_ttest
+    rng = np.random.default_rng(22)
+    frame = pd.DataFrame({"a": np.arange(18), "b": np.arange(18) + rng.normal(.45, 1, 18)})
+    frame.loc[3, "b"] = np.nan
+    result = paired_ttest(frame, "a", "b")
+    output = dict(test_type="paired_ttest", result=result, descriptive=result.group_stats)
+    assert result.n_used == 17
+    assert post_hoc_power.estimate_post_hoc(output)["observed_n"] == 17
+    result.n_used = None
+    assert post_hoc_power.estimate_post_hoc(output)["observed_n"] == 17
+
+
+def test_power_uses_the_count_for_the_selected_correlation_pair():
+    from types import SimpleNamespace
+    labels = list("abc")
+    corr = pd.DataFrame([[1, -.5, .1], [-.5, 1, .2], [.1, .2, 1]], index=labels, columns=labels)
+    counts = pd.DataFrame([[60, 60, 12], [60, 60, 12], [12, 12, 12]], index=labels, columns=labels)
+    result = SimpleNamespace(corr_matrix=corr, n_matrix=counts.loc[labels[::-1], labels[::-1]])
+    output = dict(test_type="pearson_corr", result=result)
+    advice = post_hoc_power.estimate_post_hoc(output)
+    assert advice["observed_n"] == 60 and advice["n_needed_for_080"] == 30
+    assert not advice["needs_more_n"]
+    result.n_matrix = counts.drop(columns="b")
+    assert post_hoc_power.estimate_post_hoc(output) is None
+
+
+def test_three_by_three_independence_converts_cramers_v_to_cohens_w():
+    from src.analysis.chi_square import chi_square_independence
+    frame = pd.DataFrame(
+        [(i, j) for i in range(3) for j in range(3) for _ in range(20 if i == j else 10)],
+        columns=["x", "y"],
+    )
+    result = chi_square_independence(frame, "x", "y")
+    advice = post_hoc_power.estimate_post_hoc(dict(test_type="chi_square_independence", result=result))
+    np.testing.assert_allclose([result.chi_sq, result.effect_size], [15., .25], rtol=0, atol=2e-14)
+    assert advice["observed_effect_name"] == "Cohen's w"
+    assert advice["observed_effect"] == round((15 / 120) ** .5, 4)
+    assert advice["n_needed_for_080"] == 96 and not advice["needs_more_n"]

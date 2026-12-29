@@ -5,10 +5,11 @@ from math import comb
 import pandas as pd
 import numpy as np
 from scipy import stats
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, List
 
 from .group_sample import finite_measurement, grouped_sample
+from .oneway_math import ordered_group_positions
 
 _MAX_MANN_WHITNEY_PERMUTATIONS = 10_000
 
@@ -24,6 +25,13 @@ class NonParamResult:
     group_stats: Optional[pd.DataFrame] = None
     post_hoc: Optional[pd.DataFrame] = None
     warning: str = ""
+    calculation: dict | None = None
+    group_order: list | None = None
+    p_method: str = ""
+
+    def full_precision(self):
+        """Keep legacy rounded fields while exposing the actual inference to the desk."""
+        return replace(self, **self.calculation) if self.calculation else self
 
     @property
     def dunn_p_column(self) -> Optional[str]:
@@ -93,7 +101,9 @@ def mann_whitney(df: pd.DataFrame, dv: str, iv: str,
     has_ties = np.unique(ranks).size < N
     try_exact = min(n1, n2) < 10 if exact is None else exact
     warning = ""
+    p_method = "asymptotic"
     if try_exact and not has_ties:
+        p_method = "exact"
         u_stat, p_val = stats.mannwhitneyu(g1, g2, alternative="two-sided", method="exact")
         warning = f"✅ 使用精确Mann-Whitney U检验（各组n={n1},{n2}）。"
     else:
@@ -101,6 +111,7 @@ def mann_whitney(df: pd.DataFrame, dv: str, iv: str,
         n_allocations = comb(N, min(n1, n2)) if try_exact and has_ties else None
         if n_allocations is not None:
             if n_allocations <= _MAX_MANN_WHITNEY_PERMUTATIONS:
+                p_method = "permutation"
                 p_val = _mann_whitney_permutation_p(ranks, n1, n2, n_allocations)
                 warning = f"✅ 有同秩值，p 值采用精确置换检验（{n_allocations} 种标签分配）。"
             else:
@@ -132,6 +143,9 @@ def mann_whitney(df: pd.DataFrame, dv: str, iv: str,
         effect_size_name="r (|Z|/√N)",
         group_stats=group_stats,
         warning=warning,
+        group_order=ordered_group_positions(clean[iv], list(groups)),
+        p_method=p_method,
+        calculation={"statistic": float(u_stat), "p_value": float(p_val), "effect_size": float(r)},
     )
 
 
@@ -213,6 +227,8 @@ def wilcoxon_signed_rank(df: pd.DataFrame, col1: str, col2: str,
         p_value=_reported_p(p_val),
         effect_size=round(float(r), 3),
         effect_size_name="匹配对秩双列相关",
+        calculation={"statistic": float(w_stat), "p_value": float(p_val), "effect_size": float(r)},
+        p_method="sign_flip" if use_exact and n <= 50 else "asymptotic",
         group_stats=group_stats,
         warning=warning,
     )
@@ -236,10 +252,12 @@ def kruskal_wallis(
     """
     groups = []
     group_names = []
+    keys = []
     clean, _, _ = grouped_sample(df, dv, iv)
     for name, group in clean.groupby(iv, observed=True):
         groups.append(group[dv].to_numpy())
         group_names.append(str(name))
+        keys.append(name)
 
     if len(groups) < 2:
         raise NonParamInputError("Kruskal-Wallis 检验至少需要2个有效分组。")
@@ -271,8 +289,14 @@ def kruskal_wallis(
 
     # Dunn 事后检验
     post_hoc = None
+    exact_post_hoc = None
     if p_val < 0.05 and len(groups) > 2:
-        post_hoc = _dunn_test(groups, group_names, mc_method)
+        exact_post_hoc = _dunn_test(groups, group_names, mc_method)
+        post_hoc = exact_post_hoc.copy()
+        for name in post_hoc.columns[1:]:
+            post_hoc[name] = post_hoc[name].map(
+                (lambda value: round(float(value), 3)) if name == "Z" else _reported_p
+            )
 
     # 分组描述
     all_data_ranks = stats.rankdata(np.concatenate(groups))
@@ -299,6 +323,12 @@ def kruskal_wallis(
         group_stats=pd.DataFrame(rows),
         post_hoc=post_hoc,
         warning=warning,
+        group_order=ordered_group_positions(clean[iv], keys),
+        p_method="chi_square",
+        calculation={
+            "statistic": float(h_stat), "p_value": float(p_val),
+            "effect_size": float(eta_sq_h), "post_hoc": exact_post_hoc,
+        },
     )
 
 
@@ -336,6 +366,8 @@ def friedman_test(df: pd.DataFrame, columns: list) -> NonParamResult:
         p_value=_reported_p(p_val),
         effect_size=round(float(W), 3),
         effect_size_name="Kendall's W",
+        calculation={"statistic": float(chi2), "p_value": float(p_val), "effect_size": float(W)},
+        p_method="chi_square",
         group_stats=_measurement_summary(columns, [data[c] for c in columns]),
         effect_size_ci=ci_note,
         warning=warning,
@@ -346,7 +378,7 @@ def friedman_test(df: pd.DataFrame, columns: list) -> NonParamResult:
 # 多重比较校正
 # ===========================================================================
 
-def _apply_mc_correction(p_values: List[float], method: str) -> List[float]:
+def _apply_mc_correction(p_values: List[float], method: str, *, full=False) -> List[float]:
     """
     应用多重比较校正。
 
@@ -396,7 +428,7 @@ def _apply_mc_correction(p_values: List[float], method: str) -> List[float]:
     for (orig_idx, _), corrected_p in zip(sorted_p, corrected):
         result[orig_idx] = corrected_p
 
-    return [_reported_p(p) for p in result]
+    return list(map(float, result)) if full else [_reported_p(p) for p in result]
 
 
 def _dunn_test(
@@ -437,7 +469,7 @@ def _dunn_test(
 
     # 提取原始p值并校正
     raw_p_values = [cd[3] for cd in comparisons_data]
-    corrected_ps = _apply_mc_correction(raw_p_values, mc_method)
+    corrected_ps = _apply_mc_correction(raw_p_values, mc_method, full=True)
 
     method_names = {
         "holm": "p (Holm-Bonferroni)",
@@ -451,9 +483,9 @@ def _dunn_test(
     for idx, (i, j, z, p_unc) in enumerate(comparisons_data):
         rows.append({
             "比较": f"{names[i]} vs {names[j]}",
-            "Z": round(float(z), 3),
-            "p (未校正)": _reported_p(p_unc),
-            p_label: _reported_p(corrected_ps[idx]),
+            "Z": float(z),
+            "p (未校正)": float(p_unc),
+            p_label: float(corrected_ps[idx]),
         })
 
     return pd.DataFrame(rows)

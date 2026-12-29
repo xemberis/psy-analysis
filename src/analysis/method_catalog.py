@@ -45,7 +45,7 @@ METHOD_CATALOG: tuple[MethodDefinition, ...] = (
     _m("pearson_corr", aliases=("pearson_correlation",), table="pearson_corr", card="pearson_corr", level="default"),
     _m("spearman_corr", aliases=("spearman_correlation",), table="pearson_corr", card="spearman_corr", level="default"),
     _m("partial_corr", aliases=("partial_correlation",), card="partial_corr", level="advanced"),
-    _m("point_biserial"),
+    _m("point_biserial", card="point_biserial"),
     _m("independent_ttest", aliases=("independent_t_test",), table="independent_ttest", card="independent_ttest", level="default"),
     _m("paired_ttest", aliases=("paired_t_test",), table="paired_ttest", card="paired_ttest", level="default"),
     _m("one_sample_ttest", table="one_sample_ttest", card="one_sample_ttest", level="default"),

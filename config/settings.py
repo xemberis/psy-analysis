@@ -116,9 +116,13 @@ OUTPUT_LANGUAGE = "zh"  # "zh" (APA7 中文) 或 "en" (APA7 English)
 
 
 def get_output_language() -> str:
-    """从 session_state 读取输出语言设置"""
+    """沿用已打开的界面会话。独立计算进程直接使用默认输出语言。"""
+    import sys
+
+    st = sys.modules.get("streamlit")
+    if st is None:
+        return OUTPUT_LANGUAGE
     try:
-        import streamlit as st
         return st.session_state.get("output_language", OUTPUT_LANGUAGE)
     except Exception:
         return OUTPUT_LANGUAGE

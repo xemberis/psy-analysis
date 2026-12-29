@@ -13,7 +13,7 @@
 | 有调节的中介 | Moderated Mediation (PROCESS 7/8/14/15/58/59) | `moderated_mediation` | 有调节中介指数 IMM 与条件间接效应 95% Bootstrap CI |
 | 多层线性模型 | Hierarchical Linear Model (HLM / MixedLM) | `hlm` | 嵌套数据；支持组均值中心化 `cwc`/总均值中心化 `cgm`、随机斜率、Nakagawa R²m/R²c、ML LRT 与 r_wg/ICC(1)/ICC(2) |
 | 元分析 | Meta-Analysis (FE / DL / REML) | `meta_analysis` | 效应量换算、REML τ²、Egger 回归、Trim-and-Fill 剪补法、Rosenthal 失安全数、亚组/元回归、PRISMA 2020 |
-| 反应时清洗管线 | Reaction Time (RT) Trial Cleaning | `clean_rt_trials` | 剔除错误试次 → 生理/超时边界 → 个体×条件 SD/MAD 截尾 → 被试级汇总与 APA 排除报告 |
+| 反应时清洗管线 | Reaction Time (RT) Trial Cleaning | `clean_rt_trials` | 先核对反应时、被试编号、所选条件和正确性标记。用有效标记计算剔错前正确率，再剔错、按闭区间筛选时长，按被试×条件做一次样本 SD 或 1.4826 倍中位绝对偏差（MAD）截尾。少于三次或离散程度为零不截尾。工作台另可先排除练习、超时和中断记录。 |
 | 信号检测论 | Signal Detection Theory (SDT) | `compute_sdt` | Hautus (1995) log-linear 校正下的 d'、反应偏向 c、β 与 A' |
 | 交叉滞后面板模型 | Cross-Lagged Panel Model (CLPM / RI-CLPM) | `clpm` | 纵向双向预测；≥3 波推荐 Hamaker (2015) RI-CLPM 分离个体间与个体内效应 |
 | 潜增长曲线模型 | Latent Growth Curve Model (LGCM) | `lgcm` | 纵向发展轨迹建模；截距因子 I（初始水平）与斜率因子 S（变化率） |

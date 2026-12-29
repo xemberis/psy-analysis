@@ -231,7 +231,13 @@ class TestRunnerCardsAndTablesIntegration:
         out_manova = run_analysis(df, AnalysisPlan(test_type="manova", dependent_vars=["A1", "B1"], independent_vars=["group"]))
         card_manova = build_card_from_output(out_manova)
         assert "MANOVA" in card_manova.apa_text
-        assert len(generate_tables_from_card({"method": "manova", "result": out_manova["result"]})) == 1
+        joint, followups = generate_tables_from_card({"method": "manova", "result": out_manova["result"]})
+        assert "MANOVA" in joint.title
+        assert {row["检验"] for row in joint.rows} == {
+            "Pillai's trace", "Wilks' lambda", "Hotelling-Lawley trace", "Roy's greatest root",
+        }
+        assert [row["因变量"] for row in followups.rows] == ["A1", "B1"]
+        assert "unadjusted" in followups.note
 
         out_icc = run_analysis(df, AnalysisPlan(test_type="icc", rater_cols=["A1", "A2", "A3"]))
         card_icc = build_card_from_output(out_icc)

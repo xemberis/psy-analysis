@@ -92,8 +92,8 @@ def test_instance_lock_imports_logging(lock_text):
 # --------------------------------------------------------------------------- 锁粒度与消费点
 
 
-def test_only_production_consumer_is_project_manager():
-    """唯一消费点：src/ 下 `project_lock(...)` 的调用点恰好 1 处，且位于 project_manager.py。"""
+def test_project_manager_and_desk_are_the_only_directory_lock_consumers():
+    """原版和工作台分别锁定自己的数据目录，每个入口仅持有一次。"""
     calls: list[tuple[Path, ast.Call]] = []
     for py in sorted((REPO / "src").rglob("*.py")):
         text = _read(py)
@@ -103,9 +103,17 @@ def test_only_production_consumer_is_project_manager():
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "project_lock":
                 calls.append((py, node))
-    assert len(calls) == 1, [str(p) for p, _ in calls]
-    path, _ = calls[0]
-    assert path.resolve() == PM_SRC.resolve()
+    desk = REPO / "src" / "desk" / "api.py"
+    assert sorted(p.resolve() for p, _ in calls) == sorted([PM_SRC.resolve(), desk.resolve()])
+    call = next(node for path, node in calls if path == desk)
+    assert len(call.args) == 1 and isinstance(call.args[0], ast.Name)
+    assert call.args[0].id == "canonical"
+    assert any(
+        isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "canonical"
+                                            for t in node.targets)
+        and ast.unparse(node.value) == "root.resolve()"
+        for node in ast.walk(ast.parse(_read(desk)))
+    )
 
 
 def test_consumer_locks_projects_dir_constant():

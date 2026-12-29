@@ -360,12 +360,12 @@ TEST_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "alts": [],
     },
     "ancova": {
-        "why": "协方差分析（ANCOVA）在方差分析的基础上纳入连续协变量，在统计上控制协变量的影响后比较组间差异，提高统计检验力。",
+        "why": "协方差分析（ANCOVA）纳入连续协变量，在相同的协变量取值上比较各组的预测均值。",
         "steps": [
-            "检验回归斜率同质性假设",
-            "执行ANCOVA（Type III SS）",
-            "比较调整后均值（排除协变量影响）",
-            "若组间差异显著 → 进行事后比较",
+            "核对各组协变量的取值范围，另行检查回归斜率同质性",
+            "拟合共同斜率模型，按偏平方和检验组间差异",
+            "将协变量固定在分析样本的总体均值，比较调整后均值",
+            "如需判断具体组别的差异，按研究计划另做对比并处理多重检验",
         ],
         "guide": "调整后均值是'假设所有组在协变量上相等时'的估计均值。η²p 反映排除协变量效应后的组间差异效应量。",
         "alts": ["分层回归 — 同样可以控制协变量，且更灵活"],
@@ -376,12 +376,13 @@ TEST_TEMPLATES: Dict[str, Dict[str, Any]] = {
             "标准化所有变量以得到完全标准化系数（β）",
             "检验路径a（X→M）和路径b（M→Y）",
             "计算间接效应a*b",
-            "执行 Bootstrap 重采样，按实际有效次数计算偏差校正 95% 置信区间",
+            "按配对个案进行 Bootstrap 重抽，按所选方法和置信水平计算区间",
             "若Bootstrap CI不包含0 → 中介效应显著",
         ],
         "guide": (
-            "仅使用Bootstrap偏差校正置信区间判断中介效应显著性，不再依赖Baron & Kenny逐步法或Sobel检验。"
-            "CI不包含0：中介效应显著。中介效应占比 = 间接效应/总效应 × 100%。"
+            "按所选的 Bootstrap 区间判断各条间接效应，报告有效重抽次数和区间方法。"
+            "区间不含零时，该路径达到所选显著性水平。总效应可区分于数值零且直接与间接效应没有相互抵消时，"
+            "才将总间接效应除以总效应解释为占比。"
             "支持多个并列中介变量，可同时报告各特定间接效应和总间接效应。"
             "所有系数为完全标准化β，便于跨研究比较。"
         ),
@@ -393,11 +394,11 @@ TEST_TEMPLATES: Dict[str, Dict[str, Any]] = {
             "中心化X和M（减少共线性）",
             "构建交互项 X×M",
             "回归 Y ~ X + M + X×M",
-            "交互项显著 → 简单斜率分析（±1SD）",
+            "核对连续调节变量的条件斜率，二分类变量仅比较实际两组",
             "报告Cohen's f²（交互效应量）",
         ],
         "guide": (
-            "交互项p < 0.05 → 调节效应显著。"
+            "交互项的 p 值小于预设显著性水平时，才据此报告显著调节效应。"
             "简单斜率分析显示在不同调节变量水平上X→Y的关系如何变化。"
             "Cohen's f²交互效应量：0.02小/0.15中/0.35大。"
         ),
@@ -421,6 +422,8 @@ def generate_reasoning(output: Dict[str, Any]) -> AnalysisReasoning:
     4. 组装成完整的 AnalysisReasoning
     """
     test_type = output.get("test_type", "")
+    if test_type == "exploratory_factor_analysis":
+        test_type = "efa"
     test_name_zh = output.get("test_name_zh", "")
     plan = output.get("plan")
     result = output.get("result")
@@ -526,21 +529,25 @@ def _build_requirements(tmpl: dict, plan, result, test_type: str) -> List[StepCh
         from src.output.mediation_summary import bootstrap_count, valid_intervals
 
         reqs.append(StepCheck("Bootstrap", bootstrap_count(result) or "未记录次数",
-                              bool(valid_intervals(result)), "核对有效次数和各间接效应的偏差校正区间"))
+                              bool(valid_intervals(result)), "核对有效次数及所选方法下各条间接效应的区间"))
 
     elif test_type == "moderation":
-        reqs.append(StepCheck("交互项", "检验X×M交互项显著性", True, "交互项显著是调节成立的前提"))
+        p = getattr(result, "interaction_p", None)
+        level = getattr(result, "confidence_level", .95)
+        reqs.append(StepCheck("交互项", f"{100*level:g}% 置信水平，α = {1-level:g}",
+                              p is not None, "通过交互项检验调节作用，不能仅比较两组的显著性标签"))
 
     elif test_type == "efa":
-        kmo = result.kmo if result and hasattr(result, "kmo") else 0
-        passed_kmo = kmo >= 0.6
-        reqs.append(StepCheck("KMO抽样充分性", f"KMO={kmo}", passed_kmo,
-                    "KMO ≥ 0.80良好/0.70中等/0.60勉强"))
-        reqs.append(StepCheck("Bartlett球性检验", "p < 0.05", True, "相关矩阵不是单位矩阵"))
-        reqs.append(StepCheck("样本量", "N ≥ 5×题目数", True, "最好≥100-200"))
+        from src.analysis.efa_evidence import Diagnostics
+
+        diag = Diagnostics(result)
+        reqs.append(StepCheck("KMO抽样充分性", f"KMO={diag.kmo_text}", diag.kmo_ok, "参考标准为 KMO ≥ 0.60"))
+        reqs.append(StepCheck("Bartlett球性检验", diag.p_text, diag.bartlett_ok, "参考标准为 p < 0.05"))
+        reqs.append(StepCheck("样本量", f"N={diag.n or '未提供'}，题目数={diag.items or '未提供'}",
+                              diag.sample_ok, "本工具要求至少 100 例且不少于题目数的 5 倍"))
 
     elif test_type == "ancova":
-        reqs.append(StepCheck("回归斜率同质", "协变量与DV关系在各组中应相似", True, "需检验组×协变量交互"))
+        reqs.append(StepCheck("回归斜率同质", "尚未检验", False, "需另行检验组别与协变量的交互"))
 
     return reqs
 
@@ -578,25 +585,17 @@ def _build_assumption_checks(result, assumptions: dict) -> List[StepCheck]:
             f"W={sp.get('statistic', '')}, p={sp.get('p_value', '')}",
         ))
 
-    # KMO（EFA）
-    if hasattr(result, "kmo"):
-        kmo = result.kmo
-        checks.append(StepCheck(
-            "KMO抽样充分性",
-            "通过" if kmo >= 0.6 else "未通过",
-            kmo >= 0.6,
-            f"KMO={kmo}",
-        ))
+    if (hasattr(result, "kmo") or hasattr(result, "bartlett_p")
+            or isinstance(result, dict) and ("kmo" in result or "bartlett_p" in result)):
+        from src.analysis.efa_evidence import Diagnostics
 
-    # Bartlett（EFA）
-    if hasattr(result, "bartlett_p"):
-        bp = result.bartlett_p
-        checks.append(StepCheck(
-            "Bartlett球性检验",
-            "通过" if bp < 0.05 else "未通过",
-            bp < 0.05,
-            f"χ²={getattr(result, 'bartlett_chi2', '')}, p={bp}",
-        ))
+        diag = Diagnostics(result)
+        for title, value, passed, detail in (
+            ("KMO抽样充分性", diag.kmo, diag.kmo_ok, f"KMO={diag.kmo_text}"),
+            ("Bartlett球性检验", diag.p, diag.bartlett_ok, diag.bartlett),
+        ):
+            status = "未提供" if value is None else ("通过" if passed else "未通过")
+            checks.append(StepCheck(title, status, passed, detail))
 
     # 共线性（回归）
     if hasattr(result, "vif_table") and result.vif_table is not None:

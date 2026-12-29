@@ -60,7 +60,7 @@ echo.
 
 :: --- 4. 验证核心模块 ---
 echo [4/5] 验证核心模块...
-python -c "import streamlit; import pandas; import scipy; import statsmodels; print('核心模块 OK')" 2>logs\verify.log
+python -c "import streamlit, pandas, scipy, statsmodels, fastapi, uvicorn, webview, pyarrow.parquet, multipart; from pathlib import Path; from src.desk.bundle import verify_bundle; verify_bundle(Path('desktop/dist')); print('核心模块 OK')" 2>logs\verify.log
 if errorlevel 1 (
     echo [错误] 核心模块验证失败。
     echo   详情见 logs\verify.log 和 logs\install_diagnosis.txt
@@ -83,8 +83,8 @@ echo.
 echo ========================================
 echo   安装完成！
 echo.
-echo   启动方式：双击 run.bat
-echo   或命令行：.venv\Scripts\streamlit run app.py
+echo   启动方式：双击 run-desk.bat 或使用桌面上的心理分析系统
+echo   浏览器模式：run-desk.bat --browser
 echo ========================================
 echo.
 pause

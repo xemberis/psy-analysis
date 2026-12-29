@@ -14,6 +14,7 @@ from src.analysis.correlation import CorrResult
 from src.analysis.chi_square import ChiSquareResult
 from src.analysis.reliability import ReliabilityResult
 from src.analysis.cfa import CFAResult
+from src.analysis.logistic_regression import LogisticResult
 from src.analysis.sem import SEMResult
 from src.analysis.hlm import HLMResult
 from src.analysis.cmv import CMVResult
@@ -206,7 +207,7 @@ def _render_correlation_result(result: CorrResult):
             audit, hide_index=True, width="stretch",
             column_config={
                 name: st.column_config.NumberColumn(format="%.3f")
-                for name in ("相关系数", "95% CI 下限", "95% CI 上限") if name in audit
+                for name in ("相关系数", f"{result.confidence_label} CI 下限", f"{result.confidence_label} CI 上限") if name in audit
             },
         )
         st.download_button(
@@ -279,14 +280,36 @@ def render_result_table(result):
     elif isinstance(result, CorrResult):
         _render_correlation_result(result)
 
+    elif getattr(result, "test_type", None) in ("manova", "mancova"):
+        from src.output.manova_summary import manova_tables
+        for note in (result.missing_warning, result.warning):
+            if note:
+                st.warning(note)
+        st.caption("逐项检验与联合模型使用相同的样本。逐项 p 值未校正，仅供探索。")
+        for title, table in manova_tables(result).items():
+            st.caption(title)
+            st.dataframe(table, width="stretch", hide_index=True)
+
+    elif isinstance(result, AdvancedResult) and result.test_type == "ancova":
+        from src.output.result_tables import result_tables
+
+        for note in (result.missing_warning, result.warning):
+            if note:
+                st.warning(note)
+        st.caption("使用各组共同的回归斜率。均值区间为逐组区间，不能代替组间差异检验。")
+        for title, frame in result_tables(result).items():
+            st.caption(title)
+            st.dataframe(frame, width="stretch", hide_index=True)
+
     elif isinstance(result, AdvancedResult) and result.test_type == "mediation":
-        from src.output.mediation_summary import interval_table
+        from src.output.mediation_summary import interval_info, interval_table
 
         if result.missing_warning:
             st.warning(result.missing_warning)
         intervals = interval_table(result)
         if intervals is not None:
-            st.caption("间接效应与偏差校正区间。含「尝试次数」的表中，Bootstrap n 为有效次数。")
+            level, method = interval_info(result)
+            st.caption(f"间接效应与 {level} Bootstrap {method}区间。Bootstrap n 为有效次数。")
             st.dataframe(intervals, width="stretch", hide_index=True)
         with st.expander("路径系数和模型摘要"):
             for table in (result.coef_table, result.model_summary):
@@ -301,7 +324,7 @@ def render_result_table(result):
         r_cols = st.columns(4)
         r_cols[0].metric("χ²", f"{result.chi_sq:.3f}")
         r_cols[1].metric("df", str(result.df))
-        r_cols[2].metric("p", f"{result.p_value:.4f}")
+        r_cols[2].metric("p", group_p_text(result.p_value).removeprefix("p ").removeprefix("= "))
         # 显示效应量 + 95% CI（Phase 1.3 新增）
         es_text = f"{result.effect_size:.3f}"
         if (result.effect_size_ci_lower is not None
@@ -311,11 +334,24 @@ def render_result_table(result):
                 f"{result.effect_size_ci_upper:.3f}]"
             )
         r_cols[3].metric(result.effect_size_name, es_text)
+        if result.yates_corrected:
+            st.caption("检验采用 Yates 连续性校正，V 及其区间使用未校正的 Pearson χ²。")
         if result.warning:
             st.warning(result.warning)
 
     elif isinstance(result, ReliabilityResult):
         _render_reliability(result)
+
+    elif isinstance(result, LogisticResult):
+        from src.output.logistic_summary import direction_text, logistic_tables
+        st.info(direction_text(result))
+        st.caption(f"样本内正确率 {result.accuracy:.1%}，多数类基线 {result.baseline_accuracy:.1%}。未评估样本外表现。")
+        for title, frame in logistic_tables(result).items():
+            if title == "回归提示":
+                st.warning(result.warning)
+                continue
+            st.caption(title)
+            st.dataframe(frame.astype("string").fillna(""), width="stretch", hide_index=title != "分类表")
 
     elif isinstance(result, CFAResult):
         _render_cfa(result)
@@ -370,11 +406,24 @@ def _render_reliability(r: ReliabilityResult):
     if not r.is_estimable:
         st.warning(f"{sym} 无法估计，请核对有效作答和测量变异。")
         return
+    if r.agreement_design:
+        st.caption(r.agreement_design)
+        if r.kappa_weights and r.category_order:
+            st.caption(" → ".join(map(str, r.category_order)))
+    if r.bootstrap_requested:
+        st.caption(f"有效重抽 {r.bootstrap_valid}/{r.bootstrap_requested} 次，随机种子 {r.bootstrap_seed}。")
     cols = st.columns(4 if r.has_interval else 2)
-    cols[0].metric(sym, f"{r.alpha:.3f}")
+    def number(value):
+        if r.test_type in ("test_retest", "split_half", "cronbach_alpha", "mcdonald_omega"):
+            from src.analysis.reliability import retest_text
+
+            return retest_text(value)
+        return f"{value:.3f}"
+
+    cols[0].metric(sym, number(r.estimate if r.test_type in ("test_retest", "split_half", "cronbach_alpha", "mcdonald_omega") else r.alpha))
     if r.has_interval:
-        cols[1].metric("95% CI 下限", f"{r.ci_lower:.3f}")
-        cols[2].metric("95% CI 上限", f"{r.ci_upper:.3f}")
+        cols[1].metric(f"{r.confidence_label} CI 下限", number(r.ci_lower))
+        cols[2].metric(f"{r.confidence_label} CI 上限", number(r.ci_upper))
     else:
         st.caption("本次分析未估计置信区间。")
     cols[-1].metric("样本量", str(r.n_cases))
@@ -405,38 +454,39 @@ def _render_cfa(r: CFAResult):
             st.dataframe(r.loadings, width="stretch")
         return
 
-    # 拟合指标卡片（阈值统一引自 src.analysis.thresholds 单源）
-    fit_cols = st.columns(4)
-    fit_cols[0].metric(
-        "CFI", f"{r.cfi:.3f}",
-        delta="≥.95 良好" if r.cfi >= _TH_CFA.good else ("≥.90 可接受" if r.cfi >= _TH_CFA.acceptable else "偏低"),
-    )
-    fit_cols[1].metric(
-        "TLI", f"{r.tli:.3f}",
-        delta="≥.95 良好" if r.tli >= _TH_TLI.good else ("≥.90 可接受" if r.tli >= _TH_TLI.acceptable else "偏低"),
-    )
-    fit_cols[2].metric(
-        "RMSEA", f"{r.rmsea:.3f}",
-        delta="≤.05 良好" if r.rmsea <= _TH_RMSEA.good else ("≤.08 可接受" if r.rmsea <= _TH_RMSEA.acceptable else "偏高"),
-        delta_color="inverse",
-    )
-    if r.srmr is not None and math.isfinite(float(r.srmr)):
-        srmr_cut = f"{_TH_SRMR.good:.2f}".lstrip("0")
-        fit_cols[3].metric(
-            "SRMR", f"{r.srmr:.3f}",
-            delta=f"≤{srmr_cut} 良好" if r.srmr <= _TH_SRMR.good else "偏高",
+    if r.chi2_df > 0 and all(math.isfinite(x) for x in (r.cfi, r.tli, r.rmsea)):
+        # 拟合指标卡片（阈值统一引自 src.analysis.thresholds 单源）
+        fit_cols = st.columns(4)
+        fit_cols[0].metric(
+            "CFI", f"{r.cfi:.3f}",
+            delta="≥.95 良好" if r.cfi >= _TH_CFA.good else ("≥.90 可接受" if r.cfi >= _TH_CFA.acceptable else "偏低"),
+        )
+        fit_cols[1].metric(
+            "TLI", f"{r.tli:.3f}",
+            delta="≥.95 良好" if r.tli >= _TH_TLI.good else ("≥.90 可接受" if r.tli >= _TH_TLI.acceptable else "偏低"),
+        )
+        fit_cols[2].metric(
+            "RMSEA", f"{r.rmsea:.3f}",
+            delta="≤.05 良好" if r.rmsea <= _TH_RMSEA.good else ("≤.08 可接受" if r.rmsea <= _TH_RMSEA.acceptable else "偏高"),
             delta_color="inverse",
         )
-    else:
-        fit_cols[3].metric("SRMR", "—", delta="不可用", delta_color="off")
+        if r.srmr is not None and math.isfinite(float(r.srmr)):
+            srmr_cut = f"{_TH_SRMR.good:.2f}".lstrip("0")
+            fit_cols[3].metric(
+                "SRMR", f"{r.srmr:.3f}",
+                delta=f"≤{srmr_cut} 良好" if r.srmr <= _TH_SRMR.good else "偏高",
+                delta_color="inverse",
+            )
+        else:
+            fit_cols[3].metric("SRMR", "—", delta="不可用", delta_color="off")
 
-    has_rmsea_ci = (r.rmsea_ci_upper > 0 or r.rmsea_ci_lower > 0)
-    sub_cols = st.columns(4 if has_rmsea_ci else 3)
-    sub_cols[0].metric("χ²", f"{r.chi2:.3f}")
-    sub_cols[1].metric("df", str(r.chi2_df))
-    sub_cols[2].metric("p", f"{r.chi2_p:.4f}")
-    if has_rmsea_ci:
-        sub_cols[3].metric("RMSEA 90% CI", f"[{r.rmsea_ci_lower:.3f}, {r.rmsea_ci_upper:.3f}]")
+        has_rmsea_ci = "RMSEA 90% CI (LB)" in (r.fit_indices or {})
+        sub_cols = st.columns(4 if has_rmsea_ci else 3)
+        sub_cols[0].metric("χ²", f"{r.chi2:.3f}")
+        sub_cols[1].metric("df", str(r.chi2_df))
+        sub_cols[2].metric("p", f"{r.chi2_p:.4f}")
+        if has_rmsea_ci:
+            sub_cols[3].metric("RMSEA 90% CI", f"[{r.rmsea_ci_lower:.3f}, {r.rmsea_ci_upper:.3f}]")
 
     if r.fit_summary_zh:
         if r.fit_good:
@@ -495,16 +545,18 @@ def _render_cfa(r: CFAResult):
 
 def _render_process_advanced(r: AdvancedResult):
     """渲染调节效应（含 JN）、链式中介（Model 6）与有调节的中介（PROCESS）。"""
+    if r.missing_warning:
+        st.caption(r.missing_warning)
     if r.warning:
         if r.warning.startswith("✅"):
             st.success(r.warning)
         else:
             st.warning(r.warning)
     if r.imm_table is not None and not r.imm_table.empty:
-        st.caption("**有调节的中介指数（IMM）：**")
+        st.caption("**有调节的中介指数（IMM）**" if "IMM" in str(r.effect_size_name) else "**条件间接效应差**")
         st.dataframe(r.imm_table.astype("string").fillna(""), width="stretch", hide_index=True)
     if r.conditional_indirect is not None and not r.conditional_indirect.empty:
-        st.caption("**不同调节变量水平下的条件间接效应（95% Bootstrap CI）：**")
+        st.caption(f"**不同调节变量水平下的条件间接效应（{100*r.confidence_level:g}% Bootstrap CI）**")
         st.dataframe(r.conditional_indirect.astype("string").fillna(""), width="stretch", hide_index=True)
     elif r.bootstrap_ci is not None and not r.bootstrap_ci.empty:
         st.caption("**Bootstrap 间接效应区间：**")
@@ -513,13 +565,17 @@ def _render_process_advanced(r: AdvancedResult):
         st.caption("**间接路径差值对比：**")
         st.dataframe(r.contrasts.astype("string").fillna(""), width="stretch", hide_index=True)
     if r.simple_slopes is not None and not r.simple_slopes.empty:
-        st.caption("**简单斜率检验（-1SD / M / +1SD）：**")
+        level = getattr(r, "confidence_level", .95)
+        st.caption(f"**简单斜率检验（{100*level:g}% 逐点置信区间）**")
+        if "X均值处预测值" in r.simple_slopes:
+            st.caption("图中的预测值将控制变量固定在样本均值。二分类调节变量仅显示观测到的两组。")
         st.dataframe(r.simple_slopes, width="stretch", hide_index=True)
     if r.jn_result:
         bounds = r.jn_result.get("bounds_in_range") or []
         pct = r.jn_result.get("pct_significant", 0.0)
-        b_txt = "、".join(f"{b:.3f}" for b in bounds) if bounds else "观测范围内无临界转换点"
-        st.info(f"Johnson-Neyman 显著域：临界点 = {b_txt}；样本中斜率显著占比 = {pct:.1f}%。")
+        b_txt = "、".join(f"{b:.6g}" for b in bounds) if bounds else "观测范围内无临界转换点"
+        st.info(f"Johnson–Neyman 显著域的临界点为 {b_txt}。"
+                f"按逐点区间判断，{pct:.1f}% 的观测值位于显著域。该比例不表示有多少人的效应显著。")
     with st.expander("路径系数与模型摘要", expanded=False):
         if r.coef_table is not None and not r.coef_table.empty:
             st.dataframe(r.coef_table.astype("string").fillna(""), width="stretch", hide_index=True)
@@ -529,19 +585,20 @@ def _render_process_advanced(r: AdvancedResult):
 
 def _render_cmv(r: CMVResult):
     """渲染共同方法偏差检验（Harman + ULMC）。"""
+    from src.analysis.cmv import harman_pct, display_comparison
     cols = st.columns(4)
-    cols[0].metric("Harman 首因子方差%", f"{r.harman_first_factor_pct:.2f}%", delta="<40% 通过" if r.harman_pass else "≥40% 预警")
+    cols[0].metric("第一主成分解释率", harman_pct(r.harman_first_factor_pct)+"%", delta="<40% 参考线" if r.harman_pass else "≥40% 预警")
     cols[1].metric("首因子特征值", f"{r.harman_first_eigenvalue:.3f}")
     cols[2].metric("特征值>1 因子数", str(r.harman_n_factors_gt1))
     cols[3].metric("有效样本 N", str(r.n_obs))
     if r.apa_text_zh:
         if r.harman_pass and (r.ulmc_pass is not False):
-            st.success(r.apa_text_zh)
+            st.info(r.apa_text_zh)
         else:
             st.warning(r.apa_text_zh)
     if r.ulmc_comparison is not None and not r.ulmc_comparison.empty:
         st.caption("**ULMC 控制未测单一方法潜因子法模型对比：**")
-        st.dataframe(r.ulmc_comparison.astype("string").fillna(""), width="stretch", hide_index=True)
+        st.dataframe(display_comparison(r.ulmc_comparison).astype("string").fillna(""), width="stretch", hide_index=True)
     for w in r.warnings or []:
         st.caption(f"ℹ️ {w}")
 
@@ -568,18 +625,22 @@ def _render_invariance(r: InvarianceResult):
 
 def _render_meta_analysis(r: MetaResult):
     """渲染元分析汇总指标、异质性与发表偏倚诊断。"""
+    r = r.full_precision()
     cols = st.columns(4)
-    cols[0].metric("汇总效应量", f"{r.pooled_effect:.3f}", delta=f"95% CI [{r.ci_lower:.3f}, {r.ci_upper:.3f}]")
-    cols[1].metric("纳入研究数 k", str(r.k))
+    cols[0].metric("汇总效应量", group_number(r.pooled_effect),
+                   delta=f"{r.ci_label} {group_interval(r.ci_lower, r.ci_upper)}", delta_color="off")
+    cols[1].metric("研究数 k", str(r.k))
     cols[2].metric("异质性 I²", f"{r.i_squared:.1f}%")
-    cols[3].metric("组间方差 τ²", f"{r.tau_squared:.4f}")
+    cols[3].metric("研究间方差 τ²", group_number(r.tau_squared, 4))
+    for warning in r.diagnostics:
+        st.caption(warning)
     if r.egger_test:
         eg = r.egger_test
-        st.caption(f"Egger 回归检验：intercept = {eg['intercept']:.3f}, t({eg['df']}) = {eg['t']:.3f}, p = {eg['p']:.4f}"
+        st.caption(f"Egger 回归检验：intercept = {eg['intercept']:.3f}, t({eg['df']}) = {eg['t']:.3f}, {group_p_text(eg['p'])}"
                    + ("（⚠ 存在发表偏倚风险）" if eg["bias_detected"] else "（✅ 未发现显著发表偏倚）"))
     if r.trim_and_fill:
         tf = r.trim_and_fill
-        st.caption(f"Trim-and-Fill 剪补法：插补 k0 = {tf['k0']} 篇，校正后效应 = {tf['adjusted_effect']:.3f} [{tf['ci_lower']:.3f}, {tf['ci_upper']:.3f}]")
+        st.caption(f"Trim-and-Fill 剪补法：插补 k0 = {tf['k0']} 篇，校正后效应 = {group_number(tf['adjusted_effect'])}，{r.ci_label} {group_interval(tf['ci_lower'], tf['ci_upper'])}")
     if r.failsafe_n:
         fs = r.failsafe_n
         st.caption(f"Rosenthal 失安全数：N_fs = {fs['failsafe_n']}（稳健基准 5k+10 = {fs['threshold_5k_plus_10']}）")
@@ -596,12 +657,23 @@ def _render_longitudinal(r: LongitudinalResult):
         cols[3].metric("SRMR", f"{fit['SRMR']:.3f}" if "SRMR" in fit else "—")
     if r.apa_text_zh:
         st.info(r.apa_text_zh)
+    from src.analysis.group_sample import group_number, group_p_text
+    def display(frame):
+        result = frame.copy()
+        for name in frame:
+            if pd.api.types.is_numeric_dtype(frame[name]):
+                fmt = group_p_text if name == "p" else group_number
+                result[name] = frame[name].map(lambda v: fmt(v) if pd.notna(v) else "—")
+        return result.astype("string").fillna("—")
+    times = getattr(r,"time_scores",None)
+    if times:
+        st.caption("测量时间按波次排列为 " + "、".join(f"{t:g}" for t in times))
     if r.growth_params is not None and not r.growth_params.empty:
-        st.caption("**潜增长参数估计：**")
-        st.dataframe(r.growth_params.astype("string").fillna(""), width="stretch", hide_index=True)
+        st.caption("**潜增长参数估计**")
+        st.dataframe(display(r.growth_params), width="stretch", hide_index=True)
     if r.path_table is not None and not r.path_table.empty:
-        st.caption("**纵向路径系数：**")
-        st.dataframe(r.path_table.astype("string").fillna(""), width="stretch", hide_index=True)
+        st.caption("**纵向路径系数**")
+        st.dataframe(display(r.path_table), width="stretch", hide_index=True)
     for w in r.warnings or []:
         st.caption(f"ℹ️ {w}")
 
@@ -646,8 +718,10 @@ def _render_sem(r: SEMResult):
         st.dataframe(r.path_coefficients.astype("string").fillna(""), width="stretch", hide_index=True)
 
     if r.indirect_effects is not None and not r.indirect_effects.empty:
-        st.caption("**间接效应与 Bootstrap 95% 置信区间：**")
-        st.dataframe(r.indirect_effects.astype("string").fillna(""), width="stretch", hide_index=True)
+        from src.output.latent_summary import latent_tables
+        st.caption(f"**间接效应与非标准化乘积的 {100*r.confidence:g}% Bootstrap 百分位区间**"
+                   if r.n_bootstrap else "**间接效应（未启用 Bootstrap）**")
+        st.dataframe(latent_tables(r)["间接效应"].astype("string").fillna(""), width="stretch", hide_index=True)
 
     if r.r_squared:
         r2_df = pd.DataFrame([{"内生潜变量": k, "R²": v} for k, v in r.r_squared.items()])
@@ -677,9 +751,10 @@ def _render_hlm(r: HLMResult):
         st.caption("**固定效应估计：**")
         st.dataframe(r.fixed_effects, width="stretch", hide_index=True)
 
-    var_cols = st.columns(2)
-    var_cols[0].metric("组间方差 (τ₀₀)", f"{r.random_effect_var:.4f}")
-    var_cols[1].metric("组内残差方差 (σ²)", f"{r.residual_var:.4f}")
+    if r.is_mixedlm:
+        var_cols = st.columns(2)
+        var_cols[0].metric("随机截距方差 (τ₀₀)", f"{r.random_effect_var:.4f}")
+        var_cols[1].metric("组内残差方差 (σ²)", f"{r.residual_var:.4f}")
 
     if r.random_effects is not None and not r.random_effects.empty:
         with st.expander("各组随机截距估计（前 20 组）"):
@@ -705,7 +780,7 @@ def _htmt_color(val):
 def _render_validity(r: ValidityResult):
     """渲染效度结果：主指标 + 明细表 + 解读"""
     if r.test_type == "cvi":
-        st.metric("S-CVI/Ave", f"{r.main_value:.3f}",
+        st.metric("S-CVI/Ave", f"{r.main_value:.9g}",
                   delta=f"{r.n_cases} 位专家")
     elif r.test_type == "ave":
         st.metric("AVE 均值", f"{r.main_value:.3f}",
@@ -716,20 +791,22 @@ def _render_validity(r: ValidityResult):
         else:
             st.warning("⚠ Fornell-Larcker 区分效度未通过")
     elif r.test_type == "discriminant_htmt":
-        st.metric("最大 HTMT", f"{r.main_value:.3f}",
-                  delta="≤0.85 通过" if r.main_value <= 0.85 else "超阈值",
+        st.metric("最大 HTMT", f"{r.main_value:.9g}",
+                  delta=(f"≤{r.htmt_threshold:g} 通过" if r.fornell_larcker_pass
+                         else f"超过 {r.htmt_threshold:g}"),
                   delta_color="inverse")
     elif r.test_type == "criterion_validity":
         cols = st.columns(4)
         cols[0].metric("r", f"{r.criterion_r:.3f}")
-        cols[1].metric("p", f"{r.criterion_p:.4f}")
+        cols[1].metric("p", group_p_text(r.criterion_p, 4).removeprefix("p ").removeprefix("= "))
         cols[2].metric("n", str(r.n_cases))
-        cols[3].metric("95% CI", f"[{r.criterion_ci_lower:.3f}, {r.criterion_ci_upper:.3f}]")
+        level = getattr(r, "criterion_confidence", .95)
+        cols[3].metric(f"{level*100:g}% CI", group_interval(r.criterion_ci_lower, r.criterion_ci_upper))
     elif r.test_type == "known_groups_validity":
         cols = st.columns(4)
         stat_sym = "t" if r.known_groups_test == "ttest" else "F"
         cols[0].metric(stat_sym, f"{r.known_groups_stat:.3f}")
-        cols[1].metric("p", f"{r.known_groups_p:.4f}")
+        cols[1].metric("p", group_p_text(r.known_groups_p, 4).removeprefix("p ").removeprefix("= "))
         cols[2].metric(r.known_groups_effect_name, f"{r.known_groups_effect_size:.3f}")
         cols[3].metric("n", str(r.n_cases))
 

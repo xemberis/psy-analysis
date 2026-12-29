@@ -9,6 +9,12 @@ import re
 
 import pandas as pd
 
+from src.analysis.cfa import CFAResult
+from src.analysis.sem import SEMResult
+from src.analysis.logistic_regression import LogisticResult
+from src.output.logistic_summary import logistic_tables
+from src.output.latent_summary import latent_tables
+from src.analysis.longitudinal import LongitudinalResult
 from src.analysis.anova import ANOVAResult
 from src.analysis.chi_square import ChiSquareResult
 from src.analysis.correlation import CorrResult
@@ -27,6 +33,17 @@ def _nonempty(frame):
 def result_tables(result, *, matrices=False):
     """允许导出的结果字段显式列出。避免把回归诊断的逐人记录等混入汇总。"""
     tables = {}
+    if getattr(result, "test_type", None) in ("manova", "mancova"):
+        from src.output.manova_summary import manova_tables
+        return manova_tables(result)
+    if getattr(result, "test_type", None) == "ancova" and getattr(result, "covariate_means", None):
+        blocks = {"组间与协变量检验": result.model_summary, "调整后均值": result.coef_table}
+        blocks["调整位置"] = pd.DataFrame(list(result.covariate_means.items()), columns=["协变量", "总体样本均值"])
+        return {name: frame for name, frame in blocks.items() if _nonempty(frame)}
+    if isinstance(result, LogisticResult):
+        return logistic_tables(result)
+    if isinstance(result, (CFAResult, SEMResult)):
+        return latent_tables(result)
     if isinstance(result, CorrResult):
         tables["逐对相关结果"] = correlation_audit_rows(result)
         if matrices:
@@ -57,16 +74,73 @@ def result_tables(result, *, matrices=False):
     elif isinstance(result, ANOVAResult):
         tables["方差分析表"] = result.table
         tables["校正后方差分析表"] = result.corrected_table
+        if result.test_type == "mixed" and result.n_subjects:
+            tables["混合设计样本记录"] = pd.DataFrame([{
+                "被试数": result.n_subjects, "平方和类型": "II", "置信水平": result.confidence_level,
+                "分层重抽次数": result.bootstrap_requested, "随机种子": result.bootstrap_seed,
+                "计划比较数": result.planned_comparisons,
+            }])
+            if result.sphericity:
+                tables["球形性检验"] = pd.DataFrame([result.sphericity])
+        if result.test_type == "repeated" and result.n_subjects:
+            from src.analysis.anova import repeated_inference
+            v1, v2, p = repeated_inference(result)
+            tables["重复测量报告"] = pd.DataFrame([{
+                "被试数": result.n_subjects, "被试间 SS": result.ss_subject,
+                "校正": "Greenhouse-Geisser" if result.corrected_table is not None else "无",
+                "报告 df1": v1, "报告 df2": v2, "报告 p": p, "ηG²": result.effect_size,
+                "置信水平": result.confidence_level, "ηG² 下限": result.ci_lower, "ηG² 上限": result.ci_upper,
+                "整行重抽次数": result.bootstrap_requested, "有效次数": result.bootstrap_valid,
+                "随机种子": result.bootstrap_seed,
+            }])
+            if result.sphericity:
+                tables["球形性检验"] = pd.DataFrame([result.sphericity])
     elif isinstance(result, NonParamResult):
-        tables["非参数检验"] = pd.DataFrame([{
-            "方法": result.test_type, "统计量": result.statistic, "p": result.p_value,
-        }])
+        row = {"方法": result.test_type, "统计量": result.statistic, "p": result.p_value}
+        if result.test_type in ("friedman", "kruskal_wallis") and result.group_stats is not None:
+            row["自由度"] = len(result.group_stats)-1
+        if result.dunn_p_column:
+            row["Dunn 判定列"] = result.dunn_p_column
+        tables["非参数检验"] = pd.DataFrame([row])
     elif isinstance(result, ReliabilityResult):
-        tables["信度结果"] = pd.DataFrame([{
-            "方法": result.test_type, "主指标": result.alpha, "区间下限": result.ci_lower,
-            "区间上限": result.ci_upper, "样本量": result.n_cases, "题目数": result.n_items,
-        }])
+        row = {
+            "方法": result.test_type, "主指标": result.estimate if result.is_estimable else None,
+            "置信水平": result.confidence_label if result.has_interval else None,
+            "区间方法": result.ci_method.strip() if result.has_interval else None,
+            "区间下限": result.ci_lower if result.has_interval else None,
+            "区间上限": result.ci_upper if result.has_interval else None,
+            "样本量": result.n_cases, "题目数": result.n_items,
+        }
+        if result.test_type in ("icc", "cohens_kappa", "fleiss_kappa"):
+            row["评分者数"] = row.pop("题目数")
+            row["设计"] = result.agreement_design
+            if result.icc_type:
+                row["ICC 类型"] = result.icc_type
+            if result.kappa_weights and result.category_order:
+                row["类别顺序"] = " → ".join(map(str, result.category_order))
+        if result.bootstrap_requested:
+            row.update({"请求重抽": result.bootstrap_requested, "有效重抽": result.bootstrap_valid,
+                        "随机种子": result.bootstrap_seed})
+        tables["信度结果"] = pd.DataFrame([row])
         tables["题目分析"] = result.item_stats
+    elif isinstance(result, LongitudinalResult):
+        # Only model summaries and column roles. No individual trajectories.
+        values = {key: v for key,v in result.fit_indices.items() if key not in ("df","p")}
+        tables["纵向模型拟合"] = pd.DataFrame([{
+            "模型":result.subtype, "有效人数":result.n_obs, "波次数":result.n_waves,
+            "置信水平":f"{100*getattr(result,'confidence_level',.95):g}%", **values,
+        }])
+        tables["增长参数"] = result.growth_params
+        tables["纵向路径"] = result.path_table
+        mapping = getattr(result, "column_map", {}) or {}
+        timestamps = getattr(result, "time_scores", []) or []
+        roles = []
+        for alias,name in mapping.items():
+            t = int(alias[1:])-1 if alias.startswith("z") and alias[1:].isdigit() else -1
+            roles.append({"模型列":alias, "原始列":name, "测量时间":timestamps[t] if 0<=t<len(timestamps) else None})
+        tables["测量设置"] = pd.DataFrame(roles)
+        if result.warnings:
+            tables["模型说明"] = pd.DataFrame({"说明":result.warnings})
     if isinstance(result, (TTestResult, ChiSquareResult, ANOVAResult, NonParamResult)):
         effect = {"效应量名称": result.effect_size_name, "效应量": result.effect_size}
         if isinstance(result, TTestResult):
@@ -93,6 +167,13 @@ def result_tables(result, *, matrices=False):
         tables[title] = getattr(result, field, None)
     if getattr(result, "test_type", None) == "mediation":
         tables["Bootstrap 区间"] = interval_table(result)
+    elif getattr(result, "test_type", None) == "serial_mediation":
+        tables["重抽样区间"] = interval_table(result)
+        tables["间接效应差异"] = interval_table(getattr(result, "contrasts", None))
+    elif getattr(result, "test_type", None) == "moderated_mediation":
+        from .conditional_summary import checked_table, index_title
+        tables["条件间接效应"] = checked_table(result, index=False)
+        tables[index_title(result)] = checked_table(result, index=True)
     return {key: value for key, value in tables.items() if _nonempty(value)}
 
 

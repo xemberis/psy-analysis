@@ -532,7 +532,8 @@ def scree_plot(
 def mediation_interval_plot(table: pd.DataFrame) -> go.Figure:
     """单个及并列中介的点估计和实际区间端点。二者独立绘制，允许区间不包含估计值。"""
     from html import escape
-    from src.output.mediation_summary import bootstrap_count, valid_intervals
+    from src.output.mediation_summary import bootstrap_count, valid_intervals, interval_info
+    level, method_label = interval_info(table)
 
     rows = valid_intervals(table)
     if not rows:
@@ -551,21 +552,21 @@ def mediation_interval_plot(table: pd.DataFrame) -> go.Figure:
     fig = go.Figure()
     fig.add_trace(go.Scatter(
         mode="lines", x=segments, y=positions, line=dict(color=COLOR_PALETTE[0], width=3),
-        connectgaps=False, hoverinfo="skip", name="95% 区间",
+        connectgaps=False, hoverinfo="skip", name=f"{level} 区间",
     ))
     fig.add_trace(go.Scatter(
         mode="markers", x=[row["β"] for row in rows], y=list(range(len(rows))),
         marker=dict(color=COLOR_PALETTE[1], size=11, line=dict(width=1, color="white")),
         name="标准化间接效应", customdata=points,
         hovertemplate=("%{customdata[0]}<br>β = %{x:.3f}"
-                       "<br>95% CI [%{customdata[1]}, %{customdata[2]}]<extra></extra>"),
+                       f"<br>{level} CI [%{{customdata[1]}}, %{{customdata[2]}}]<extra></extra>"),
     ))
     fig.add_shape(type="line", xref="x", x0=0, x1=0, yref="paper", y0=0, y1=1,
                   line=dict(color="#667085", dash="dot", width=1.2))
     notes = [bootstrap_count(table)]
     if len(rows) != len(table):
         notes.append(f"{len(table) - len(rows)} 个区间无法核对，未绘制")
-    title = "间接效应与 95% 偏差校正区间"
+    title = f"间接效应与 {level} {method_label}区间"
     if summary := " · ".join(filter(None, notes)):
         title += f"<br><sup>{summary}</sup>"
     fig.update_layout(**_base_layout(title, xlabel="标准化间接效应 β"))
@@ -586,7 +587,9 @@ def mediation_diagram(
 ) -> go.Figure:
     """单中介模型只画实际估计出的四条路径。兼容旧 B 表和当前标准化 β 表。"""
     from html import escape
-    from src.output.mediation_summary import valid_intervals
+    from src.analysis.group_sample import group_interval, group_number
+    from src.output.mediation_summary import valid_intervals, interval_info
+    level, _ = interval_info(bootstrap_ci)
 
     symbol = "β" if "β" in coef_table else "B"
     paths = {}
@@ -637,7 +640,7 @@ def mediation_diagram(
         rows = valid_intervals(frame)
         if rows:
             row = rows[0]
-            notes += [f"间接效应 ab = {row['β']:.3f}", f"95% CI [{row['CI下限']}, {row['CI上限']}]"]
+            notes += [f"间接效应 ab = {group_number(row['β'])}", f"{level} CI {group_interval(row['CI下限'], row['CI上限'])}"]
     fig.add_annotation(x=0.5, y=0.19, text="<br>".join(notes), showarrow=False, font=dict(size=12))
     fig.update_layout(**_base_layout(f"{title}（{symbol}）"))
     axis = dict(range=[0, 1], visible=False, fixedrange=True)
@@ -678,7 +681,7 @@ def johnson_neyman_plot(
     m_name: str = "W",
     title: Optional[str] = None,
 ) -> go.Figure:
-    """Johnson-Neyman 调节效应显著域图（条件斜率曲线 + 95% 置信带 + 临界边界竖线）。"""
+    """Johnson-Neyman 调节效应显著域图（条件斜率曲线 + 逐点置信带 + 临界边界竖线）。"""
     jn_df = jn_result.get("jn_table")
     if not isinstance(jn_df, pd.DataFrame) or jn_df.empty:
         raise ValueError("缺少有效的 Johnson-Neyman 网格数据。")
@@ -689,14 +692,14 @@ def johnson_neyman_plot(
     lo = jn_df["ci_lower"].to_numpy(dtype=float)
     hi = jn_df["ci_upper"].to_numpy(dtype=float)
 
-    # 95% 置信带
+    level = f"{100*jn_result.get('confidence_level', .95):g}%"
     fig.add_trace(go.Scatter(
         x=np.concatenate([w, w[::-1]]),
         y=np.concatenate([hi, lo[::-1]]),
         fill="toself",
         fillcolor="rgba(68, 114, 196, 0.18)",
         line=dict(color="rgba(255,255,255,0)"),
-        name="95% 置信区间",
+        name=f"{level} 逐点置信区间",
         hoverinfo="skip",
     ))
     fig.add_trace(go.Scatter(
@@ -709,13 +712,13 @@ def johnson_neyman_plot(
     for bound in jn_result.get("bounds_in_range") or []:
         fig.add_vline(
             x=float(bound), line_dash="dot", line_color="#C0392B",
-            annotation_text=f"JN = {float(bound):.2f}",
+            annotation_text=f"JN = {float(bound):.6g}",
             annotation_position="top",
         )
 
     pct = jn_result.get("pct_significant", 0.0)
     fig.update_layout(**_base_layout(
-        title or f"Johnson-Neyman 显著域图（显著样本占比 {pct:.1f}%）",
+        title or f"Johnson-Neyman 显著域图（{level} 逐点区间，{pct:.1f}% 的观测值位于显著域）",
         xlabel=f"调节变量 ({m_name})",
         ylabel=f"{x_name} 对因变量的简单斜率",
     ))
@@ -729,30 +732,35 @@ def simple_slopes_plot(
     y_name: str = "Y",
     title: Optional[str] = None,
 ) -> go.Figure:
-    """调节效应简单斜率图（-1SD / M / +1SD 三条直线）。"""
+    """Observed-unit predictions at mean controls, with a relative fallback for legacy tables."""
     if not isinstance(simple_slopes_df, pd.DataFrame) or simple_slopes_df.empty:
         raise ValueError("缺少简单斜率数据。")
+    from src.analysis.group_sample import group_number
 
     fig = go.Figure()
-    x_grid = np.array([-1.0, 0.0, 1.0])
-    x_labels = [f"{x_name} (-1SD)", f"{x_name} (M)", f"{x_name} (+1SD)"]
+    meta = simple_slopes_df.attrs
+    absolute = "X均值处预测值" in simple_slopes_df and "x_grid" in meta and "x_mean" in meta
+    level = float(meta.get("confidence_level", .95))
+    x_grid = np.asarray(meta["x_grid"] if absolute else [-1.,0.,1.])
+    shift = x_grid - float(meta["x_mean"]) if absolute else x_grid
     lvl_col = simple_slopes_df.columns[0]
     for i, (_, row) in enumerate(simple_slopes_df.iterrows()):
-        slope = float(row.get("简单斜率", 0.0))
-        p_val = float(row.get("p", 1.0))
-        sig_tag = "*" if p_val < 0.05 else "ns"
+        slope = float(row["简单斜率"])
+        baseline = float(row["X均值处预测值"]) if absolute else 0.
+        if not np.isfinite([slope, baseline]).all():
+            raise ValueError("简单斜率或预测值不可用。")
+        p_val = float(row.get("p", float("nan")))
+        sig_tag = ("*" if p_val < 1-level else "ns") if np.isfinite(p_val) else "未检验"
         fig.add_trace(go.Scatter(
-            x=x_labels,
-            y=slope * x_grid,
-            mode="lines+markers",
-            name=f"{row[lvl_col]} (b={slope:.3f}, {sig_tag})",
+            x=x_grid, y=baseline+slope*shift, mode="lines+markers",
+            name=f"{row[lvl_col]} (b={group_number(slope)}, {sig_tag})",
             line=dict(color=COLOR_PALETTE[i % len(COLOR_PALETTE)], width=2.5),
             marker=dict(size=8),
         ))
     fig.update_layout(**_base_layout(
-        title or f"{m_name} 的调节效应简单斜率图",
-        xlabel=x_name,
-        ylabel=f"{y_name} 预测变化",
+        title or f"{m_name} 的简单斜率（α = {1-level:g}）",
+        xlabel=x_name if absolute else f"{x_name} 变化量（原单位）",
+        ylabel=f"{y_name} 预测值" if absolute else f"{y_name} 相对变化",
     ))
     return fig
 
@@ -773,24 +781,27 @@ def conditional_indirect_plot(
     lo = cond_df["CI下限"].astype(float).tolist()
     hi = cond_df["CI上限"].astype(float).tolist()
 
+    from src.output.mediation_summary import interval_info
+    level, method_label = interval_info(cond_df)
     fig = go.Figure()
+    # A bias-corrected interval may lie entirely on one side of its point estimate.
     fig.add_trace(go.Scatter(
-        x=labels,
-        y=est,
-        mode="markers+lines",
+        x=labels, y=est, mode="markers+lines",
         marker=dict(size=10, color=COLOR_PALETTE[0]),
-        line=dict(color=COLOR_PALETTE[0], width=2),
-        error_y=dict(
-            type="data",
-            symmetric=False,
-            array=[h - e for h, e in zip(hi, est)],
-            arrayminus=[e - l for e, l in zip(est, lo)],
-        ),
-        name="条件间接效应",
+        line=dict(color=COLOR_PALETTE[0], width=2), name="条件间接效应",
+        customdata=list(zip(lo, hi)),
+        hovertemplate="%{x}<br>β=%{y}<br>" + level + " CI [%{customdata[0]}, %{customdata[1]}]<extra></extra>",
     ))
+    x_lines, y_lines = [], []
+    for text, lower, upper in zip(labels, lo, hi):
+        x_lines.extend((text, text, None))
+        y_lines.extend((lower, upper, None))
+    fig.add_trace(go.Scatter(x=x_lines, y=y_lines, mode="lines+markers",
+                             name=f"{level} 区间", marker=dict(symbol="line-ew", size=7, line=dict(width=1)),
+                             line=dict(color=COLOR_PALETTE[0], width=1.5)))
     fig.add_hline(y=0, line_dash="dash", line_color="gray", opacity=0.7)
     fig.update_layout(**_base_layout(
-        title or f"不同 {w_name} 水平下的条件间接效应（95% Bootstrap CI）",
+        title or f"不同 {w_name} 水平下的条件间接效应（{level} Bootstrap {method_label}区间）",
         xlabel=f"调节变量水平 ({w_name})",
         ylabel="条件间接效应 (β)",
     ))
@@ -798,7 +809,10 @@ def conditional_indirect_plot(
 
 
 def meta_forest_plot(result, title: Optional[str] = None) -> go.Figure:
-    """元分析交互式森林图（各研究效应量+95% CI + 底部汇总菱形）。"""
+    """元分析交互式森林图（各研究效应量和置信区间 + 底部汇总菱形）。"""
+    if hasattr(result, "full_precision"):
+        result = result.full_precision()
+    ci_label = getattr(result, "ci_label", "95% CI")
     labels = list(result.study_labels) + [f"汇总 ({result.model.upper()})"]
     effs = list(result.study_effects) + [float(result.pooled_effect)]
     lo = [float(c[0]) for c in result.study_cis] + [float(result.ci_lower)]
@@ -825,7 +839,7 @@ def meta_forest_plot(result, title: Optional[str] = None) -> go.Figure:
     fig.add_vline(x=0, line_dash="dash", line_color="gray", opacity=0.7)
     fig.update_layout(**_base_layout(
         title or f"元分析森林图 (k={result.k}, I²={result.i_squared:.1f}%)",
-        xlabel=f"效应量 ({result.effect_type}) 及 95% CI",
+        xlabel=f"效应量 ({result.effect_type}) 及 {ci_label}",
         ylabel="研究",
     ))
     fig.update_yaxes(tickvals=y_pos, ticktext=labels)
@@ -834,6 +848,8 @@ def meta_forest_plot(result, title: Optional[str] = None) -> go.Figure:
 
 def meta_funnel_plot(result, title: Optional[str] = None) -> go.Figure:
     """元分析漏斗图（效应量 vs 倒置标准误 + 95% 伪置信边界 + 可选 Trim-and-Fill 补点）。"""
+    if hasattr(result, "full_precision"):
+        result = result.full_precision()
     effs = np.asarray(result.study_effects, dtype=float)
     ses = np.asarray(result.study_ses, dtype=float) if getattr(result, "study_ses", None) else np.array([
         max(1e-4, (c[1] - c[0]) / (2.0 * 1.96)) for c in result.study_cis

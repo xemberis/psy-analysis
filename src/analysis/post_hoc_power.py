@@ -20,6 +20,8 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 import logging
+import math
+from numbers import Integral, Real
 import pandas as pd
 
 from src.experiment_design.power_analysis import calculate_sample_size, PowerResult
@@ -55,29 +57,30 @@ FOOTNOTE = (
 
 def _extract_n_from_output(output: Dict[str, Any]) -> int:
     """从 output 推断样本量。"""
-    # 先从 descriptive 表的 N 列汇总
-    desc = output.get("descriptive")
-    if isinstance(desc, pd.DataFrame) and "N" in desc.columns:
-        try:
-            return int(desc["N"].sum())
-        except Exception as exc:
-            logger.debug("_extract_n_from_output: 统计回退 %s", exc)
-    # ttest result.group_stats 也有 N 列
     result = output.get("result")
-    if result is not None:
-        gs = getattr(result, "group_stats", None)
-        if isinstance(gs, pd.DataFrame) and "N" in gs.columns:
-            try:
-                return int(gs["N"].sum())
-            except Exception as exc:
-                logger.debug("_extract_n_from_output: 统计回退 %s", exc)
-        # 单样本 t / 配对 t 用 df + 2 / df + 1
-        df_attr = getattr(result, "df", None)
-        if isinstance(df_attr, (int, float)) and df_attr > 0:
-            test_type = output.get("test_type", "")
-            if "paired" in test_type or "one_sample" in test_type:
-                return int(df_attr) + 1
-            return int(df_attr) + 2
+    test_type = output.get("test_type")
+    used = getattr(result, "n_used", None)
+    if isinstance(used, Integral) and used >= 0:
+        return int(used)
+    # Paired output has three rows: condition A, condition B and A-B.
+    # The t degrees of freedom refer to complete pairs, not row counts.
+    df = getattr(result, "df", None)
+    matched = test_type in ("paired_ttest", "one_sample_ttest")
+    if matched and isinstance(df, Real) and math.isfinite(df) and df > 0 and float(df).is_integer():
+        return int(df) + 1
+    for table in (output.get("descriptive"), getattr(result, "group_stats", None)):
+        if not isinstance(table, pd.DataFrame) or "N" not in table.columns or table.empty:
+            continue
+        sizes = pd.to_numeric(table["N"], errors="coerce")
+        if sizes.isna().any() or not all(math.isfinite(x) and x >= 0 and float(x).is_integer() for x in sizes):
+            continue
+        if matched:
+            return int(sizes.iloc[0]) if sizes.nunique() == 1 else 0
+        return int(sizes.sum())
+    # A Welch df does not determine the number of observations.
+    if test_type == "independent_ttest" and not getattr(result, "is_welch", False):
+        if isinstance(df, Real) and math.isfinite(df) and df > 0 and float(df).is_integer():
+            return int(df) + 2
     return 0
 
 
@@ -85,7 +88,7 @@ def _extract_chi_square_n(result) -> int:
     ct = getattr(result, "contingency_table", None)
     if isinstance(ct, pd.DataFrame):
         # gof 表的 contingency_table 有"观测频数"列
-        if "观测频数" in ct.columns:
+        if "观测频数" in ct.columns and getattr(result, "test_type", "") != "independence":
             try:
                 return int(ct["观测频数"].sum())
             except Exception as exc:
@@ -99,23 +102,31 @@ def _extract_chi_square_n(result) -> int:
     return 0
 
 
-def _extract_correlation_n(result) -> int:
-    nm = getattr(result, "n_matrix", None)
-    if isinstance(nm, pd.DataFrame) and not nm.empty:
-        try:
-            # 取非对角线最大值（每对相关用的最小 n）
-            arr = nm.to_numpy(dtype=float, copy=True)
-            n_rows = arr.shape[0]
-            off_diag = []
-            for i in range(n_rows):
-                for j in range(n_rows):
-                    if i != j:
-                        off_diag.append(arr[i, j])
-            if off_diag:
-                return int(min(off_diag))
-        except Exception as exc:
-            logger.debug("_extract_correlation_n: 统计回退 %s", exc)
-    return 0
+def _correlation_pair(result):
+    """Read abs(r) and pairwise complete N for the same labelled pair."""
+    cm, nm = getattr(result, "corr_matrix", None), getattr(result, "n_matrix", None)
+    for matrix in (cm, nm):
+        if not isinstance(matrix, pd.DataFrame) or not matrix.index.is_unique or not matrix.columns.is_unique:
+            return None, 0, 0
+    best = None
+    for i, left in enumerate(cm.index):
+        for right in cm.index[i + 1:]:
+            try:
+                value = abs(float(cm.at[left, right]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(value) and (best is None or value > best[0]):
+                best = value, left, right
+    if best is None:
+        return None, 0, 0
+    value, left, right = best
+    try:
+        count = float(nm.at[left, right])
+    except (KeyError, TypeError, ValueError):
+        return None, 0, 0
+    if not math.isfinite(count) or count < 3 or not count.is_integer():
+        return None, 0, 0
+    return value, 1, int(count)
 
 
 def _extract_effect_n(test_type: str, output: Dict[str, Any]):
@@ -155,53 +166,21 @@ def _extract_effect_n(test_type: str, output: Dict[str, Any]):
         return f_eff, n_groups, n
 
     if test_type in ("pearson_corr", "spearman_corr"):
-        # 取最大相关系数（绝对值），代表"主要发现"
-        cm = getattr(result, "corr_matrix", None)
-        if not isinstance(cm, pd.DataFrame):
-            return None, 0, 0
-        try:
-            arr = cm.to_numpy(dtype=float, copy=True)
-            mask = ~pd_isnan(arr)
-            arr_abs = abs_arr_off_diag(arr)
-            if arr_abs is None:
-                return None, 0, 0
-            r_max = float(arr_abs)
-        except Exception as exc:
-            logger.debug("_extract_effect_n: 统计回退 %s", exc)
-            return None, 0, 0
-        n = _extract_correlation_n(result)
-        return r_max, 1, n
+        return _correlation_pair(result)
 
     if test_type in ("chi_square_independence", "chi_square_gof"):
         w = getattr(result, "effect_size", None)
         df_chi = getattr(result, "df", 1)
         n = _extract_chi_square_n(result)
+        if test_type == "chi_square_independence" and getattr(result, "effect_size_name", "") == "Cramer's V":
+            # V = sqrt(chi² / (N * min(r-1, c-1))). Power uses w = sqrt(chi² / N).
+            cells = result.contingency_table
+            if not isinstance(cells, pd.DataFrame) or min(cells.shape) < 2 or w is None:
+                return None, 0, 0
+            w = float(w) * math.sqrt(min(cells.shape) - 1)
         return w, df_chi, n
 
     return None, 0, 0
-
-
-def pd_isnan(arr):
-    import numpy as np
-    return np.isnan(arr)
-
-
-def abs_arr_off_diag(arr):
-    """取相关矩阵非对角线绝对值最大的元素。"""
-    import numpy as np
-
-    n = arr.shape[0]
-    best = 0.0
-    found = False
-    for i in range(n):
-        for j in range(n):
-            if i == j:
-                continue
-            v = arr[i, j]
-            if np.isfinite(v) and abs(v) > best:
-                best = abs(v)
-                found = True
-    return best if found else None
 
 
 def _unsolved_post_hoc(n: int, effect, test_type: str, reason: str) -> Dict[str, Any]:
@@ -349,6 +328,8 @@ def estimate_post_hoc(output: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 def _effect_name(test_type: str) -> str:
+    if test_type == "paired_ttest":
+        return "Cohen's dz"
     if "ttest" in test_type:
         return "Cohen's d"
     if "anova" in test_type:
@@ -356,5 +337,5 @@ def _effect_name(test_type: str) -> str:
     if "corr" in test_type:
         return "r"
     if "chi_square" in test_type:
-        return "Cohen's w / Cramer's V"
+        return "Cohen's w"
     return ""
