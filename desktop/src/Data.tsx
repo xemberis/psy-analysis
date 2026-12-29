@@ -22,6 +22,7 @@ import type { Cell, Dataset, DeskProps, Meta, Project } from './types'
 import './data.css'
 
 const TrialMetricsPanel = lazy(() => import('./experiment/TrialMetricsPanel'))
+const DatasetMergeModal = lazy(() => import('./experiment/DatasetMergeModal'))
 
 interface Profile {
   name: string
@@ -89,6 +90,7 @@ export default function Data({ project, study, dataset, version, update, navigat
     [query, setQuery] = useState(''),
     [error, setError] = useState('')
   const [showImport, setShowImport] = useState(false),
+    [showMerge, setShowMerge] = useState(false),
     [busy, setBusy] = useState(false),
     [showRules, setShowRules] = useState(false)
   const [ruleTab, setRuleTab] = useState<
@@ -740,11 +742,29 @@ export default function Data({ project, study, dataset, version, update, navigat
           <h1>数据与计分</h1>
           <p>保留每次处理，从原始作答到分析用表都能回查。</p>
         </div>
-        <button className="btn primary" onClick={() => setShowImport(true)}>
-          <Upload size={16} />
-          导入数据
-        </button>
+        <div className="row">
+          {study.datasets.length >= 2 && (
+            <button type="button" className="btn" onClick={() => setShowMerge(true)}>
+              按编号合并数据表
+            </button>
+          )}
+          <button className="btn primary" onClick={() => setShowImport(true)}>
+            <Upload size={16} />
+            导入数据
+          </button>
+        </div>
       </div>
+      {showMerge && (
+        <Suspense fallback={<div className="panel">正在加载数据合并工具…</div>}>
+          <DatasetMergeModal
+            project={project}
+            study={study}
+            update={update}
+            notify={notify}
+            onClose={() => setShowMerge(false)}
+          />
+        </Suspense>
+      )}
       {error && (
         <div className="dt-alert" role="alert">
           {error}

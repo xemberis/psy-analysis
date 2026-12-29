@@ -62,7 +62,10 @@ export default function TrialMetricsPanel({
   const [trim, setTrim] = useState(String(rec.trim ?? 'none'))
   const [threshold, setThreshold] = useState(String(rec.threshold ?? 3))
   const [withMedian, setWithMedian] = useState(true)
-  const [withEffect, setWithEffect] = useState(true)
+  const recMetrics = Array.isArray(rec.metrics) ? (rec.metrics as string[]) : []
+  const recDiffs = Array.isArray(rec.differences) ? (rec.differences as { name: string; left: string; right: string }[]) : []
+  const [withSdt, setWithSdt] = useState(recMetrics.includes('sdt'))
+  const [withEffect, setWithEffect] = useState(recDiffs.length > 0 || summary.paradigm === 'stroop' || summary.paradigm === 'flanker')
   const [preview, setPreview] = useState<PreviewResp | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -91,11 +94,14 @@ export default function TrialMetricsPanel({
         ...(withMedian ? ['rt_median'] : []),
         'accuracy',
         'omission_rate',
+        ...(withSdt ? ['sdt'] : []),
         'valid_trials',
         'blur_count',
       ],
       differences: withEffect
-        ? [{ name: 'Stroop干扰效应_ms', left: '不一致_平均RT', right: '一致_平均RT' }]
+        ? recDiffs.length
+          ? recDiffs
+          : [{ name: summary.paradigm === 'flanker' ? 'Flanker干扰效应_ms' : 'Stroop干扰效应_ms', left: '不一致_平均RT', right: '一致_平均RT' }]
         : [],
     },
   })
@@ -252,6 +258,17 @@ export default function TrialMetricsPanel({
                 }}
               />
               自动计算 Stroop 干扰效应（不一致 − 一致）
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={withSdt}
+                onChange={(e) => {
+                  setWithSdt(e.target.checked)
+                  setPreview(null)
+                }}
+              />
+              计算逐被试信号检测指标（d&apos; / c / 击中率 / 虚报率）
             </label>
             <label>
               <input

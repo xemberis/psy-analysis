@@ -6,13 +6,42 @@ import math
 import re
 from typing import TYPE_CHECKING
 
-from .stroop import generate_stroop_schedule
+from .paradigms import allowed_keys_for_design, generate_experiment_schedule
 
 if TYPE_CHECKING:
     import pandas as pd
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{2,80}$")
 _RECEIPT_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
+_SDT_PARADIGMS = frozenset({"go_nogo", "n_back", "recognition"})
+
+
+def _score_trial(paradigm: str, expected: dict, response: str | None) -> tuple[bool, bool, str]:
+    """Return (correct, timed_out, outcome) strictly from server-side ground truth."""
+    if expected.get("phase") == "study":
+        return True, False, "study"
+    corr_key = expected.get("correct_response")
+    is_target = expected.get("is_target")
+    if paradigm in _SDT_PARADIGMS or corr_key is None:
+        if corr_key is None:
+            # Withhold response is correct rejection; pressing a key is false alarm.
+            if response is None:
+                return True, False, "correct_rejection"
+            return False, False, "false_alarm"
+        if is_target is True:
+            if response == corr_key:
+                return True, False, "hit"
+            return False, response is None, "miss"
+        if is_target is False:
+            if response == corr_key:
+                return True, False, "correct_rejection"
+            if response is None:
+                return False, True, "timeout"
+            return False, False, "false_alarm"
+    timed_out = response is None
+    correct = (not timed_out) and (response == corr_key)
+    outcome = "timeout" if timed_out else ("correct" if correct else "incorrect")
+    return correct, timed_out, outcome
 
 
 def verify_v2_receipts(
@@ -91,7 +120,11 @@ def verify_v2_receipts(
         batch_identities[rid] = identity
 
         record_revision = receipt.get("record_revision", 1)
-        if isinstance(record_revision, bool) or not isinstance(record_revision, int) or not 1 <= record_revision <= 100000:
+        if (
+            isinstance(record_revision, bool)
+            or not isinstance(record_revision, int)
+            or not 1 <= record_revision <= 100000
+        ):
             raise ValueError("作答记录修订号无效")
 
         prior = registry.get(rid)
@@ -152,15 +185,16 @@ def verify_v2_receipts(
             est_fps = None
 
         use_quick = bool(quick_pilot or receipt.get("quick_pilot", False))
-        expected_schedule = generate_stroop_schedule(design, seed, quick_pilot=use_quick)
+        expected_schedule = generate_experiment_schedule(design, seed, quick_pilot=use_quick)
         records = receipt.get("trials")
         if not isinstance(records, list) or not records or len(records) > len(expected_schedule):
             raise ValueError("实验试次记录为空或数量超出设计上限")
         if status == "completed" and len(records) != len(expected_schedule):
             raise ValueError("完成的实验缺少试次记录")
 
-        allowed_keys = {c["key"] for c in design["colors"]}
-        timeout_ms = design["timeout_ms"]
+        allowed_keys = allowed_keys_for_design(design)
+        paradigm = design["paradigm"]
+        default_timeout = design.get("timeout_ms", 2000)
         base = {
             "participant_id": participant,
             "receipt_id": rid,
@@ -169,7 +203,7 @@ def verify_v2_receipts(
             "design_id": did,
             "design_version": version,
             "engine": "jspsych_v8",
-            "paradigm": design["paradigm"],
+            "paradigm": paradigm,
             "blur_count": blur_count,
             "visibility_hidden_count": vis_hidden,
             "estimated_fps": float(est_fps) if est_fps is not None else None,
@@ -191,18 +225,21 @@ def verify_v2_receipts(
             response = raw_resp.lower() if isinstance(raw_resp, str) else None
             if raw_resp is not None and not isinstance(raw_resp, str):
                 raise ValueError("实验反应按键格式无效")
-            if response is not None and response not in allowed_keys:
+            if response is not None and allowed_keys and response not in allowed_keys:
                 raise ValueError("实验按键不在当前设计允许范围内")
 
+            trial_timeout = expected.get("timeout_ms", default_timeout)
             rt = trial.get("rt_ms")
-            if response is None:
+            if expected.get("phase") == "study":
+                rt_val = float(rt) if isinstance(rt, (int, float)) and math.isfinite(rt) else 0.0
+            elif response is None:
                 if rt is None:
-                    rt_val = float(timeout_ms)
+                    rt_val = float(trial_timeout)
                 elif (
                     isinstance(rt, bool)
                     or not isinstance(rt, (int, float))
                     or not math.isfinite(rt)
-                    or not (timeout_ms - 50 <= rt <= timeout_ms + 500)
+                    or not (trial_timeout - 50 <= rt <= trial_timeout + 500)
                 ):
                     raise ValueError("未反应试次的超时时长与设计不一致")
                 else:
@@ -212,30 +249,28 @@ def verify_v2_receipts(
                     isinstance(rt, bool)
                     or not isinstance(rt, (int, float))
                     or not math.isfinite(rt)
-                    or not 0 <= rt <= timeout_ms + 250
+                    or not 0 <= rt <= trial_timeout + 250
                 ):
                     raise ValueError("实验反应时超出合法范围")
                 rt_val = float(rt)
 
-            # Server-side ground-truth recomputation (never trust client correct/condition).
-            timed_out = response is None
-            correct = (not timed_out) and (response == expected["correct_response"])
-            outcome = "timeout" if timed_out else ("correct" if correct else "incorrect")
+            correct, timed_out, outcome = _score_trial(paradigm, expected, response)
 
             rows.append(
                 {
                     **base,
                     "block": expected["block"],
+                    "phase": expected.get("phase", "practice" if expected["practice"] else "formal"),
                     "trial_index": expected["trial_index"],
                     "trial_id": expected["trial_id"],
                     "stimulus_id": expected["stimulus_id"],
                     "condition": expected["condition"],
-                    "congruency": expected["congruency"],
-                    "word_label": expected["word_label"],
-                    "ink_color": expected["color_label"],
+                    "congruency": expected.get("congruency", expected["condition"]),
+                    "word_label": expected.get("word_label", expected.get("display_text", "")),
+                    "ink_color": expected.get("color_label", "默认"),
                     "practice": expected["practice"],
                     "response": response,
-                    "correct_response": expected["correct_response"],
+                    "correct_response": expected.get("correct_response"),
                     "correct": correct,
                     "outcome": outcome,
                     "rt_ms": rt_val,

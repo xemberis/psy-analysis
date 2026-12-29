@@ -146,9 +146,24 @@ def offline(pid: str, sid: str, did: str, request: Request):
         "timeout_ms",
         "assignment",
     } | set(PUBLIC_JSPSYCH_FIELDS)
-    page = export_page(
-        pid, sid, {key: value for key, value in design.items() if key in public_fields}
-    )
+    payload = {key: value for key, value in design.items() if key in public_fields}
+    if design.get("kind") == "bundle":
+        designs = study.get("designs", [])
+        survey = next(
+            (d for d in designs if d["id"] == design.get("survey_design_id")), None
+        )
+        exp = next(
+            (d for d in designs if d["id"] == design.get("experiment_design_id")), None
+        )
+        if survey is None or exp is None:
+            raise ValueError("连测包引用的问卷或实验设计版本已缺失")
+        payload["survey_design"] = {
+            k: v for k, v in survey.items() if k in public_fields
+        }
+        payload["experiment_design"] = {
+            k: v for k, v in exp.items() if k in public_fields
+        }
+    page = export_page(pid, sid, payload)
     return Response(
         page,
         media_type="text/html; charset=utf-8",
@@ -159,10 +174,140 @@ def offline(pid: str, sid: str, did: str, request: Request):
     )
 
 
+def _split_bundle_receipts(receipts: list[dict]):
+    if not isinstance(receipts, list) or not receipts:
+        return None
+    schemas = {r.get("schema") for r in receipts if isinstance(r, dict)}
+    if "psy-local-bundle-v1" not in schemas:
+        return None
+    if len(schemas) > 1:
+        raise ValueError("连测包结果文件请单独导入，勿与普通单任务结果混放。")
+    surveys, experiments = [], []
+    for rec in receipts:
+        sr, er = rec.get("survey_receipt"), rec.get("experiment_receipt")
+        if not isinstance(sr, dict) or not isinstance(er, dict):
+            raise ValueError("连测包结果缺少问卷或实验子记录。")
+        if sr.get("participant_id") != er.get("participant_id"):
+            raise ValueError("连测包内问卷与实验的匿名编号不一致。")
+        surveys.append(sr)
+        experiments.append(er)
+    return surveys, experiments
+
+
+def _commit_one_receipt_batch(svc, project, pid, sid, receipts):
+    frame, accepted, summary = receipt_frame(project, sid, receipts)
+    if not accepted:
+        return None, summary
+    study = study_in(project, sid)
+    designs = study.get("designs", [])
+    design = next(d for d in designs if d["id"] == summary["design_id"])
+    vid, did = uuid.uuid4().hex, uuid.uuid4().hex
+    dictionary = {
+        i["id"]: {
+            "min": i["min"],
+            "max": i["max"],
+            "reverse": i["reverse"],
+            "dimension": i["dimension"],
+            "label": i["text"],
+        }
+        for i in design.get("items", [])
+    }
+    dataset = next(
+        (
+            d
+            for d in study["datasets"]
+            if d.get("collection_design_id") == design["id"]
+        ),
+        None,
+    )
+    if dataset:
+        collection_version = dataset.get(
+            "collection_version_id", dataset["active_version_id"]
+        )
+        prior = next(
+            v for v in dataset["versions"] if v["id"] == collection_version
+        )
+        previous = svc.store.frame(pid, prior["asset"])
+        replaced = {r["receipt_id"] for r in accepted}
+        previous = previous.loc[~previous["receipt_id"].isin(replaced)]
+        import pandas as pd
+
+        frame = pd.concat([previous, frame], ignore_index=True)
+    frame = frame.convert_dtypes()
+    asset = svc.store.put_frame(pid, frame)
+    version = {
+        "id": vid,
+        "asset": asset,
+        "created_at": stamp(),
+        "rows": len(frame),
+        "columns": frame.columns.tolist(),
+        "rules": {},
+        "summary": {
+            **summary,
+            "dictionary": dictionary,
+            "source": "local_collection",
+            "notes": ["原始记录含中断状态；分析前请核对纳入规则。"],
+        },
+    }
+    if dataset:
+        dataset["versions"].append(version)
+        dataset["active_version_id"] = vid
+        dataset["collection_version_id"] = vid
+        did = dataset["id"]
+        for run in study["runs"]:
+            if run["dataset_id"] == did:
+                run["stale"] = True
+    else:
+        study["datasets"].append(
+            {
+                "id": did,
+                "name": design["title"] + " · 本地回收",
+                "versions": [version],
+                "active_version_id": vid,
+                "collection_version_id": vid,
+                "collection_design_id": design["id"],
+                **(
+                    {"collection_engine": design["engine"]}
+                    if design.get("engine")
+                    else {}
+                ),
+            }
+        )
+    study["active_dataset_id"] = did
+    project["active_study_id"] = sid
+    project["collection_receipts"] = list(
+        dict.fromkeys(
+            [
+                *project.get("collection_receipts", []),
+                *(r["receipt_id"] for r in accepted),
+            ]
+        )
+    )
+    project.setdefault("collection_versions", {}).update(
+        {r["receipt_id"]: r for r in accepted}
+    )
+    return did, summary
+
+
 @router.post("/projects/{pid}/studies/{sid}/receipts/preview")
 def preview_receipts(pid: str, sid: str, body: dict, request: Request):
     project = request.app.state.service.get(pid)
-    _, _, summary = receipt_frame(project, sid, body.get("receipts", []))
+    raw = body.get("receipts", [])
+    split = _split_bundle_receipts(raw)
+    if split is not None:
+        surveys, experiments = split
+        _, _, s_sum = receipt_frame(project, sid, surveys)
+        _, _, e_sum = receipt_frame(project, sid, experiments)
+        return {
+            "bundle": True,
+            "accepted": max(s_sum["accepted"], e_sum["accepted"]),
+            "duplicates": max(s_sum["duplicates"], e_sum["duplicates"]),
+            "interrupted": max(s_sum["interrupted"], e_sum["interrupted"]),
+            "rows": s_sum["rows"] + e_sum["rows"],
+            "survey_rows": s_sum["rows"],
+            "experiment_rows": e_sum["rows"],
+        }
+    _, _, summary = receipt_frame(project, sid, raw)
     return summary
 
 
@@ -171,96 +316,17 @@ def import_receipts(pid: str, sid: str, body: dict, request: Request):
     svc = request.app.state.service
 
     def apply(project):
-        frame, accepted, summary = receipt_frame(project, sid, body.get("receipts", []))
-        if not accepted:
+        raw = body.get("receipts", [])
+        split = _split_bundle_receipts(raw)
+        if split is not None:
+            surveys, experiments = split
+            s_did, _ = _commit_one_receipt_batch(svc, project, pid, sid, surveys)
+            e_did, _ = _commit_one_receipt_batch(svc, project, pid, sid, experiments)
+            if not s_did and not e_did:
+                raise ValueError("所选连测包结果已经导入，未新增数据")
+            return
+        did, _ = _commit_one_receipt_batch(svc, project, pid, sid, raw)
+        if not did:
             raise ValueError("所选结果已经导入，未新增数据")
-        study = study_in(project, sid)
-        designs = study.get("designs", [])
-        design = next(d for d in designs if d["id"] == summary["design_id"])
-        vid, did = uuid.uuid4().hex, uuid.uuid4().hex
-        dictionary = {
-            i["id"]: {
-                "min": i["min"],
-                "max": i["max"],
-                "reverse": i["reverse"],
-                "dimension": i["dimension"],
-                "label": i["text"],
-            }
-            for i in design.get("items", [])
-        }
-        dataset = next(
-            (
-                d
-                for d in study["datasets"]
-                if d.get("collection_design_id") == design["id"]
-            ),
-            None,
-        )
-        if dataset:
-            collection_version = dataset.get(
-                "collection_version_id", dataset["active_version_id"]
-            )
-            prior = next(
-                v for v in dataset["versions"] if v["id"] == collection_version
-            )
-            previous = svc.store.frame(pid, prior["asset"])
-            replaced = {r["receipt_id"] for r in accepted}
-            previous = previous.loc[~previous["receipt_id"].isin(replaced)]
-            import pandas as pd
-
-            frame = pd.concat([previous, frame], ignore_index=True)
-        frame = frame.convert_dtypes()
-        asset = svc.store.put_frame(pid, frame)
-        version = {
-            "id": vid,
-            "asset": asset,
-            "created_at": stamp(),
-            "rows": len(frame),
-            "columns": frame.columns.tolist(),
-            "rules": {},
-            "summary": {
-                **summary,
-                "dictionary": dictionary,
-                "source": "local_collection",
-                "notes": ["原始记录含中断状态；分析前请核对纳入规则。"],
-            },
-        }
-        if dataset:
-            dataset["versions"].append(version)
-            dataset["active_version_id"] = vid
-            dataset["collection_version_id"] = vid
-            did = dataset["id"]
-            for run in study["runs"]:
-                if run["dataset_id"] == did:
-                    run["stale"] = True
-        else:
-            study["datasets"].append(
-                {
-                    "id": did,
-                    "name": design["title"] + " · 本地回收",
-                    "versions": [version],
-                    "active_version_id": vid,
-                    "collection_version_id": vid,
-                    "collection_design_id": design["id"],
-                    **(
-                        {"collection_engine": design["engine"]}
-                        if design.get("engine")
-                        else {}
-                    ),
-                }
-            )
-        study["active_dataset_id"] = did
-        project["active_study_id"] = sid
-        project["collection_receipts"] = list(
-            dict.fromkeys(
-                [
-                    *project.get("collection_receipts", []),
-                    *(r["receipt_id"] for r in accepted),
-                ]
-            )
-        )
-        project.setdefault("collection_versions", {}).update(
-            {r["receipt_id"]: r for r in accepted}
-        )
 
     return svc.mutate(pid, body.get("revision"), apply)

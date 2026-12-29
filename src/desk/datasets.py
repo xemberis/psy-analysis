@@ -119,6 +119,7 @@ def _json_object(value: str) -> dict:
         "text_columns",
         "rename",
         "expected_columns",
+        "jspsych_standard",
     }
     if extra:
         raise ValueError("导入设置含不支持的字段。")
@@ -363,3 +364,106 @@ def version(
     return tables.preview(
         svc.store.frame(pid, selected["asset"]), offset=offset, limit=limit
     )
+
+
+class MergeEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    revision: int = Field(ge=0, strict=True)
+    left_dataset_id: str = Field(min_length=1, max_length=96)
+    left_version_id: str | None = None
+    right_dataset_id: str = Field(min_length=1, max_length=96)
+    right_version_id: str | None = None
+    left_key: str = Field(min_length=1, max_length=200)
+    right_key: str = Field(min_length=1, max_length=200)
+    how: Literal["inner", "left", "outer"] = "inner"
+    duplicate_policy: Literal["error", "first", "last"] = "error"
+    name: str = Field(default="", max_length=200)
+
+
+def _compute_merge(svc, project, pid: str, sid: str, body: MergeEdit):
+    import pandas as pd
+
+    if body.left_dataset_id == body.right_dataset_id:
+        raise ValueError("请选择两份不同的数据集进行合并。")
+    _, left_ds, left_ver = selection(
+        project, sid, body.left_dataset_id, body.left_version_id
+    )
+    _, right_ds, right_ver = selection(
+        project, sid, body.right_dataset_id, body.right_version_id
+    )
+    left_df = svc.store.frame(pid, left_ver["asset"]).copy()
+    right_df = svc.store.frame(pid, right_ver["asset"]).copy()
+    if body.left_key not in left_df.columns or body.right_key not in right_df.columns:
+        raise ValueError("指定的关联编号列不存在，请重新核对。")
+
+    left_keys = left_df[body.left_key].astype("string").str.strip()
+    right_keys = right_df[body.right_key].astype("string").str.strip()
+    left_df["_merge_key_"] = left_keys
+    right_df["_merge_key_"] = right_keys
+    left_df = left_df.loc[left_df["_merge_key_"].notna() & left_df["_merge_key_"].ne("")].copy()
+    right_df = right_df.loc[right_df["_merge_key_"].notna() & right_df["_merge_key_"].ne("")].copy()
+
+    left_dups = int(left_df["_merge_key_"].duplicated(keep=False).sum())
+    right_dups = int(right_df["_merge_key_"].duplicated(keep=False).sum())
+    if (left_dups or right_dups) and body.duplicate_policy == "error":
+        raise ValueError(
+            f"检测到重复编号（左表 {left_dups} 行，右表 {right_dups} 行）。请先汇总为每人一行，或选择保留首条/末条记录。"
+        )
+    if body.duplicate_policy in {"first", "last"}:
+        left_df = left_df.drop_duplicates(subset=["_merge_key_"], keep=body.duplicate_policy)
+        right_df = right_df.drop_duplicates(subset=["_merge_key_"], keep=body.duplicate_policy)
+
+    left_set = set(left_df["_merge_key_"])
+    right_set = set(right_df["_merge_key_"])
+    matched_n = len(left_set & right_set)
+    left_only_n = len(left_set - right_set)
+    right_only_n = len(right_set - left_set)
+
+    right_clean = right_df.drop(columns=[body.right_key]) if body.right_key == body.left_key else right_df
+    merged = pd.merge(
+        left_df,
+        right_clean,
+        on="_merge_key_",
+        how=body.how,
+        suffixes=("", "_右表"),
+    ).drop(columns=["_merge_key_"])
+    if merged.empty:
+        raise ValueError("按当前编号合并后没有匹配到任何记录，请核对编号格式或改用左连接/全外连接。")
+
+    stats = {
+        "left_dataset": left_ds["name"],
+        "right_dataset": right_ds["name"],
+        "matched_n": matched_n,
+        "left_only_n": left_only_n,
+        "right_only_n": right_only_n,
+        "left_duplicates": left_dups,
+        "right_duplicates": right_dups,
+        "output_rows": len(merged),
+        "how": body.how,
+        "left_key": body.left_key,
+        "right_key": body.right_key,
+    }
+    return merged.convert_dtypes(), stats, left_ds, right_ds
+
+
+@router.post(STUDY + "/datasets/merge-preview")
+def merge_preview(pid: str, sid: str, request: Request, body: MergeEdit):
+    svc, project = _project(request, pid, sid, body.revision)
+    merged, stats, _, _ = _compute_merge(svc, project, pid, sid, body)
+    from . import tables
+
+    return {"stats": stats, "preview": tables.preview(merged, limit=20)}
+
+
+@router.post(STUDY + "/datasets/merge")
+def merge_datasets(pid: str, sid: str, request: Request, body: MergeEdit):
+    svc, project = _project(request, pid, sid, body.revision)
+    merged, stats, left_ds, right_ds = _compute_merge(svc, project, pid, sid, body)
+    label = body.name.strip() or f"{left_ds['name']} + {right_ds['name']} · 联合表"
+    meta = {
+        "source_type": "dataset_merge",
+        "row_count": len(merged),
+        "col_count": len(merged.columns),
+        "source_columns": list(merged.columns),
+    }
+    return svc.add_data(pid, body.revision, sid, label[:200], merged, meta)

@@ -81,6 +81,14 @@ def parse_upload(payload: bytes, filename: str, options: dict | None = None):
         raise ValueError(
             "请选择 CSV、Excel、SPSS、jsPsych、Word 或 Markdown 表格文件。"
         )
+    if options.get("jspsych_standard") is True and suffix in {".csv", ".tsv", ".json", ".jsonl"}:
+        from .experiment.external_import import parse_external_jspsych
+
+        df, meta = parse_external_jspsych(payload, filename)
+        if options.get("rename"):
+            df, change = transform(df, {"rename": options["rename"]})
+            meta["mapping"] = change["mapping"]
+        return df, meta
     source = io.BytesIO(payload)
     source.name = "upload" + suffix
     if suffix == ".sav":
@@ -837,6 +845,8 @@ def _trial_metrics(work, spec, audit, warnings, exclusions=None):
             trial_flags(work[practice_col]).astype("boolean").eq(False),
             "排除练习试次",
         )
+    if "phase" in work.columns and work["phase"].eq("study").any():
+        retain_global(work["phase"].ne("study"), "排除学习阶段试次")
     retain_global(observed_key(work[subject]), "被试编号不缺失")
     if condition:
         retain_global(observed_key(work[condition]), "实验条件不缺失")
@@ -975,6 +985,45 @@ def _trial_metrics(work, spec, audit, warnings, exclusions=None):
             .max()
         )
         out["切屏次数"] = out[subject].map(blur_by_s).fillna(0).astype(int)
+
+    outcome_col = opt_col("outcome", "outcome")
+    if "sdt" in metric_set and outcome_col:
+        from scipy.stats import norm
+
+        sdt_outcomes = {"hit", "miss", "false_alarm", "correct_rejection"}
+        observed_outcomes = set(formal_work[outcome_col].dropna().astype(str).unique())
+        if observed_outcomes & sdt_outcomes:
+            hits, misses, fas, crs, hit_rates, fa_rates, d_primes, cs = [], [], [], [], [], [], [], []
+            for subj in subjects:
+                sub_o = formal_work.loc[formal_work[subject].eq(subj), outcome_col].astype(str)
+                h = int((sub_o == "hit").sum())
+                m = int((sub_o == "miss").sum())
+                fa = int((sub_o == "false_alarm").sum())
+                cr = int((sub_o == "correct_rejection").sum())
+                # Hautus (1995) log-linear correction: (count + 0.5) / (N + 1)
+                hr = (h + 0.5) / (h + m + 1.0)
+                far = (fa + 0.5) / (fa + cr + 1.0)
+                dp = float(norm.ppf(hr) - norm.ppf(far))
+                crit = float(-0.5 * (norm.ppf(hr) + norm.ppf(far)))
+                hits.append(h)
+                misses.append(m)
+                fas.append(fa)
+                crs.append(cr)
+                hit_rates.append(round(hr, 6))
+                fa_rates.append(round(far, 6))
+                d_primes.append(round(dp, 6))
+                cs.append(round(crit, 6))
+            out["击中数"] = hits
+            out["漏报数"] = misses
+            out["虚报数"] = fas
+            out["正确拒绝数"] = crs
+            out["击中率"] = hit_rates
+            out["虚报率"] = fa_rates
+            out["灵敏度_d_prime"] = d_primes
+            out["判断标准_c"] = cs
+            warnings.append(
+                "逐被试信号检测指标（灵敏度 d' 与判断标准 c）已采用 Hautus (1995) 对数线性校正（+0.5/+1）以避免极端 0/1 比率。"
+            )
 
     audit.append(
         {

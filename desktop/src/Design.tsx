@@ -24,6 +24,7 @@ import './design.css'
 
 const ExperimentStudio = lazy(() => import('./experiment/ExperimentStudio'))
 const PilotRunner = lazy(() => import('./experiment/PilotRunner'))
+const BundleBuilder = lazy(() => import('./experiment/BundleBuilder'))
 
 class ExperimentBoundary extends Component<{ children: ReactNode; onReset: () => void }, { failed: boolean }> {
   state = { failed: false }
@@ -70,7 +71,7 @@ type Design = {
   id: string
   version: string
   title: string
-  kind: 'survey' | 'experiment'
+  kind: 'survey' | 'experiment' | 'bundle'
   engine?: string
   paradigm?: string
   instructions: string
@@ -152,7 +153,7 @@ type Preview = { accepted: number; duplicates: number; interrupted: number; rows
 type Draft = {
   title: string
   instructions: string
-  kind: 'survey' | 'experiment'
+  kind: 'survey' | 'experiment' | 'bundle'
   text: string
   low: number
   high: number
@@ -676,11 +677,14 @@ export default function DesignPanel({ project, study, update, navigate, notify }
   const [studioOpen, setStudioOpen] = useState(false)
   const [studioInitial, setStudioInitial] = useState<Partial<StroopDesignConfig> | null>(null)
   const [pilotDesign, setPilotDesign] = useState<StroopDesignConfig | null>(null)
+  const [bundleOpen, setBundleOpen] = useState(false)
   const [powerPreset, setPowerPreset] = useState<{ method: string; key: number } | null>(null)
   const protocols = (Array.isArray(study.protocols) ? study.protocols : []) as Protocol[]
   const designs = (Array.isArray(study.designs) ? study.designs : []) as Design[]
-  const jspsychDesigns = designs.filter((d) => d.engine === 'jspsych_v8') as unknown as StroopDesignConfig[]
-  const legacyDesigns = designs.filter((d) => d.engine !== 'jspsych_v8')
+  const jspsychDesigns = designs.filter((d) => d.engine === 'jspsych_v8' && d.kind !== 'bundle') as unknown as StroopDesignConfig[]
+  const bundleDesigns = designs.filter((d) => d.kind === 'bundle') as unknown as StroopDesignConfig[]
+  const surveyDesigns = designs.filter((d) => d.kind === 'survey')
+  const legacyDesigns = designs.filter((d) => d.engine !== 'jspsych_v8' && d.kind !== 'bundle')
   const base = `/projects/${project.id}/studies/${study.id}`
   const draftKey = `psy-design-draft-${project.id}-${study.id}`
   useEffect(() => {
@@ -783,6 +787,7 @@ export default function DesignPanel({ project, study, update, navigate, notify }
       notify('设计版本已保存，可以下载离线程序')
     })
   const edit = (d: Design) => {
+    if (d.kind === 'bundle') return
     setDraft({
       title: d.title,
       instructions: d.instructions,
@@ -894,23 +899,31 @@ export default function DesignPanel({ project, study, update, navigate, notify }
         <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
           <div>
             <span className="design-eyebrow">实验设计 · jsPsych 8（按需加载）</span>
-            <h3>经典行为实验范式（Stroop 闭环）</h3>
+            <h3>经典行为实验范式（Stroop / Flanker / Go-NoGo / N-back / 再认）</h3>
             <p className="muted">
-              支持本机试跑、合成样本干跑、断网单文件离线导出，并自动衔接多指标汇总、配对 t 检验与论文方法段草稿。
+              支持 5 大经典范式、Excel 刺激词表、刷新断点续答、问卷+实验一包连测，并自动衔接多指标汇总与逐被试 d&apos;。
             </p>
           </div>
-          <button
-            type="button"
-            className="btn primary"
-            disabled={busy}
-            onClick={() => {
-              setStudioInitial({ protocol_id: linkedProtocol || null })
-              setStudioOpen(true)
-            }}
-          >
-            <Plus size={16} />
-            新建 Stroop 实验
-          </button>
+          <div className="row">
+            {surveyDesigns.length > 0 && jspsychDesigns.length > 0 && (
+              <button type="button" className="btn" disabled={busy} onClick={() => setBundleOpen(true)}>
+                <Plus size={15} />
+                创建问卷+实验连测包
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn primary"
+              disabled={busy}
+              onClick={() => {
+                setStudioInitial({ protocol_id: linkedProtocol || null })
+                setStudioOpen(true)
+              }}
+            >
+              <Plus size={16} />
+              新建行为实验
+            </button>
+          </div>
         </div>
         {jspsychDesigns.length > 0 && (
           <div className="stack">
@@ -927,8 +940,8 @@ export default function DesignPanel({ project, study, update, navigate, notify }
                       <div>
                         <strong>{exp.title}</strong>
                         <p className="muted" style={{ margin: '4px 0 0' }}>
-                          Stroop · {exp.colors.length} 色 · 练习 {exp.practice_trials} / 正式 {exp.formal_trials} 试次 ·{' '}
-                          {exp.blocks} 区组 · {exp.version.slice(0, 8)}
+                          {exp.paradigm} · 练习 {exp.practice_trials ?? 0} / 正式 {exp.formal_trials ?? 0} 试次 ·{' '}
+                          {exp.blocks ?? 1} 区组 · {exp.version.slice(0, 8)}
                         </p>
                       </div>
                       <span className="pill">jsPsych 8</span>
@@ -1002,7 +1015,61 @@ export default function DesignPanel({ project, study, update, navigate, notify }
               })}
           </div>
         )}
+        {bundleDesigns.length > 0 && (
+          <div className="stack">
+            {bundleDesigns
+              .slice()
+              .reverse()
+              .map((b) => (
+                <article key={b.id} className="design-version">
+                  <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                    <div>
+                      <strong>{b.title}</strong>
+                      <p className="muted" style={{ margin: '4px 0 0' }}>
+                        一包连测：{b.survey_title || '问卷'} → {b.experiment_title || '行为实验'} · {b.version.slice(0, 8)}
+                      </p>
+                    </div>
+                    <span className="pill">问卷+实验连测</span>
+                  </div>
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={busy}
+                      onClick={() =>
+                        attempt(async () => {
+                          await download(
+                            `${base}/designs/${b.id}/offline`,
+                            `bundle-${b.version.slice(0, 8)}.html`,
+                          )
+                          notify('已导出单文件「问卷+实验」连测程序（共用同一匿名编号）')
+                        })
+                      }
+                    >
+                      <ArrowDownToLine size={14} />
+                      导出连测离线程序
+                    </button>
+                  </div>
+                </article>
+              ))}
+          </div>
+        )}
       </section>
+      {bundleOpen && (
+        <ExperimentBoundary onReset={() => setBundleOpen(false)}>
+          <Suspense fallback={<div className="panel">正在加载一包连测配置…</div>}>
+            <BundleBuilder
+              project={project}
+              study={study}
+              surveys={surveyDesigns}
+              experiments={jspsychDesigns}
+              update={update}
+              notify={notify}
+              onClose={() => setBundleOpen(false)}
+            />
+          </Suspense>
+        </ExperimentBoundary>
+      )}
       {studioOpen && (
         <ExperimentBoundary onReset={() => setStudioOpen(false)}>
           <Suspense fallback={<div className="panel">正在按需加载 Stroop 实验工作室…</div>}>

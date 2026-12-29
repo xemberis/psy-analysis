@@ -1,15 +1,18 @@
-"""HTTP routes for jsPsych 8 experiment check, pilot verification and synthetic dry-run."""
+"""HTTP routes for jsPsych 8 experiment check, stimuli upload, bundles, pilot & dry-run."""
 
 from __future__ import annotations
 
 import uuid
-from fastapi import APIRouter, Request
+from typing import Annotated
+
+from fastapi import APIRouter, File, Form, Request, UploadFile
 
 from ..collection import study_in
 from ..offline import stamp
+from .paradigms import check_experiment_design, generate_synthetic_experiment_receipts
 from .receipts import verify_v2_receipts
 from .schema import PARADIGMS, clean_jspsych_design
-from .stroop import check_stroop_design, generate_synthetic_stroop_receipts
+from .stimuli import MAX_STIMULUS_BYTES, parse_stimulus_upload
 
 router = APIRouter()
 STUDY = "/projects/{pid}/studies/{sid}"
@@ -28,7 +31,74 @@ def check_experiment(pid: str, sid: str, body: dict, request: Request):
     seed = body.get("seed", 2026)
     if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 0xFFFFFFFF:
         seed = 2026
-    return {"design": design, "check": check_stroop_design(design, seed)}
+    return {"design": design, "check": check_experiment_design(design, seed)}
+
+
+@router.post(STUDY + "/experiments/parse-stimuli")
+def upload_stimuli(
+    pid: str,
+    sid: str,
+    request: Request,
+    file: Annotated[UploadFile, File(...)],
+    paradigm: str = Form("stroop"),
+):
+    study_in(request.app.state.service.get(pid), sid)
+    payload = file.file.read(MAX_STIMULUS_BYTES + 1)
+    return parse_stimulus_upload(payload, file.filename or "stimuli.csv", paradigm)
+
+
+@router.post(STUDY + "/bundles")
+def save_bundle(pid: str, sid: str, body: dict, request: Request):
+    """Save a Session Bundle linking 1 saved survey and 1 saved jsPsych 8 experiment."""
+    svc = request.app.state.service
+    title = str(body.get("title", "")).strip()
+    if not title or len(title) > 200:
+        raise ValueError("请填写不超过 200 字的连测包名称")
+    survey_id = str(body.get("survey_design_id", "")).strip()
+    exp_id = str(body.get("experiment_design_id", "")).strip()
+    if not survey_id or not exp_id:
+        raise ValueError("请选择一份已保存的问卷和一份已保存的行为实验")
+
+    def apply(project):
+        study = study_in(project, sid)
+        designs = study.get("designs", [])
+        survey = next(
+            (d for d in designs if d["id"] == survey_id and d.get("kind") == "survey"),
+            None,
+        )
+        exp = next(
+            (
+                d
+                for d in designs
+                if d["id"] == exp_id and d.get("engine") == "jspsych_v8" and d.get("kind") == "experiment"
+            ),
+            None,
+        )
+        if survey is None or exp is None:
+            raise ValueError("所选问卷或行为实验不属于当前研究")
+        bundle = {
+            "id": uuid.uuid4().hex,
+            "version": uuid.uuid4().hex,
+            "kind": "bundle",
+            "engine": "jspsych_v8",
+            "paradigm": "bundle",
+            "title": title,
+            "instructions": str(
+                body.get(
+                    "instructions",
+                    "本次研究包含问卷与行为实验两部分，全程共用同一匿名编号。完成后请下载结果文件交回研究者。",
+                )
+            )[:5000],
+            "created_at": stamp(),
+            "survey_design_id": survey["id"],
+            "experiment_design_id": exp["id"],
+            "survey_title": survey["title"],
+            "experiment_title": exp["title"],
+            "allow_custom_pid": bool(body.get("allow_custom_pid", True)),
+        }
+        study.setdefault("designs", []).append(bundle)
+
+    return svc.mutate(pid, body.get("revision"), apply)
 
 
 @router.post(STUDY + "/designs/{did}/pilot-receipt")
@@ -52,11 +122,15 @@ def verify_pilot_receipt(pid: str, sid: str, did: str, body: dict, request: Requ
         quick_pilot=quick,
     )
     formal = frame.loc[~frame["practice"]] if len(frame) else frame
-    correct_formal = formal.loc[formal["correct"] & ~formal["timed_out"]] if len(formal) else formal
+    correct_formal = (
+        formal.loc[formal["correct"] & ~formal["timed_out"] & formal["response"].notna()]
+        if len(formal)
+        else formal
+    )
     by_condition = []
     if len(formal):
         for cond, group in formal.groupby("condition", sort=False):
-            ok = group.loc[group["correct"] & ~group["timed_out"]]
+            ok = group.loc[group["correct"] & ~group["timed_out"] & group["response"].notna()]
             by_condition.append(
                 {
                     "condition": str(cond),
@@ -119,7 +193,7 @@ def create_synthetic_dryrun(pid: str, sid: str, did: str, body: dict, request: R
         design = next((d for d in study.get("designs", []) if d["id"] == did), None)
         if design is None or design.get("engine") != "jspsych_v8":
             raise ValueError("找不到对应的 jsPsych 实验设计版本")
-        receipts = generate_synthetic_stroop_receipts(
+        receipts = generate_synthetic_experiment_receipts(
             pid, sid, design, n_participants=n_participants
         )
         frame, _, summary = verify_v2_receipts(
