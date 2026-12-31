@@ -13,12 +13,16 @@ import re
 import shutil
 import sqlite3
 import threading
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import uuid
 import zipfile
 import zlib
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from tempfile import TemporaryFile
 
-from typing import TYPE_CHECKING
+from typing import BinaryIO, TYPE_CHECKING
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -32,6 +36,13 @@ _ID = re.compile(r"[a-zA-Z0-9_-]{1,96}\Z")
 
 class ConflictError(ValueError):
     """The caller edited an older project revision."""
+
+
+@dataclass
+class _ReceiptAssets:
+    pid: str
+    streams: ExitStack
+    frames: dict[str, tuple[BinaryIO, tuple[int, str, int, str]]] = field(default_factory=dict)
 
 
 def stamp():
@@ -56,6 +67,14 @@ def _name(value):
     if not isinstance(value, str) or not value.strip() or len(value) > 250:
         raise ValueError("名称应为 1 到 250 个字符。")
     return value.strip()
+
+
+def _read_bounded(z: zipfile.ZipFile, name: str, limit: int) -> bytes:
+    with z.open(name) as stream:
+        blob = stream.read(limit + 1)
+    if len(blob) > limit:
+        raise ValueError("备份解压后超过大小限制。")
+    return blob
 
 
 def _identifier(value):
@@ -443,6 +462,18 @@ def _assets(project):
     }
 
 
+def _legacy_original_sha(project):
+    migration = project.get("migration")
+    return migration.get("source_sha256") if isinstance(migration, dict) else None
+
+
+def _verify_legacy_original(data, expected):
+    if data is None:
+        raise ValueError("备份缺少迁移记录所声明的旧项目原件。")
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("旧项目原件与导入记录不符。")
+
+
 class Store:
     def __init__(self, root: Path):
         self.root = Path(root).expanduser().resolve()
@@ -450,6 +481,17 @@ class Store:
         self._lock = threading.RLock()
         self._committed = threading.Condition(self._lock)
         self._readers = threading.BoundedSemaphore(6)
+        self._receipt_batch = ContextVar("receipt_batch", default=None)
+
+    @contextmanager
+    def receipt_assets(self, pid):
+        """Hold unpublished Parquet streams for one offline receipt mutation."""
+        with ExitStack() as streams:
+            token = self._receipt_batch.set(_ReceiptAssets(pid, streams))
+            try:
+                yield
+            finally:
+                self._receipt_batch.reset(token)
 
     def _dir(self, pid):
         path = self.root / _identifier(pid)
@@ -603,7 +645,12 @@ class Store:
     def save(self, project: dict) -> dict:
         p = copy.deepcopy(project)
         _validate(p)
-        for asset in _assets(p):
+        assets = _assets(p)
+        batch = self._receipt_batch.get()
+        staged = {}
+        if batch and batch.pid == p["id"]:
+            staged = {aid: item for aid, item in batch.frames.items() if aid in assets}
+        for asset in assets - staged.keys():
             if not self._asset_path(p["id"], asset).is_file():
                 raise ValueError("数据版本引用的文件缺失。")
         previous = p["revision"]
@@ -613,30 +660,113 @@ class Store:
         with self._lock:
             con = self._db(p["id"])
             try:
-                with con:
-                    for study in p["studies"]:
-                        for dataset in study["datasets"]:
-                            for version in dataset["versions"]:
-                                info = con.execute(
-                                    "SELECT rows, columns_json FROM assets WHERE id=?",
-                                    (version["asset"],),
-                                ).fetchone()
-                                if (
-                                    info is None
-                                    or info[0] != version["rows"]
-                                    or json.loads(info[1]) != version["columns"]
-                                ):
-                                    raise ValueError("数据版本与资源记录不一致。")
-                    cursor = con.execute(
-                        "UPDATE project SET revision=?, document=? WHERE singleton=1 AND revision=?",
-                        (p["revision"], payload, previous),
-                    )
-                    if cursor.rowcount != 1:
-                        raise ConflictError("项目已更新，请刷新后重新应用修改。")
+                if staged:
+                    self._save_receipt(con, p, payload, previous, staged)
+                else:
+                    with con:
+                        self._write_project(con, p, payload, previous)
                 self._committed.notify_all()
             finally:
                 con.close()
         return p
+
+    @staticmethod
+    def _write_project(con, project, payload, previous):
+        asset_index = {
+            aid: (rows, cols_json)
+            for aid, rows, cols_json in con.execute("SELECT id, rows, columns_json FROM assets")
+        }
+        for study in project["studies"]:
+            for dataset in study["datasets"]:
+                for version in dataset["versions"]:
+                    info = asset_index.get(version["asset"])
+                    if (info is None or info[0] != version["rows"]
+                            or json.loads(info[1]) != version["columns"]):
+                        raise ValueError("数据版本与资源记录不一致。")
+        cursor = con.execute(
+            "UPDATE project SET revision=?, document=? WHERE singleton=1 AND revision=?",
+            (project["revision"], payload, previous),
+        )
+        if cursor.rowcount != 1:
+            raise ConflictError("项目已更新，请刷新后重新应用修改。")
+
+    def _save_receipt(self, con, project, payload, previous, staged):
+        pid = project["id"]
+        published = {}
+        commit_started = False
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            con.executemany("INSERT INTO assets VALUES (?, ?, ?, ?, ?)", (
+                (aid, *metadata) for aid, (_, metadata) in staged.items()
+            ))
+            self._write_project(con, project, payload, previous)
+            for asset, (stream, metadata) in staged.items():
+                self._publish_receipt_file(pid, asset, stream, metadata, published)
+            for asset, identity in published.items():
+                if not self._owns_receipt_file(self._asset_path(pid, asset), identity):
+                    raise ValueError("回收数据文件已变更，请核对项目目录后重试。")
+            commit_started = True
+            con.commit()
+        except BaseException:
+            try:
+                # Keep the SQLite write lock until ownership-checked cleanup ends.
+                # Once COMMIT starts, an exception cannot prove the write was rolled back.
+                if not commit_started and con.in_transaction:
+                    self._discard_receipt_files(pid, published)
+            finally:
+                con.rollback()
+            raise
+
+    def _publish_receipt_file(self, pid, asset, stream, metadata, published):
+        stream.seek(0)
+        blob = stream.read()
+        if len(blob) != metadata[0] or hashlib.sha256(blob).hexdigest() != metadata[1]:
+            raise ValueError("待保存的回收数据已变更，请重新导入。")
+        path = self._asset_path(pid, asset)
+        directory = path.parent.lstat()
+        try:
+            with path.open("xb", buffering=0) as target:
+                try:
+                    if target.write(blob) != len(blob):
+                        raise OSError("回收数据未完整写入。")
+                    os.fsync(target.fileno())
+                finally:
+                    identity = os.fstat(target.fileno())
+                    digest = metadata[1] if identity.st_size == len(blob) else hashlib.sha256(
+                        blob[:identity.st_size]
+                    ).hexdigest()
+                    published[asset] = (directory, identity, digest)
+        except OSError as exc:
+            raise ValueError(
+                "数据类型无法无损保存，请先明确变量类型；原始数据未改变。"
+            ) from exc
+
+    @staticmethod
+    def _owns_receipt_file(path, identities):
+        directory, identity, digest = identities
+        if not directory.st_ino or not os.path.samestat(directory, path.parent.lstat()):
+            return False
+        if not identity.st_ino or not os.path.samestat(identity, path.lstat()):
+            return False
+        with path.open("rb") as file:
+            current = os.fstat(file.fileno())
+            if not os.path.samestat(identity, current) or identity.st_size != current.st_size:
+                return False
+            checksum = hashlib.sha256()
+            for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                checksum.update(chunk)
+            return (checksum.hexdigest() == digest and os.path.samestat(identity, path.lstat())
+                    and os.path.samestat(directory, path.parent.lstat()))
+
+    def _discard_receipt_files(self, pid, published):
+        for asset, identities in published.items():
+            try:
+                path = self._asset_path(pid, asset)
+                if self._owns_receipt_file(path, identities):
+                    path.unlink()
+            except (OSError, ValueError):
+                # A changed or inaccessible path is not safe to remove.
+                continue
 
     def put_frame(self, pid, df: pd.DataFrame) -> str:
         import pandas as pd
@@ -649,6 +779,25 @@ class Store:
         ):
             raise ValueError("数据需要唯一的文本变量名。")
         asset = uid()
+        batch = self._receipt_batch.get()
+        if batch and batch.pid == pid:
+            try:
+                stream = batch.streams.enter_context(TemporaryFile())
+                df.to_parquet(stream, engine="pyarrow", index=True)
+                stream.seek(0)
+                restored = pd.read_parquet(stream, engine="pyarrow")
+                pd.testing.assert_frame_equal(df, restored, check_exact=True)
+                stream.seek(0)
+                blob = stream.read()
+                metadata = (
+                    len(blob), hashlib.sha256(blob).hexdigest(), len(df), json.dumps(list(df.columns))
+                )
+                batch.frames[asset] = (stream, metadata)
+            except (TypeError, ValueError, AssertionError, OSError) as exc:
+                raise ValueError(
+                    "数据类型无法无损保存，请先明确变量类型；原始数据未改变。"
+                ) from exc
+            return asset
         path = self._asset_path(pid, asset)
         temp = path.with_suffix(".tmp")
         try:
@@ -684,6 +833,14 @@ class Store:
         import pandas as pd
 
         self.get(pid)
+        batch = self._receipt_batch.get()
+        if batch and batch.pid == pid and asset in batch.frames:
+            stream, _ = batch.frames[asset]
+            try:
+                stream.seek(0)
+                return pd.read_parquet(stream, engine="pyarrow")
+            except (OSError, ValueError, TypeError) as exc:
+                raise ValueError("数据文件无法读取。") from exc
         path = self._asset_path(pid, asset)
         if not path.is_file():
             raise ValueError("数据文件缺失。")
@@ -704,7 +861,11 @@ class Store:
             con.close()
         if row is None:
             raise ValueError("数据版本没有校验记录。")
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("数据文件缺失。")
         try:
+            if row[0] > MAX_ARCHIVE or path.stat().st_size != row[0]:
+                raise ValueError("数据版本校验失败。")
             data = path.read_bytes()
         except OSError as exc:
             raise ValueError("数据文件缺失。") from exc
@@ -718,6 +879,8 @@ class Store:
 
     def legacy_original(self, pid, revision):
         """Return the exact imported bytes after validating their project binding."""
+        if type(revision) is not int or revision < 0:
+            raise ValueError("项目版本无效。")
         with self._lock:
             project = self.get(pid)
             if project["revision"] != revision:
@@ -732,8 +895,7 @@ class Store:
             ):
                 raise ValueError("找不到完整的旧项目原件，请使用原始文件核对。")
             data = path.read_bytes()
-            if hashlib.sha256(data).hexdigest() != migration.get("source_sha256"):
-                raise ValueError("旧项目原件与导入记录不符，已停止下载。")
+            _verify_legacy_original(data, _legacy_original_sha(project))
             return data
 
     def backup(self, pid, study_id=None) -> bytes:
@@ -769,8 +931,13 @@ class Store:
             for asset in _assets(p):
                 files["assets/" + asset + ".parquet"] = self._asset_bytes(pid, asset)
             legacy = self._dir(pid) / "legacy-original.bin"
-            if study_id is None and legacy.is_file() and not legacy.is_symlink():
-                files[legacy.name] = legacy.read_bytes()
+            if study_id is None:
+                if _legacy_original_sha(p) is not None:
+                    files[legacy.name] = self.legacy_original(pid, p["revision"])
+                elif legacy.is_file() and not legacy.is_symlink():
+                    if legacy.stat().st_size > MAX_ARCHIVE:
+                        raise ValueError("备份超过 200 MiB，请分开导出研究数据。")
+                    files[legacy.name] = legacy.read_bytes()
         if sum(map(len, files.values())) > MAX_ARCHIVE:
             raise ValueError("备份超过 200 MiB，请分开导出研究数据。")
         manifest = {
@@ -819,7 +986,10 @@ class Store:
                         not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
                     ):
                         raise ValueError("备份包含不安全的文件路径或压缩方式。")
-                manifest = _decode(z.read("manifest.json"))
+                remaining = MAX_ARCHIVE
+                manifest_blob = _read_bounded(z, "manifest.json", remaining)
+                remaining -= len(manifest_blob)
+                manifest = _decode(manifest_blob)
                 if not isinstance(manifest, dict):
                     raise ValueError("备份清单格式无效。")
                 index = manifest.get("files")
@@ -840,7 +1010,8 @@ class Store:
                         raise ValueError("备份包含未知文件。")
                     if not isinstance(entry, dict):
                         raise ValueError("备份校验信息无效。")
-                    blob = z.read(name)
+                    blob = _read_bounded(z, name, remaining)
+                    remaining -= len(blob)
                     if len(blob) != entry.get("bytes") or hashlib.sha256(
                         blob
                     ).hexdigest() != entry.get("sha256"):
@@ -848,6 +1019,9 @@ class Store:
                     files[name] = blob
             p = _decode(files.pop("project.json"))
             _validate(p)
+            legacy_sha = _legacy_original_sha(p)
+            if legacy_sha is not None:
+                _verify_legacy_original(files.get("legacy-original.bin"), legacy_sha)
             expected = {"assets/" + a + ".parquet" for a in _assets(p)}
             if set(files) - {"legacy-original.bin"} != expected:
                 raise ValueError("备份数据与项目引用不一致。")

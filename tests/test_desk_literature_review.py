@@ -7,6 +7,7 @@ import pytest
 
 from src.desk.literature_review import append_selected, canonical_doi, review_import
 from src.desk.publication import clean_entry
+from tests.test_desk_integration import change, desk, project
 
 
 def record(**changes):
@@ -206,3 +207,113 @@ def test_review_and_selected_import_use_current_revision_and_source_digest(tmp_p
             assert svc.get(p["id"])["literature"][0]["evidence"] == old["evidence"]
     finally:
         svc.close()
+
+
+def batch_text(fmt, rows):
+    if fmt == "json":
+        return json.dumps(rows)
+    if fmt == "bibtex":
+        return "\n".join(
+            f"@article{{batch{i}, title={{{row['title']}}}, "
+            f"author={{{row['authors'][0]}}}, year={{{row['year']}}}, "
+            f"doi={{{row.get('doi', '')}}}}}"
+            for i, row in enumerate(rows)
+        )
+    return "\n".join(
+        f"TY  - JOUR\nTI  - {row['title']}\nAU  - {row['authors'][0]}\n"
+        f"PY  - {row['year']}\nDO  - {row.get('doi', '')}\nER  -"
+        for row in rows
+    )
+
+
+@pytest.mark.parametrize(
+    "fmt,doi",
+    [
+        ("ris", "DOI: 10.99999/EXAMPLE"),
+        ("bibtex", "https://dx.doi.org/10.99999%2FExample?view=one"),
+        ("json", "https://doi.org/10.99999/example#notes"),
+    ],
+)
+def test_batch_review_and_manual_selection_keep_prior_and_cross_window_evidence(
+    desk, fmt, doi
+):
+    p, base, _ = project(desk)
+    path = base + "/literature"
+    old = record(doi="10.99999/example", note="Existing reading note", verified=True)
+    p = change(desk, path + "/add", p, entry=old)
+    source = {k: old[k] for k in ("title", "authors", "year")}
+    different_author = {**source, "authors": ["Another, B"]}
+    rows = [
+        {**source, "doi": doi},
+        different_author,
+        different_author,
+        {**source, "year": "2025"},
+    ]
+    if fmt == "json":
+        rows[0].update(id=old["id"], evidence="Imported evidence")
+    text = batch_text(fmt, rows)
+    preview = change(desk, path + "/review", p, format=fmt, text=text)
+    assert [row["state"] for row in preview["rows"]] == [
+        "duplicate",
+        "new",
+        "duplicate",
+        "new",
+    ]
+    assert [row["index"] for row in preview["rows"] if row["selected_default"]] == [1, 3]
+    assert preview["rows"][0]["matches"][0]["has_evidence"]
+    assert any(
+        match["source"] == "incoming" and match["position"] == 1
+        and match["state"] == "duplicate"
+        for match in preview["rows"][2]["matches"]
+    )
+
+    updated = {**old, "evidence": "Window B reading evidence", "locator": "p. 9"}
+    latest = change(desk, path + "/add", p, entry=updated)
+    payload = {"format": fmt, "text": text, "selected": [0, 2]}
+    stale = desk.post(
+        path + "/import",
+        json={**payload, "revision": p["revision"], "source_hash": preview["source_hash"]},
+    )
+    assert stale.status_code == 409
+    assert desk.get(base).json()["literature"] == [updated]
+    refreshed = change(desk, path + "/review", latest, format=fmt, text=text)
+    saved = change(
+        desk, path + "/import", latest, **payload, source_hash=refreshed["source_hash"]
+    )
+    original, kept_library_duplicate, kept_incoming_duplicate = saved["literature"]
+    assert original == updated
+    assert len({e["id"] for e in saved["literature"]}) == 3
+    assert kept_library_duplicate["doi"] == doi
+    assert kept_incoming_duplicate["authors"] == ["Another, B"]
+    assert all(e["year"] == old["year"] for e in saved["literature"])
+
+
+def test_null_json_metadata_does_not_turn_into_a_shared_doi_or_evidence(desk):
+    p, base, _ = project(desk)
+    path = base + "/literature"
+    rows = [
+        {"title": "Synthetic work A", "doi": None, "year": None, "evidence": None},
+        {"title": "Synthetic work B", "doi": None, "key": None, "note": None},
+    ]
+    text = batch_text("json", rows)
+    report = change(desk, path + "/review", p, format="json", text=text)
+    assert report["counts"] == {"new": 2, "duplicate": 0, "review": 0}
+    saved = change(
+        desk, path + "/import", p, format="json", text=text,
+        source_hash=report["source_hash"], selected=[0, 1],
+    )
+    assert [e["title"] for e in saved["literature"]] == [r["title"] for r in rows]
+    for entry in saved["literature"]:
+        assert all(
+            entry[field] == "" for field in ("doi", "year", "evidence", "key", "note")
+        )
+
+
+def test_null_json_title_is_rejected_instead_of_creating_a_literal_none(desk):
+    p, base, _ = project(desk)
+    response = desk.post(
+        base + "/literature/review",
+        json={"revision": p["revision"], "format": "json", "text": '[{"title": null}]'},
+    )
+    assert response.status_code == 422
+    assert "文献标题" in response.json()["detail"]

@@ -206,7 +206,7 @@ export default function Home(props: Props) {
           <div className="row">
             <button
               className="btn primary"
-              onClick={() => (firstReview && openRun ? openRun(firstReview) : navigate(next.page))}
+              onClick={() => (firstReview && openRun ? openRun(firstReview) : navigate(next.page, next.page === 'design' ? 'experiment' : undefined))}
             >
               {next.button}
               <ArrowRight size={17} />

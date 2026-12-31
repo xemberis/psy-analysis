@@ -8,6 +8,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 
+from .schema import _int_in, within_power
 from .stroop import mulberry32
 
 _HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -32,14 +33,16 @@ def _clean_stage(raw: dict, idx: int) -> dict:
     sid = str(raw.get("id") or f"stage_{idx:02d}")[:40]
     title = str(raw.get("title", "")).strip()[:120] or f"阶段 {idx}"
 
-    if kind in {"instructions", "rest", "ending"}:
-        return {
+    if kind != "trial_block":
+        page = {
             "id": sid,
             "kind": kind,
             "title": title,
             "body": str(raw.get("body", "")).strip()[:3000],
             "button_text": str(raw.get("button_text", "继续")).strip()[:40] or "继续",
         }
+        if kind != "survey_mini":
+            return page
 
     if kind == "survey_mini":
         raw_items = raw.get("items") or []
@@ -52,25 +55,21 @@ def _clean_stage(raw: dict, idx: int) -> dict:
             text = str(it.get("text", "")).strip()[:300]
             if not text:
                 raise ValueError(f"阶段「{title}」第 {k} 题题干不能为空")
-            lo = int(it.get("min", 1))
-            hi = int(it.get("max", 7))
+            lo = _int_in(it.get("min", 1), f"「{title}」第 {k} 题量尺下限", 0, 10)
+            hi = _int_in(it.get("max", 7), f"「{title}」第 {k} 题量尺上限", 0, 10)
             if not 0 <= lo < hi <= 10:
                 raise ValueError("简短题量尺上下界需为 0 至 10 且上限大于下限")
             items.append({"id": str(it.get("id") or f"M{idx}_{k}")[:30], "text": text, "min": lo, "max": hi})
-        return {"id": sid, "kind": "survey_mini", "title": title, "items": items}
+        return {**page, "items": items}
 
     # kind == "trial_block"
     raw_trials = raw.get("trials") or []
     if not isinstance(raw_trials, list) or not 1 <= len(raw_trials) <= 100:
         raise ValueError(f"试次区组「{title}」需包含 1 至 100 条刺激定义")
-    reps = int(raw.get("repetitions", 1))
-    if not 1 <= reps <= 10:
-        raise ValueError("区组重复次数需在 1 至 10 之间")
-    fixation_ms = int(raw.get("fixation_ms", 500))
-    timeout_ms = int(raw.get("timeout_ms", 2000))
-    iti_ms = int(raw.get("iti_ms", 500))
-    if not (100 <= fixation_ms <= 3000 and 300 <= timeout_ms <= 10000 and 0 <= iti_ms <= 5000):
-        raise ValueError("试次区组时间参数超出合法范围")
+    reps = _int_in(raw.get("repetitions", 1), f"「{title}」重复轮数", 1, 10)
+    fixation_ms = _int_in(raw.get("fixation_ms", 500), f"「{title}」注视点时长", 100, 3000)
+    timeout_ms = _int_in(raw.get("timeout_ms", 2000), f"「{title}」最长反应时", 300, 10000)
+    iti_ms = _int_in(raw.get("iti_ms", 500), f"「{title}」试次间隔", 0, 5000)
 
     cleaned_trials = []
     for k, tr in enumerate(raw_trials, 1):
@@ -115,6 +114,71 @@ def _clean_stage(raw: dict, idx: int) -> dict:
     }
 
 
+def validate_ending(stages):
+    """Check new designs and distributions, never reorder an existing receipt."""
+    if any(stage.get("kind") == "ending" for stage in stages[:-1]):
+        raise ValueError("结束页必须是最后一个阶段。请将其移至末尾，删除重复的结束页后另存新版本。")
+
+
+def _validate_stage_ids(stages):
+    ids = [stage["id"] for stage in stages]
+    columns = [
+        f"survey_{stage['id']}_{item['id']}"
+        for stage in stages for item in stage.get("items", [])
+    ]
+    if len(set(ids)) != len(ids) or len(set(columns)) != len(columns):
+        raise ValueError("阶段编号或问卷题项列名重复，请改为唯一编号。")
+
+
+def stage_boundaries(design, schedule):
+    """Interleave non-trial stages using the actual (full or pilot) block sizes."""
+    from collections import Counter
+
+    stages = design["stages"]
+    _validate_stage_ids(stages)
+    counts = Counter(t["stage_id"] for t in schedule)
+    position = 0
+    for stage in stages:
+        if stage["kind"] == "trial_block":
+            position += counts[stage["id"]]
+        else:
+            yield position, stage
+
+
+def verified_stage_answers(design, schedule, receipt):
+    expected = list(stage_boundaries(design, schedule))
+    events = receipt.get("stage_events", [])
+    if not isinstance(events, list) or len(events) > len(expected):
+        raise ValueError("自定义阶段记录数量无效。")
+    answers = {}
+    count = len(receipt["trials"])
+    for index, (position, stage) in enumerate(expected):
+        if index >= len(events):
+            if receipt["status"] == "completed" or position < count:
+                raise ValueError("缺少必经阶段记录，不能确认为完整实验。旧程序请重新导出，漏采内容不能补算。")
+            break
+        event = events[index]
+        if (
+            not isinstance(event, dict)
+            or event.get("stage_id") != stage["id"]
+            or event.get("kind") != stage["kind"]
+            or type(event.get("after_trials")) is not int
+            or event["after_trials"] != position
+            or position > count
+        ):
+            raise ValueError("自定义阶段标识、顺序或对应试次位置不符。")
+        values = event.get("answers", {})
+        items = stage.get("items", [])
+        if not isinstance(values, dict) or set(values) != {item["id"] for item in items}:
+            raise ValueError("问卷阶段答案与题项不符。")
+        for item in items:
+            value = values[item["id"]]
+            if type(value) is not int or not item["min"] <= value <= item["max"]:
+                raise ValueError("问卷阶段作答超出量尺范围。")
+            answers[f"survey_{stage['id']}_{item['id']}"] = value
+    return answers
+
+
 def clean_custom_blocks_design(raw: dict) -> dict:
     d = copy.deepcopy(raw)
     title = str(d.get("title", "")).strip()
@@ -124,6 +188,8 @@ def clean_custom_blocks_design(raw: dict) -> dict:
     if not isinstance(raw_stages, list) or not 1 <= len(raw_stages) <= 12:
         raise ValueError("自定义实验需包含 1 至 12 个顺序阶段")
     stages = [_clean_stage(st, i) for i, st in enumerate(raw_stages, 1)]
+    validate_ending(stages)
+    _validate_stage_ids(stages)
     formal_blocks = [st for st in stages if st["kind"] == "trial_block" and not st["practice"]]
     formal_count = sum(len(st["trials"]) * st["repetitions"] for st in formal_blocks)
     practice_count = sum(
@@ -140,8 +206,12 @@ def clean_custom_blocks_design(raw: dict) -> dict:
         )
     )
     max_timeout = max(st["timeout_ms"] for st in formal_blocks)
+    responding = {
+        tr["condition"] for st in formal_blocks for tr in st["trials"] if tr.get("correct_key")
+    }
+    all_respond = len(responding) == len(conds)
     analyses = []
-    if len(conds) == 2:
+    if all_respond and len(conds) == 2:
         analyses.append(
             {
                 "id": "custom_rt_paired",
@@ -153,7 +223,7 @@ def clean_custom_blocks_design(raw: dict) -> dict:
                 "options": {"missing_strategy": "listwise", "confidence": 0.95},
             }
         )
-    elif 3 <= len(conds) <= 12:
+    elif all_respond and 3 <= len(conds) <= 12:
         analyses.append(
             {
                 "id": "custom_rt_rm",
@@ -168,10 +238,10 @@ def clean_custom_blocks_design(raw: dict) -> dict:
     analyses.append(
         {
             "id": "custom_desc",
-            "label": "各条件反应时与正确率描述统计",
-            "role": "supplementary",
+            "label": "各条件反应时与正确率描述统计" if all_respond else "各条件正确率描述统计",
+            "role": "supplementary" if all_respond else "primary",
             "method": "descriptive",
-            "variables": [*(f"{c}_平均RT" for c in conds), *(f"{c}_正确率" for c in conds)],
+            "variables": [*(f"{c}_平均RT" for c in conds if all_respond), *(f"{c}_正确率" for c in conds)],
             "groups": [],
             "options": {"missing_strategy": "listwise"},
         }
@@ -230,7 +300,7 @@ def clean_custom_blocks_design(raw: dict) -> dict:
                 "differences": [],
             },
             "recommended_analyses": analyses,
-            "recommended_power": {"method": "paired_t", "mode": "sample_size", "effect": 0.5, "alpha": 0.05, "power": 0.8},
+            "recommended_power": within_power(len(conds)),
         },
     }
 
@@ -263,6 +333,7 @@ def generate_custom_blocks_schedule(
                 {
                     "trial_id": f"P{block_no}_{pad}" if is_practice else f"B{block_no}_T{pad}",
                     "trial_index": len(schedule),
+                    "stage_id": stage["id"],
                     "block": 0 if is_practice else block_no,
                     "practice": is_practice,
                     "phase": "practice" if is_practice else "formal",

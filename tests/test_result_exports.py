@@ -223,3 +223,66 @@ def test_zip_uses_saved_plan_and_valid_utf8_csv_with_original_preprocessing_coun
         assert output["snapshot_id"] == params["snapshot_id"] and output["snapshot_id"] in report
         assert "Spearman" not in report
         assert "Pearson" in report
+
+
+def test_csv_tables_neutralizes_bom_tab_and_fullwidth_formula_cells():
+    frame = pd.DataFrame(
+        {
+            "\ufeff=CMD()": ["\t+1", "\r-2", "\n@risk"],
+            "＝SUM(A1)": ["＋3", "－4", "＠host"],
+            "num": [-1.5, 0, 2.5],
+        }
+    )
+    data = csv_tables({"check": frame}, sections=False).decode("utf-8-sig")
+    rows = list(csv.reader(io.StringIO(data)))
+    assert rows[0] == ["'\ufeff=CMD()", "'＝SUM(A1)", "num"]
+    assert rows[1] == ["'\t+1", "'＋3", "-1.5"]
+    assert rows[2] == ["'\r-2", "'－4", "0.0"]
+    assert rows[3] == ["'\n@risk", "'＠host", "2.5"]
+
+
+def test_load_snapshot_rejects_zip_bomb_and_encrypted_entries(monkeypatch):
+    import zipfile
+    from src.output import snapshot
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("report.md", b"x" * 10_000)
+    monkeypatch.setattr(snapshot, "_MAX_TEXT_BYTES", 1024)
+    with pytest.raises(ValueError, match="超过大小上限"):
+        snapshot.load_snapshot(buf.getvalue())
+
+    monkeypatch.setattr(snapshot, "_MAX_TEXT_BYTES", 20 * 1024 * 1024)
+    enc = io.BytesIO()
+    with zipfile.ZipFile(enc, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("README.txt", b"hello")
+    orig_getinfo = zipfile.ZipFile.getinfo
+
+    def encrypted_getinfo(self, name):
+        info = orig_getinfo(self, name)
+        info.flag_bits |= 0x1
+        return info
+
+    monkeypatch.setattr(zipfile.ZipFile, "getinfo", encrypted_getinfo)
+    with pytest.raises(ValueError, match="加密"):
+        snapshot.load_snapshot(enc.getvalue())
+
+
+def test_create_snapshot_atomic_write_and_rejects_links(tmp_path, monkeypatch):
+    from pathlib import Path
+    from src.output import snapshot
+
+    df = pd.DataFrame({"x": [1, 2]})
+    out_zip = tmp_path / "snap" / "out.zip"
+    blob = snapshot.create_snapshot(df, {"test_type": "t"}, "# r", output_path=out_zip)
+    assert out_zip.exists() and out_zip.read_bytes() == blob
+
+    # Symlinked target file rejected
+    monkeypatch.setattr(snapshot, "_is_link", lambda p: Path(p) == out_zip)
+    with pytest.raises(ValueError, match="符号链接"):
+        snapshot.create_snapshot(df, {"test_type": "t"}, "# r", output_path=out_zip)
+
+    # Symlinked parent directory rejected
+    monkeypatch.setattr(snapshot, "_is_link", lambda p: Path(p) == out_zip.parent)
+    with pytest.raises(ValueError, match="符号链接"):
+        snapshot.create_snapshot(df, {"test_type": "t"}, "# r", output_path=out_zip)

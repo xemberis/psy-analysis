@@ -324,7 +324,14 @@ def test_r_script_failure_leaves_python_and_the_rest_of_package_usable(monkeypat
         assert z.read("code/analysis-1.py") == b"print('synthetic replay')"
         assert "code/analysis-1-r-LIMITATIONS.txt" in z.namelist()
         assert "manuscript.docx" in z.namelist()
-        status = json.loads(z.read("manifest.json"))["code"]
+        manifest = json.loads(z.read("manifest.json"))
+        assert manifest["replay"] == {
+            "implementation": "workbench_at_export",
+            "verified_against_saved_results": False,
+            "input_version_field": "runs[].version_id",
+        }
+        assert "使用同一数据版本，复算也可能与已保存结果不同" in z.read("README.txt").decode()
+        status = manifest["code"]
         assert status[:2] == [
             {"run_id": "rA", "language": "python", "status": "generated"},
             {

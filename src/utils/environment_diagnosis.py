@@ -135,11 +135,13 @@ def run_full_diagnosis(project_root: Optional[Path] = None) -> EnvironmentDiagno
 
     # Cache directories
     if project_root:
+        from src.utils.cache_manager import _is_link, _iter_regular_files
+
         cache_dirs = []
         for d in [".cache", "__pycache__", ".streamlit", "temp_exports"]:
             p = project_root / d
-            if p.exists():
-                size = sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+            if not _is_link(p) and p.exists():
+                size = sum(st.st_size for _, st in _iter_regular_files(p))
                 cache_dirs.append(f"{d}: {size/1024/1024:.1f}MB")
         if cache_dirs:
             diag.items.append(DiagnosisItem("缓存目录", "ok", "; ".join(cache_dirs), required=False))

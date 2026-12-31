@@ -18,5 +18,6 @@ await build({
 })
 
 const jspsychCss = readFileSync(join(root, 'node_modules', 'jspsych', 'css', 'jspsych.css'), 'utf8')
+  .replace(/@font-face\s*\{[^}]*\}\s*/g, '')
 const runnerCss = readFileSync(join(root, 'src', 'experiment', 'runtime', 'runner.css'), 'utf8')
 writeFileSync(join(outDir, 'jspsych-runner.css'), jspsychCss + '\n' + runnerCss, 'utf8')

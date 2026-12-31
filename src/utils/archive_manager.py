@@ -13,8 +13,10 @@
 import io
 import json
 import hashlib
+import os
 import re
 import secrets
+import stat
 import tempfile
 import time
 from threading import RLock
@@ -25,12 +27,15 @@ import pandas as pd
 
 from src.utils.app_paths import ARCHIVE_ROOT
 from src.utils.atomic_files import atomic_write_bytes
+from src.utils.cache_manager import _is_link
 from src.utils.workspace_frame import pack_frame_bytes, unpack_frame_bytes
 
 
 _INDEX_LOCK = RLock()
 _ARCHIVE_NAME = re.compile(r"[0-9]{8}_[0-9]{6}_([0-9a-f]{16})")
 _BOM = b"\xef\xbb\xbf"
+_MAX_META_BYTES = 5 * 1024 * 1024
+_MAX_DATA_BYTES = 100 * 1024 * 1024
 
 
 def _ensure_dir(path: Path) -> Path:
@@ -39,7 +44,17 @@ def _ensure_dir(path: Path) -> Path:
 
 
 def _linked(path: Path) -> bool:
-    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+    return _is_link(path)
+
+
+def _read_bounded_regular(path: Path, limit: int) -> bytes:
+    with open(path, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError("档案文件缺失或类型不正确。")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("档案文件超过大小上限。")
+    return data
 
 
 def _json_bytes(record):
@@ -172,7 +187,7 @@ def _recover_entries():
         try:
             if _linked(path):
                 continue
-            data = path.read_bytes()
+            data = _read_bounded_regular(path, _MAX_META_BYTES)
             record = json.loads(data)
             if _valid_entry(record) and folder.name.endswith("_" + record["archive_id"]):
                 recovered[record["archive_id"]] = _index_record({
@@ -185,10 +200,10 @@ def _recover_entries():
 
 def _read_index() -> List[Dict]:
     path = ARCHIVE_ROOT / "index.json"
-    if _linked(path):
+    if _linked(ARCHIVE_ROOT) or _linked(path):
         raise OSError("档案索引不可为链接。")
     try:
-        entries = json.loads(path.read_bytes())
+        entries = json.loads(_read_bounded_regular(path, _MAX_META_BYTES))
         if not isinstance(entries, list) or not all(_valid_entry(e) for e in entries):
             raise ValueError
         return entries
@@ -239,10 +254,14 @@ def _archive_folder(archive_id, entry):
     return matches[0] if len(matches) == 1 else None
 
 
-def _read_checked(path, expected=None):
+def _read_checked(path, expected=None, max_bytes: Optional[int] = None):
     if _linked(path) or not path.is_file():
         raise ValueError("档案文件缺失或类型不正确。")
-    data = path.read_bytes()
+    if max_bytes is None:
+        limit = _MAX_META_BYTES if path.name == "params.json" else _MAX_DATA_BYTES
+    else:
+        limit = max_bytes
+    data = _read_bounded_regular(path, limit)
     if expected is not None and hashlib.sha256(data).hexdigest() != expected:
         raise ValueError("档案内容与保存时不一致，请核对文件。")
     return data

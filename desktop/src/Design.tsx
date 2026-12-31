@@ -1,4 +1,14 @@
-import { Component, type ReactNode, Suspense, lazy, useEffect, useRef, useState } from 'react'
+import {
+  Component,
+  type ReactNode,
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from 'react'
 import {
   ArrowDownToLine,
   ArrowRight,
@@ -7,6 +17,8 @@ import {
   ClipboardList,
   FlaskConical,
   FolderOpen,
+  FileText,
+  ChevronDown,
   Play,
   Plus,
   RotateCcw,
@@ -15,9 +27,9 @@ import {
   Sparkles,
 } from 'lucide-react'
 import { api, download, json } from './api'
-import type { DeskProps, Project } from './types'
+import type { DesignTask, DeskProps, Project } from './types'
 import type { StroopDesignConfig } from './experiment/runtime/prng'
-import Power from './Power'
+import Power, { type PowerPreset } from './Power'
 import ItemReview from './ItemReview'
 import { designSource, surveyDraft } from './legacyDesign'
 import './design.css'
@@ -26,7 +38,10 @@ const ExperimentStudio = lazy(() => import('./experiment/ExperimentStudio'))
 const PilotRunner = lazy(() => import('./experiment/PilotRunner'))
 const BundleBuilder = lazy(() => import('./experiment/BundleBuilder'))
 
-class ExperimentBoundary extends Component<{ children: ReactNode; onReset: () => void }, { failed: boolean }> {
+class ExperimentBoundary extends Component<
+  { children: ReactNode; onReset: () => void },
+  { failed: boolean }
+> {
   state = { failed: false }
   static getDerivedStateFromError() {
     return { failed: true }
@@ -149,11 +164,11 @@ function protocolDraft(p: Protocol): ProtocolDraft {
     literature_refs: p.literature_refs.slice(),
   }
 }
-type Preview = { accepted: number; duplicates: number; interrupted: number; rows: number }
+type Preview = { accepted: number; duplicates: number; interrupted: number; rows: number; reused_participants?: number }
 type Draft = {
   title: string
   instructions: string
-  kind: 'survey' | 'experiment' | 'bundle'
+  kind: 'survey' | 'experiment'
   text: string
   low: number
   high: number
@@ -184,6 +199,7 @@ function parsed(d: Draft): Item[] | Trial[] {
   return d.kind === 'survey'
     ? lines.map((line, i) => {
         const cols = line.split('|').map((x) => x.trim())
+        if (!cols[1]) throw new Error('请填写第 ' + (i + 1) + ' 道题的题干')
         return {
           id: cols[0] || `Q${i + 1}`,
           text: cols[1] || '',
@@ -212,11 +228,13 @@ function ProtocolPanel({
   study,
   update,
   notify,
-  onSaved,
+  active,
   powerPreset,
+  onReturn,
 }: Pick<DeskProps, 'project' | 'study' | 'update' | 'notify'> & {
-  onSaved: (id: string) => void
-  powerPreset?: { method: string; key: number } | null
+  active: boolean
+  powerPreset: PowerPreset | null
+  onReturn: () => void
 }) {
   const versions = (Array.isArray(study.protocols) ? study.protocols : []) as Protocol[]
   const initial = versions.find((p) => p.id === study.active_protocol_id) || versions.at(-1)
@@ -239,6 +257,7 @@ function ProtocolPanel({
   liveProtocol.current = { editing, record }
   const base = `/projects/${project.id}/studies/${study.id}`
   useEffect(() => {
+    if (!active) return
     let alive = true
     api<Evidence[]>(`/projects/${project.id}/literature/preview`)
       .then((items) => {
@@ -253,7 +272,7 @@ function ProtocolPanel({
     return () => {
       alive = false
     }
-  }, [project.id, project.revision])
+  }, [project.id, project.revision, active])
   useEffect(() => {
     try {
       const saved = JSON.parse(sessionStorage.getItem(key) || 'null')
@@ -319,7 +338,6 @@ function ProtocolPanel({
       const saved = ((savedStudy?.protocols || []) as Protocol[]).at(-1)
       if (!saved) throw new Error('未找到保存的方案，请刷新项目核对')
       update(next)
-      onSaved(saved.id)
       setView(saved.id)
       setBasedOn(saved.id)
       setDraft(protocolDraft(saved))
@@ -356,9 +374,8 @@ function ProtocolPanel({
     <section className="panel protocol-panel">
       <div className="row protocol-heading">
         <div>
-          <span className="design-eyebrow">内部研究方案</span>
-          <h3>先把研究问题和依据保存下来</h3>
-          <p className="muted">方案版本只在本研究中保存，参与者页面与回流文件不包含内部记录。</p>
+          <h3>{editing ? '编写研究方案' : '已保存的研究方案'}</h3>
+          <p className="muted">方案仅供研究者查看。可直接设计问卷或实验，稍后再补充方案。</p>
         </div>
         <div className="row">
           <span className="pill">{versions.length} 个版本</span>
@@ -408,6 +425,7 @@ function ProtocolPanel({
         update={update}
         notify={notify}
         preset={powerPreset}
+        onReturn={onReturn}
         onUse={(basis) => {
           const live = liveProtocol.current
           setDraft((prior) => {
@@ -659,90 +677,36 @@ function ProtocolPanel({
   )
 }
 
-export default function DesignPanel({ project, study, update, navigate, notify }: DeskProps) {
-  const [draft, setDraft] = useState<Draft>(blank)
-  const [dirty, setDirty] = useState(false)
-  const [draftWarning, setDraftWarning] = useState('')
-  const drafts = useRef<Record<string, Draft>>({})
-  const { survey } = designSource(study.legacy_workspace)
-  const current = useRef(`${project.id}:${study.id}`)
-  const [busy, setBusy] = useState(false)
-  const [files, setFiles] = useState<unknown[]>([])
-  const [fileNames, setFileNames] = useState<string[]>([])
-  const [preview, setPreview] = useState<Preview | null>(null)
-  const [expanded, setExpanded] = useState(true)
-  const [linkedProtocol, setLinkedProtocol] = useState(
-    typeof study.active_protocol_id === 'string' ? study.active_protocol_id : '',
-  )
-  const [studioOpen, setStudioOpen] = useState(false)
-  const [studioInitial, setStudioInitial] = useState<Partial<StroopDesignConfig> | null>(null)
-  const [pilotDesign, setPilotDesign] = useState<StroopDesignConfig | null>(null)
-  const [bundleOpen, setBundleOpen] = useState(false)
-  const [powerPreset, setPowerPreset] = useState<{ method: string; key: number } | null>(null)
-  const protocols = (Array.isArray(study.protocols) ? study.protocols : []) as Protocol[]
-  const designs = (Array.isArray(study.designs) ? study.designs : []) as Design[]
-  const jspsychDesigns = designs.filter((d) => d.engine === 'jspsych_v8' && d.kind !== 'bundle') as unknown as StroopDesignConfig[]
-  const bundleDesigns = designs.filter((d) => d.kind === 'bundle') as unknown as StroopDesignConfig[]
-  const surveyDesigns = designs.filter((d) => d.kind === 'survey')
-  const legacyDesigns = designs.filter((d) => d.engine !== 'jspsych_v8' && d.kind !== 'bundle')
-  const base = `/projects/${project.id}/studies/${study.id}`
-  const draftKey = `psy-design-draft-${project.id}-${study.id}`
-  useEffect(() => {
-    window.dispatchEvent(
-      new CustomEvent('psy-desk-dirty', {
-        detail: { projectId: project.id, source: `design-${study.id}`, dirty },
-      }),
+const tasks = [
+  { id: 'protocol', name: '研究方案', icon: FileText },
+  { id: 'survey', name: '问卷设计', icon: ClipboardList },
+  { id: 'experiment', name: '行为实验', icon: FlaskConical },
+  { id: 'receipts', name: '数据回收', icon: FolderOpen },
+] as const
+
+type EditorKind = Draft['kind']
+type SavedDraft = Draft & { linkedProtocol?: string }
+
+function readDraft(key: string, priorKey: string, kind: EditorKind) {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(key) ?? sessionStorage.getItem(priorKey) ?? 'null')
+    if (!saved || saved.kind !== kind) return {}
+    if (
+      typeof saved.title !== 'string' ||
+      typeof saved.text !== 'string' ||
+      !Array.isArray(saved.images) ||
+      !saved.assignment ||
+      typeof saved.groupsText !== 'string'
     )
-    if (dirty) {
-      try {
-        sessionStorage.setItem(draftKey, JSON.stringify({ ...draft, linkedProtocol }))
-        setDraftWarning('')
-      } catch {
-        setDraftWarning('浏览器草稿空间不足，请先保存设计版本，关闭页面前不要丢弃未保存内容。')
-      }
-    }
-    return () => {
-      window.dispatchEvent(
-        new CustomEvent('psy-desk-dirty', {
-          detail: { projectId: project.id, source: `design-${study.id}`, dirty: false },
-        }),
-      )
-    }
-  }, [dirty, draft, draftKey, project.id, study.id, linkedProtocol])
-  useEffect(() => {
-    drafts.current[current.current] = draft
-    current.current = `${project.id}:${study.id}`
-    let restored: Draft | undefined
-    try {
-      const saved = JSON.parse(sessionStorage.getItem(draftKey) || 'null')
-      if (
-        saved &&
-        typeof saved.title === 'string' &&
-        typeof saved.text === 'string' &&
-        ['survey', 'experiment'].includes(saved.kind) &&
-        Array.isArray(saved.images) &&
-        saved.assignment &&
-        typeof saved.groupsText === 'string'
-      ) {
-        restored = saved as Draft
-        if (typeof saved.linkedProtocol === 'string') setLinkedProtocol(saved.linkedProtocol)
-      }
-    } catch {
-      setDraftWarning('本机草稿无法恢复，请核对设计内容。')
-    }
-    setDraft(restored || drafts.current[current.current] || blank())
-    setDirty(!!restored)
-    setFiles([])
-    setFileNames([])
-    setPreview(null)
-  }, [study.id, project.id, draftKey])
-  useEffect(() => {
-    drafts.current[`${project.id}:${study.id}`] = draft
-  }, [draft, study.id, project.id])
-  const change = <K extends keyof Draft>(k: K, v: Draft[K]) => {
-    setDraft((s) => ({ ...s, [k]: v }))
-    setDirty(true)
+      throw new Error()
+    return { restored: saved as SavedDraft }
+  } catch {
+    return { warning: '本机草稿无法恢复，请核对设计内容。' }
   }
+}
+
+function useOperation(notify: DeskProps['notify']) {
+  const [busy, setBusy] = useState(false)
   const attempt = async (fn: () => Promise<void>) => {
     setBusy(true)
     try {
@@ -752,6 +716,96 @@ export default function DesignPanel({ project, study, update, navigate, notify }
     } finally {
       setBusy(false)
     }
+  }
+  return { busy, attempt }
+}
+
+type DesignProps = Pick<DeskProps, 'project' | 'study' | 'update' | 'notify' | 'navigate'>
+
+function DesignEditor({
+  project,
+  study,
+  update,
+  notify,
+  kind,
+  designs,
+}: DesignProps & {
+  kind: EditorKind
+  designs: Design[]
+}) {
+  const { busy, attempt } = useOperation(notify)
+  const { survey } = designSource(study.legacy_workspace)
+  const protocols = (Array.isArray(study.protocols) ? study.protocols : []) as Protocol[]
+  const base = `/projects/${project.id}/studies/${study.id}`
+  const priorKey = `psy-design-draft-${project.id}-${study.id}`
+  const draftKey = `${priorKey}-${kind}`
+  const [{ restored, warning }] = useState(() => readDraft(draftKey, priorKey, kind))
+  const [draft, setDraft] = useState<Draft>(() => restored ?? { ...blank(), kind })
+  const [dirty, setDirty] = useState(!!restored)
+  const [draftWarning, setDraftWarning] = useState(warning || '')
+  const [expanded, setExpanded] = useState(true)
+  const [protocol, setLinkedProtocol] = useState(restored?.linkedProtocol)
+  const activeProtocol = typeof study.active_protocol_id === 'string' ? study.active_protocol_id : ''
+  const linkedProtocol = protocol ?? activeProtocol
+  const editor = useRef<HTMLElement>(null)
+  const versions = useRef<HTMLElement>(null)
+  const questions = useRef<HTMLTextAreaElement>(null)
+  const questionId = useId()
+  const focusEditor = () =>
+    requestAnimationFrame(() => {
+      editor.current?.querySelector('input')?.focus({ preventScroll: true })
+      editor.current?.scrollIntoView({ block: 'start' })
+    })
+
+  // Older installations used a single key. Retire it only after its own editor
+  // successfully caches or saves the draft; the other editor must not consume it.
+  const clearPrior = useCallback(() => {
+    const prior = sessionStorage.getItem(priorKey)
+    if (prior && JSON.parse(prior)?.kind === kind) sessionStorage.removeItem(priorKey)
+  }, [priorKey, kind])
+  useEffect(() => {
+    window.dispatchEvent(
+      new CustomEvent('psy-desk-dirty', {
+        detail: { projectId: project.id, source: `design-${study.id}-${kind}`, dirty },
+      }),
+    )
+    if (dirty) {
+      try {
+        sessionStorage.setItem(draftKey, JSON.stringify({ ...draft, linkedProtocol }))
+        clearPrior()
+        setDraftWarning('')
+      } catch {
+        setDraftWarning('浏览器草稿空间不足，请先保存设计版本，关闭页面前不要丢弃未保存内容。')
+      }
+    }
+    return () => {
+      window.dispatchEvent(
+        new CustomEvent('psy-desk-dirty', {
+          detail: { projectId: project.id, source: `design-${study.id}-${kind}`, dirty: false },
+        }),
+      )
+    }
+  }, [dirty, draft, draftKey, project.id, study.id, linkedProtocol, kind, clearPrior])
+  const change = <K extends keyof Draft>(k: K, v: Draft[K]) => {
+    if (!dirty) setLinkedProtocol(linkedProtocol)
+    setDraft((s) => ({ ...s, [k]: v }))
+    setDirty(true)
+  }
+  const addQuestion = () => {
+    const field = questions.current
+    if (!field) return
+    const prior = draft.text.trimEnd()
+    const lines = prior.split('\n').filter((line) => line.trim())
+    const ids = new Set(lines.map((line, i) => line.split('|')[0].trim().toUpperCase() || 'Q' + (i + 1)))
+    let n = lines.length + 1
+    while (ids.has('Q' + n)) n++
+    // Reuse an unfinished row on a repeated tap, without adding a placeholder answer.
+    const blank = /^Q\d+ \| (?= *\|)/m.exec(prior)
+    const prefix = (prior ? prior + '\n' : '') + 'Q' + n + ' | '
+    const offset = blank ? blank.index + blank[0].length : prefix.length
+    if (!blank) change('text', prefix + ' | 总分 | 正向')
+    field.focus()
+    requestAnimationFrame(() => field.setSelectionRange(offset, offset))
   }
   const save = () =>
     attempt(async () => {
@@ -781,13 +835,16 @@ export default function DesignPanel({ project, study, update, navigate, notify }
       update(next)
       setExpanded(false)
       setDirty(false)
+      setLinkedProtocol(linkedProtocol)
+      requestAnimationFrame(() => versions.current?.scrollIntoView({ block: 'nearest' }))
       try {
         sessionStorage.removeItem(draftKey)
+        clearPrior()
       } catch {}
       notify('设计版本已保存，可以下载离线程序')
     })
   const edit = (d: Design) => {
-    if (d.kind === 'bundle') return
+    if (d.kind !== kind || (dirty && !window.confirm('替换未保存的设计草稿？已保存版本会保留。'))) return
     setDraft({
       title: d.title,
       instructions: d.instructions,
@@ -816,40 +873,8 @@ export default function DesignPanel({ project, study, update, navigate, notify }
     setExpanded(true)
     setDirty(true)
     setLinkedProtocol(d.protocol_id || '')
+    focusEditor()
   }
-  const select = async (list: FileList | null) => {
-    if (!list) return
-    const selected = Array.from(list)
-    setPreview(null)
-    await attempt(async () => {
-      if (selected.length > 500) throw new Error('一次最多选择 500 个结果文件')
-      const content = []
-      for (const file of selected) {
-        if (file.size > 5 * 1024 * 1024) throw new Error(`${file.name} 超过 5 MB，请核对来源`)
-        try {
-          content.push(JSON.parse(await file.text()))
-        } catch {
-          throw new Error(`${file.name} 不是有效的 JSON 结果文件`)
-        }
-      }
-      setFiles(content)
-      setFileNames(selected.map((f) => f.name))
-      setPreview(await api<Preview>(`${base}/receipts/preview`, json({ receipts: content })))
-    })
-  }
-  const commit = () =>
-    attempt(async () => {
-      const next = await api<Project>(
-        `${base}/receipts`,
-        json({ revision: project.revision, receipts: files }),
-      )
-      update(next)
-      setFiles([])
-      setFileNames([])
-      setPreview(null)
-      notify('本地记录已导入，原始记录和中断状态一并保留')
-      navigate('data')
-    })
   const images = async (list: FileList | null) => {
     const chosen = Array.from(list || [])
     await attempt(async () => {
@@ -874,203 +899,777 @@ export default function DesignPanel({ project, study, update, navigate, notify }
   }
 
   return (
-    <div className="design-view stack">
-      <div className="design-intro">
-        <div>
-          <span className="design-eyebrow">研究设计 / 本地采集</span>
-          <h2>从设计到真实作答</h2>
-          <p className="muted">保存研究方案，生成离线程序。回收后先核对来源与完整性，再进入数据分析。</p>
-        </div>
-        <div className="design-local">
-          <ShieldCheck size={18} />
-          <span>离线运行 · 无需账号</span>
-        </div>
-      </div>
-      <ProtocolPanel
-        key={draftKey}
-        project={project}
-        study={study}
-        update={update}
-        notify={notify}
-        onSaved={setLinkedProtocol}
-        powerPreset={powerPreset}
-      />
-      <section className="panel stack" aria-label="经典实验范式">
-        <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
-          <div>
-            <span className="design-eyebrow">实验设计 · jsPsych 8（按需加载）</span>
-            <h3>经典行为实验范式（Stroop / Flanker / Go-NoGo / N-back / 再认）</h3>
-            <p className="muted">
-              支持 5 大经典范式、Excel 刺激词表、刷新断点续答、问卷+实验一包连测，并自动衔接多指标汇总与逐被试 d&apos;。
-            </p>
-          </div>
-          <div className="row">
-            {surveyDesigns.length > 0 && jspsychDesigns.length > 0 && (
-              <button type="button" className="btn" disabled={busy} onClick={() => setBundleOpen(true)}>
-                <Plus size={15} />
-                创建问卷+实验连测包
-              </button>
-            )}
+    <div className="design-grid">
+      <section ref={editor} className="panel design-editor">
+        <div className="row">
+          <h3>{kind === 'survey' ? '编辑问卷' : '编辑反应实验'}</h3>
+          {dirty && <span className="muted">草稿未保存</span>}
+          {kind === 'survey' && survey.items !== undefined && (
             <button
-              type="button"
-              className="btn primary"
+              className="btn"
               disabled={busy}
               onClick={() => {
-                setStudioInitial({ protocol_id: linkedProtocol || null })
-                setStudioOpen(true)
+                try {
+                  const fields = surveyDraft(survey)
+                  if (dirty && !window.confirm('替换未保存的设计草稿？已保存版本会保留。')) return
+                  setDraft({ ...blank(), ...fields })
+                  setExpanded(true)
+                  setLinkedProtocol('')
+                  setDirty(true)
+                  notify('已载入旧问卷草稿')
+                } catch (error) {
+                  notify(error instanceof Error ? error.message : '旧问卷暂时无法读取', 'error')
+                }
               }}
             >
-              <Plus size={16} />
-              新建行为实验
+              载入旧问卷草稿
             </button>
-          </div>
+          )}
+          {!expanded && !dirty && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setDraft({ ...blank(), kind })
+                setLinkedProtocol(undefined)
+                setExpanded(true)
+                focusEditor()
+              }}
+            >
+              <Plus size={15} />
+              {kind === 'survey' ? '新建问卷' : '新建反应实验'}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn ghost"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded ? '收起编辑' : '展开编辑'}
+          </button>
         </div>
-        {jspsychDesigns.length > 0 && (
+        {draftWarning && (
+          <p className="design-draft-warning" role="alert">
+            {draftWarning}
+          </p>
+        )}
+        {expanded && (
           <div className="stack">
-            {jspsychDesigns
-              .slice()
-              .reverse()
-              .map((exp) => {
-                const linkedDs = study.datasets.find(
-                  (ds) => ds.collection_design_id === exp.id || ds.source_design_id === exp.id,
-                )
-                return (
-                  <article key={exp.id} className="design-version">
-                    <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
-                      <div>
-                        <strong>{exp.title}</strong>
-                        <p className="muted" style={{ margin: '4px 0 0' }}>
-                          {exp.paradigm} · 练习 {exp.practice_trials ?? 0} / 正式 {exp.formal_trials ?? 0} 试次 ·{' '}
-                          {exp.blocks ?? 1} 区组 · {exp.version.slice(0, 8)}
-                        </p>
-                      </div>
-                      <span className="pill">jsPsych 8</span>
-                    </div>
-                    <div className="row" style={{ flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        className="btn"
+            <label className="field">
+              {kind === 'survey' ? '设计名称' : '反应实验名称'}
+              <input
+                value={draft.title}
+                maxLength={200}
+                placeholder={kind === 'survey' ? '例如 学习压力与睡眠量表' : '例如 词汇判断实验'}
+                onChange={(e) => change('title', e.target.value)}
+              />
+            </label>
+            {protocols.length > 0 && (
+              <label className="field">
+                关联研究方案版本
+                <select
+                  value={linkedProtocol}
+                  onChange={(e) => {
+                    setLinkedProtocol(e.target.value)
+                    setDirty(true)
+                  }}
+                >
+                  <option value="">暂不关联</option>
+                  {protocols
+                    .slice()
+                    .reverse()
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        版本 {p.version} · {p.title}
+                      </option>
+                    ))}
+                </select>
+                <small className="muted">
+                  关联只保留在研究内部，方案与文献证据不会进入参与者页面或回流文件。
+                </small>
+              </label>
+            )}
+            <label className="field">
+              参与者说明
+              <textarea
+                rows={3}
+                value={draft.instructions}
+                maxLength={5000}
+                onChange={(e) => change('instructions', e.target.value)}
+              />
+              <small className="muted">
+                请填写研究目的、参与者权益、退出方式和联系途径，不预置未经确认的保密承诺。
+              </small>
+            </label>
+            {draft.kind === 'survey' ? (
+              <>
+                <div className="design-number-row">
+                  <label className="field">
+                    最低分
+                    <input
+                      type="number"
+                      min={0}
+                      max={9}
+                      value={draft.low}
+                      onChange={(e) => change('low', Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="field">
+                    最高分
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={draft.high}
+                      onChange={(e) => change('high', Number(e.target.value))}
+                    />
+                  </label>
+                </div>
+                <div className="field">
+                  <div className="row design-question-heading">
+                    <label htmlFor={questionId}>题目，每行一道</label>
+                    <button type="button" className="btn ghost" disabled={busy} onClick={addQuestion}>
+                      <Plus size={15} />
+                      添加题目
+                    </button>
+                  </div>
+                  <textarea
+                    ref={questions}
+                    id={questionId}
+                    className="design-lines"
+                    rows={7}
+                    value={draft.text}
+                    onChange={(e) => change('text', e.target.value)}
+                    placeholder={'Q1 | 我觉得难以放松 | 压力 | 正向\nQ2 | 我能从睡眠中恢复精力 | 睡眠 | 反向'}
+                  />
+                </div>
+                <p className="design-format">
+                  按「题号 | 题干 | 维度 | 正向或反向」填写，末尾可再加「| 最低分 |
+                  最高分」覆盖单题量尺。回收保留原始分数，反向计分在数据工作区核对后进行。
+                </p>
+              </>
+            ) : (
+              <>
+                <label className="field">
+                  设计与分配方式
+                  <select
+                    value={draft.assignment.mode}
+                    onChange={(e) =>
+                      change('assignment', {
+                        ...draft.assignment,
+                        mode: e.target.value as Assignment['mode'],
+                        fixed_group: e.target.value === 'fixed' ? draft.assignment.fixed_group : null,
+                      })
+                    }
+                  >
+                    <option value="within">被试内 · 所有人完成共同程序</option>
+                    <option value="participant">被试间 · 参与者按安排选择组别</option>
+                    <option value="fixed">被试间 · 研究者固定指定组别</option>
+                    <option value="random">被试间 · 独立等概率随机分配</option>
+                  </select>
+                </label>
+                {draft.assignment.mode !== 'within' && (
+                  <>
+                    <label className="field">
+                      组别名称，每行一个
+                      <textarea
+                        rows={2}
+                        value={draft.groupsText}
+                        onChange={(e) => change('groupsText', e.target.value)}
+                      />
+                    </label>
+                    {draft.assignment.mode === 'fixed' && (
+                      <label className="field">
+                        本次导出固定组别
+                        <select
+                          value={draft.assignment.fixed_group || ''}
+                          onChange={(e) =>
+                            change('assignment', { ...draft.assignment, fixed_group: e.target.value })
+                          }
+                        >
+                          <option value="">请选择</option>
+                          {draft.groupsText
+                            .split('\n')
+                            .map((s) => s.trim())
+                            .filter(Boolean)
+                            .map((s) => (
+                              <option key={s}>{s}</option>
+                            ))}
+                        </select>
+                      </label>
+                    )}
+                    <p className="design-format">
+                      {draft.assignment.mode === 'random'
+                        ? '每次新作答独立等概率分组，开始前保存分配记录，刷新与续答保留同组。不给出配额平衡或盲法保证。'
+                        : '参与者选择与固定指定均不属于随机分配。固定组别需要分别保存对应版本后导出。'}
+                    </p>
+                  </>
+                )}
+                <div className="design-materials">
+                  <div className="row">
+                    <strong>图片素材</strong>
+                    <label className="btn ghost design-image-upload">
+                      添加本地图片
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg"
+                        multiple
+                        aria-label="添加本地图片"
                         disabled={busy}
-                        onClick={() => {
-                          setStudioInitial(exp)
-                          setStudioOpen(true)
+                        onChange={(e) => {
+                          void images(e.target.files)
+                          e.target.value = ''
                         }}
-                      >
-                        编辑实验
-                      </button>
+                      />
+                    </label>
+                  </div>
+                  <p className="muted">
+                    仅 PNG/JPEG，每张 256 KB 内，总量 2 MB
+                    内。保存时校验像素和实际格式，图片直接内嵌离线程序。
+                  </p>
+                  {draft.images.map((i) => (
+                    <div className="design-image" key={i.id}>
+                      <img src={i.data} alt={i.name} />
+                      <span>
+                        <strong>@{i.id}</strong>
+                        <small>{i.name}</small>
+                      </span>
                       <button
-                        type="button"
-                        className="btn primary"
-                        disabled={busy}
-                        onClick={() => setPilotDesign(exp)}
-                      >
-                        <Play size={14} />
-                        试跑预览
-                      </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={busy}
-                        onClick={() =>
-                          attempt(async () => {
-                            await download(
-                              `${base}/designs/${exp.id}/offline`,
-                              `${exp.paradigm}-${exp.version.slice(0, 8)}.html`,
-                            )
-                            notify('已导出单文件断网程序（内置 jsPsych 8，零联网依赖）')
-                          })
-                        }
-                      >
-                        <ArrowDownToLine size={14} />
-                        导出离线程序
-                      </button>
-                      <button
-                        type="button"
                         className="btn ghost"
-                        disabled={busy}
                         onClick={() =>
-                          attempt(async () => {
-                            await download(
-                              `${base}/designs/${exp.id}/jspsych-project`,
-                              `jspsych-project-${exp.version.slice(0, 8)}.zip`,
-                            )
-                            notify('已导出完整 jsPsych 8 本地可编辑工程包（ZIP，零 CDN）')
-                          })
+                          change(
+                            'images',
+                            draft.images.filter((x) => x.id !== i.id),
+                          )
                         }
                       >
-                        导出工程 ZIP
+                        移除
                       </button>
-                      <button
-                        type="button"
-                        className="btn ghost"
-                        disabled={busy}
-                        onClick={() =>
-                          attempt(async () => {
-                            const next = await api<Project>(
-                              `${base}/designs/${exp.id}/synthetic-dryrun`,
-                              json({ revision: project.revision, n_participants: 12 }),
-                            )
-                            update(next)
-                            notify('已生成 12 名合成演练被试（与真实数据隔离），前往数据工作区体验一键汇总')
-                            navigate('data')
-                          })
-                        }
-                      >
-                        <Sparkles size={14} />
-                        合成干跑（12 人）
-                      </button>
-                      {linkedDs && (
-                        <button type="button" className="btn ghost" onClick={() => navigate('data')}>
-                          查看数据
-                          <ArrowRight size={14} />
-                        </button>
-                      )}
                     </div>
-                  </article>
-                )
-              })}
+                  ))}
+                </div>
+                <label className="field">
+                  每试次超时（毫秒）
+                  <input
+                    type="number"
+                    min={300}
+                    max={60000}
+                    step={100}
+                    value={draft.timeout}
+                    onChange={(e) => change('timeout', Number(e.target.value))}
+                  />
+                </label>
+                <label className="field">
+                  试次，按填写顺序执行
+                  <textarea
+                    className="design-lines"
+                    rows={7}
+                    value={draft.text}
+                    onChange={(e) => change('text', e.target.value)}
+                    placeholder={
+                      '一致 | 红 | f | 练习\n一致 | @image1 | f | 正式 | 组一\n不一致 | 蓝 | j | 正式 | 组二'
+                    }
+                  />
+                </label>
+                <p className="design-format">
+                  按「条件 | 文字或 @图片编号 | 正确按键 f/j | 练习或正式 |
+                  被试组别」填写。末列留空表示所有组共有。记录实际组别、反应时、错误、超时与练习状态。精密计时需在目标设备校验。
+                </p>
+              </>
+            )}
+            <div className="row">
+              <button
+                className="btn primary"
+                disabled={busy || !draft.title.trim() || !draft.text.trim()}
+                onClick={save}
+              >
+                <Check size={16} />
+                {busy ? '处理中' : '保存新设计版本'}
+              </button>
+              <span className="muted">保存新版本不会覆盖已有采集记录</span>
+            </div>
           </div>
         )}
-        {bundleDesigns.length > 0 && (
-          <div className="stack">
-            {bundleDesigns
+      </section>
+      <aside className="stack">
+        {kind === 'survey' && <ItemReview project={project} study={study} update={update} notify={notify} />}
+        <section ref={versions} className="panel design-versions">
+          <div className="row">
+            <h3>{kind === 'survey' ? '已保存的问卷' : '已保存的反应实验'}</h3>
+            <span className="pill">{designs.length}</span>
+          </div>
+          {designs.length === 0 ? (
+            <div className="design-empty">
+              {kind === 'survey' ? <ClipboardList size={28} /> : <FlaskConical size={28} />}
+              <p>{kind === 'survey' ? '还没有保存的问卷' : '还没有保存的反应实验'}</p>
+              <span className="muted">保存后可在这里下载离线程序</span>
+            </div>
+          ) : (
+            designs
               .slice()
               .reverse()
-              .map((b) => (
-                <article key={b.id} className="design-version">
-                  <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
-                    <div>
-                      <strong>{b.title}</strong>
-                      <p className="muted" style={{ margin: '4px 0 0' }}>
-                        一包连测：{b.survey_title || '问卷'} → {b.experiment_title || '行为实验'} · {b.version.slice(0, 8)}
-                      </p>
-                    </div>
-                    <span className="pill">问卷+实验连测</span>
+              .map((d) => (
+                <article key={d.id} className="design-version">
+                  <div className="row">
+                    <strong>{d.title}</strong>
+                    <span className="pill">{d.kind === 'survey' ? '问卷' : '实验'}</span>
                   </div>
+                  <p className="muted">
+                    {d.kind === 'survey' ? `${d.items?.length} 道题目` : `${d.trials?.length} 个试次`} ·{' '}
+                    {new Date(d.created_at).toLocaleDateString()} · {d.version.slice(0, 8)}
+                    {d.protocol_id ? ' · 已关联内部方案' : ''}
+                  </p>
                   <div className="row">
                     <button
-                      type="button"
                       className="btn primary"
                       disabled={busy}
                       onClick={() =>
                         attempt(async () => {
                           await download(
-                            `${base}/designs/${b.id}/offline`,
-                            `bundle-${b.version.slice(0, 8)}.html`,
+                            `${base}/designs/${d.id}/offline`,
+                            'research-' + d.version.slice(0, 8) + '.html',
                           )
-                          notify('已导出单文件「问卷+实验」连测程序（共用同一匿名编号）')
+                          notify('已下载离线程序，正式采集前请先试答并回收一份记录')
                         })
                       }
                     >
-                      <ArrowDownToLine size={14} />
-                      导出连测离线程序
+                      <ArrowDownToLine size={15} />
+                      离线程序
+                    </button>
+                    <button className="btn ghost" disabled={busy} onClick={() => edit(d)}>
+                      <RotateCcw size={14} />
+                      以此编辑
                     </button>
                   </div>
                 </article>
-              ))}
+              ))
+          )}
+        </section>
+      </aside>
+    </div>
+  )
+}
+
+function ReceiptPanel({ project, study, update, navigate, notify }: DesignProps) {
+  const { busy, attempt } = useOperation(notify)
+  const base = `/projects/${project.id}/studies/${study.id}`
+  const [files, setFiles] = useState<unknown[]>([])
+  const [preview, setPreview] = useState<Preview | null>(null)
+  const clearSelection = () => {
+    setFiles([])
+    setPreview(null)
+  }
+  const select = async (list: FileList | null) => {
+    if (!list?.length) return
+    const selected = Array.from(list)
+    clearSelection()
+    await attempt(async () => {
+      if (selected.length > 500) throw new Error('一次最多选择 500 个结果文件')
+      const content = []
+      for (const file of selected) {
+        if (file.size > 5 * 1024 * 1024) throw new Error(`${file.name} 超过 5 MB，请核对来源`)
+        try {
+          content.push(JSON.parse(await file.text()))
+        } catch {
+          throw new Error(`${file.name} 不是有效的 JSON 结果文件`)
+        }
+      }
+      const checked = await api<Preview>(`${base}/receipts/preview`, json({ receipts: content }))
+      setFiles(content)
+      setPreview(checked)
+    })
+  }
+  const commit = () =>
+    attempt(async () => {
+      const next = await api<Project>(
+        `${base}/receipts`,
+        json({ revision: project.revision, receipts: files }),
+      )
+      update(next)
+      clearSelection()
+      notify('本地记录已导入，原始记录和中断状态一并保留')
+      navigate('data')
+    })
+  return (
+    <div className="design-receipts stack">
+      <section className="panel design-return">
+        <div className="row">
+          <h3>回收作答记录</h3>
+          <FolderOpen size={19} />
+        </div>
+        <p className="muted">
+          选择同一版本的问卷、实验或连测 JSON 文件。先核对新增、重复和中断记录，再确认导入。
+        </p>
+        <label className="design-upload">
+          <Plus size={18} />
+          <span>选择本地结果文件</span>
+          <input
+            type="file"
+            accept=".json,application/json"
+            multiple
+            disabled={busy}
+            aria-label="选择本地结果文件"
+            onChange={(e) => {
+              void select(e.target.files)
+              e.target.value = ''
+            }}
+          />
+        </label>
+        {files.length > 0 && (
+          <div className="row">
+            <span className="muted">已选择 {files.length} 份文件</span>
+            <button type="button" className="btn ghost" disabled={busy} onClick={clearSelection}>
+              清除选择
+            </button>
+          </div>
+        )}
+        {preview && (
+          <div className="design-preview" role="status">
+            <div className="design-preview-numbers">
+              <span>
+                <strong>{preview.accepted}</strong>新增作答
+              </span>
+              <span>
+                <strong>{preview.duplicates}</strong>重复文件
+              </span>
+              <span>
+                <strong>{preview.interrupted}</strong>中断记录
+              </span>
+            </div>
+            {preview.accepted === 0 && <p>没有可新增的记录，请核对文件是否已导入。</p>}
+            {preview.reused_participants && (
+              <p role="alert" className="design-draft-warning">
+                有 {preview.reused_participants} 个匿名编号对应多份作答。按编号汇总会合并这些记录，请先核对是否为同一人。
+              </p>
+            )}
+            {preview.interrupted > 0 && <p>中断记录会保留标记，分析前需明确是否纳入。</p>}
+            <button className="btn primary" disabled={busy || preview.accepted === 0} onClick={commit}>
+              确认导入 {preview.accepted} 份<ArrowRight size={15} />
+            </button>
           </div>
         )}
       </section>
+      <div className="design-footnote">
+        <ShieldCheck size={17} />
+        <span>作答文件只在本机处理。其他平台的表格请前往数据与计分导入。</span>
+        <button className="btn ghost" onClick={() => navigate('data')}>
+          导入外部数据
+          <ArrowRight size={15} />
+        </button>
+      </div>
+    </div>
+  )
+}
+
+const paradigmNames: Record<StroopDesignConfig['paradigm'], string> = {
+  stroop: 'Stroop 色词干扰',
+  flanker: 'Flanker 侧翼冲突',
+  go_nogo: 'Go/No-Go 反应抑制',
+  n_back: 'N-back 工作记忆',
+  recognition: '新旧词再认',
+  custom_blocks: '自定义阶段',
+  bundle: '问卷与实验连测',
+}
+
+export default function DesignPanel(props: DeskProps) {
+  const { project, study, update, navigate, notify, designTask: task = 'protocol' } = props
+  const { busy, attempt } = useOperation(notify)
+  const prefix = useId()
+  const tabList = useRef<HTMLDivElement>(null)
+  const activeProtocol = typeof study.active_protocol_id === 'string' ? study.active_protocol_id : ''
+  const [studioOpen, setStudioOpen] = useState(false)
+  const [studioInitial, setStudioInitial] = useState<Partial<StroopDesignConfig> | null>(null)
+  const [pilotDesign, setPilotDesign] = useState<StroopDesignConfig | null>(null)
+  // The runner mounts a timeline in an effect. Expiring save notices must not restart it.
+  const closePilot = useCallback(() => setPilotDesign(null), [])
+  const [bundleOpen, setBundleOpen] = useState(false)
+  const [powerPreset, setPowerPreset] = useState<PowerPreset | null>(null)
+  const protocols = (Array.isArray(study.protocols) ? study.protocols : []) as Protocol[]
+  const designs = (Array.isArray(study.designs) ? study.designs : []) as Design[]
+  const jspsychDesigns = designs.filter(
+    (d) => d.engine === 'jspsych_v8' && d.kind !== 'bundle',
+  ) as unknown as StroopDesignConfig[]
+  const bundleDesigns = designs.filter((d) => d.kind === 'bundle') as unknown as StroopDesignConfig[]
+  const surveyDesigns = designs.filter((d) => d.kind === 'survey')
+  const reactionDesigns = designs.filter((d) => d.kind === 'experiment' && d.engine !== 'jspsych_v8')
+  const base = `/projects/${project.id}/studies/${study.id}`
+
+  const modalOpen = studioOpen || !!pilotDesign || bundleOpen
+  const panel = (id: DesignTask) => ({
+    role: 'tabpanel',
+    id: `${prefix}-panel-${id}`,
+    'aria-labelledby': `${prefix}-tab-${id}`,
+    hidden: task !== id,
+    inert: modalOpen,
+  })
+  const choose = (id: DesignTask) => {
+    if (task === id) return
+    navigate('design', id)
+    window.scrollTo({ top: 0, behavior: 'instant' })
+  }
+  return (
+    <div className="design-view stack">
+      <h2 className="sr-only">问卷与实验</h2>
+      <div className="design-tabs" role="tablist" aria-label="设计与采集" ref={tabList} inert={modalOpen}>
+        {tasks.map(({ id, name, icon: Icon }, index) => (
+          <button
+            type="button"
+            key={id}
+            id={`${prefix}-tab-${id}`}
+            role="tab"
+            aria-selected={task === id}
+            aria-controls={`${prefix}-panel-${id}`}
+            tabIndex={task === id ? 0 : -1}
+            onClick={() => choose(id)}
+            onKeyDown={(event) => {
+              const next =
+                event.key === 'Home'
+                  ? 0
+                  : event.key === 'End'
+                    ? tasks.length - 1
+                    : event.key === 'ArrowRight'
+                      ? (index + 1) % tasks.length
+                      : event.key === 'ArrowLeft'
+                        ? (index + tasks.length - 1) % tasks.length
+                        : -1
+              if (next < 0) return
+              event.preventDefault()
+              tabList.current?.querySelectorAll('button')[next].focus()
+              choose(tasks[next].id)
+            }}
+          >
+            <Icon size={17} aria-hidden="true" />
+            {name}
+          </button>
+        ))}
+      </div>
+      <div {...panel('protocol')}>
+        <ProtocolPanel
+          project={project}
+          study={study}
+          update={update}
+          notify={notify}
+          active={task === 'protocol'}
+          powerPreset={powerPreset}
+          onReturn={() => setPowerPreset(null)}
+        />
+      </div>
+      <div {...panel('survey')}>
+        <DesignEditor {...props} kind="survey" designs={surveyDesigns} />
+      </div>
+      <div {...panel('experiment')} className="stack">
+        <section className="panel stack design-experiments" aria-label="经典实验范式">
+          <div className="row design-experiment-heading">
+            <div>
+              <h3>行为实验工作室</h3>
+              <p className="muted">
+                {jspsychDesigns.length === 0
+                  ? '工作室暂无实验。可从经典范式开始，也可自定义阶段。'
+                  : 'Stroop、Flanker、Go/No-Go、N-back、再认及自定义阶段'}
+              </p>
+            </div>
+            <div className="row">
+              {surveyDesigns.length > 0 && jspsychDesigns.length > 0 && (
+                <button type="button" className="btn" disabled={busy} onClick={() => setBundleOpen(true)}>
+                  <Plus size={15} />
+                  创建问卷+实验连测包
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn primary"
+                disabled={busy}
+                onClick={() => {
+                  setStudioInitial({ protocol_id: activeProtocol || null })
+                  setStudioOpen(true)
+                }}
+              >
+                <Plus size={16} />
+                新建行为实验
+              </button>
+            </div>
+          </div>
+          {jspsychDesigns.length > 0 && (
+            <div className="stack">
+              {jspsychDesigns
+                .slice()
+                .reverse()
+                .map((exp) => {
+                  const linkedDs = study.datasets.find(
+                    (ds) => ds.collection_design_id === exp.id || ds.source_design_id === exp.id,
+                  )
+                  return (
+                    <article key={exp.id} className="design-version">
+                      <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                        <div>
+                          <strong>{exp.title}</strong>
+                          <p className="muted" style={{ margin: '4px 0 0' }}>
+                            {paradigmNames[exp.paradigm] || exp.paradigm} ·{' '}
+                            {exp.paradigm === 'recognition' ? '学习' : '练习'} {exp.practice_trials ?? 0} /
+                            正式 {exp.formal_trials ?? 0} 试次 · {exp.blocks ?? 1} 区组 ·{' '}
+                            {exp.version.slice(0, 8)}
+                          </p>
+                        </div>
+                        <span className="pill">jsPsych 8</span>
+                      </div>
+                      <div className="row" style={{ flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={busy}
+                          onClick={() => {
+                            setStudioInitial(exp)
+                            setStudioOpen(true)
+                          }}
+                        >
+                          编辑实验
+                        </button>
+                        <button
+                          type="button"
+                          className="btn primary"
+                          disabled={busy}
+                          onClick={() => {
+                            if (exp.paradigm === 'custom_blocks' && exp.stages?.slice(0, -1).some((s) => s.kind === 'ending')) {
+                              notify('结束页后还有任务。请编辑实验，将结束页移至末尾并保存新版本。', 'error')
+                              return
+                            }
+                            setPilotDesign(exp)
+                          }}
+                        >
+                          <Play size={14} />
+                          试跑预览
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={busy}
+                          onClick={() =>
+                            attempt(async () => {
+                              await download(
+                                `${base}/designs/${exp.id}/offline`,
+                                `${exp.paradigm}-${exp.version.slice(0, 8)}.html`,
+                              )
+                              notify('已导出单文件断网程序（内置 jsPsych 8，零联网依赖）')
+                            })
+                          }
+                        >
+                          <ArrowDownToLine size={14} />
+                          导出离线程序
+                        </button>
+                        <details className="design-extras">
+                          <summary>
+                            更多操作 <ChevronDown size={14} />
+                          </summary>
+                          <div className="row">
+                            <button
+                              type="button"
+                              className="btn ghost"
+                              disabled={busy}
+                              onClick={() =>
+                                attempt(async () => {
+                                  await download(
+                                    `${base}/designs/${exp.id}/jspsych-project`,
+                                    `jspsych-project-${exp.version.slice(0, 8)}.zip`,
+                                  )
+                                  notify('已导出完整 jsPsych 8 本地可编辑工程包（ZIP，零 CDN）')
+                                })
+                              }
+                            >
+                              导出工程 ZIP
+                            </button>
+                            <button
+                              type="button"
+                              className="btn ghost"
+                              disabled={busy}
+                              onClick={() =>
+                                attempt(async () => {
+                                  const next = await api<Project>(
+                                    `${base}/designs/${exp.id}/synthetic-dryrun`,
+                                    json({ revision: project.revision, n_participants: 12 }),
+                                  )
+                                  update(next)
+                                  notify(
+                                    '已生成 12 名合成演练被试（与真实数据隔离），前往数据工作区体验一键汇总',
+                                  )
+                                  navigate('data')
+                                })
+                              }
+                            >
+                              <Sparkles size={14} />
+                              生成演练数据（12 人）
+                            </button>
+                          </div>
+                        </details>
+                        {linkedDs && (
+                          <button type="button" className="btn ghost" onClick={() => navigate('data')}>
+                            查看数据
+                            <ArrowRight size={14} />
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  )
+                })}
+            </div>
+          )}
+          {bundleDesigns.length > 0 && (
+            <div className="stack">
+              {bundleDesigns
+                .slice()
+                .reverse()
+                .map((b) => (
+                  <article key={b.id} className="design-version">
+                    <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                      <div>
+                        <strong>{b.title}</strong>
+                        <p className="muted" style={{ margin: '4px 0 0' }}>
+                          一包连测：{b.survey_title || '问卷'} → {b.experiment_title || '行为实验'} ·{' '}
+                          {b.version.slice(0, 8)}
+                        </p>
+                      </div>
+                      <span className="pill">问卷+实验连测</span>
+                    </div>
+                    <div className="row">
+                      <button
+                        type="button"
+                        className="btn primary"
+                        disabled={busy}
+                        onClick={() =>
+                          attempt(async () => {
+                            await download(
+                              `${base}/designs/${b.id}/offline`,
+                              `bundle-${b.version.slice(0, 8)}.html`,
+                            )
+                            notify('已导出单文件「问卷+实验」连测程序（共用同一匿名编号）')
+                          })
+                        }
+                      >
+                        <ArrowDownToLine size={14} />
+                        导出连测离线程序
+                      </button>
+                    </div>
+                  </article>
+                ))}
+            </div>
+          )}
+        </section>
+
+        <details className="design-reaction">
+          <summary>
+            <ChevronDown size={16} />
+            <span>基础反应实验</span>
+            <span className="reaction-expand">展开配置</span>
+            <span className="reaction-collapse">收起配置</span>
+            <small>逐行编排文字或图片试次，可设置分组</small>
+            {reactionDesigns.length > 0 && <span className="pill">{reactionDesigns.length} 个版本</span>}
+          </summary>
+          <DesignEditor {...props} kind="experiment" designs={reactionDesigns} />
+        </details>
+      </div>
+      <div {...panel('receipts')}>
+        <ReceiptPanel {...props} />
+      </div>
       {bundleOpen && (
         <ExperimentBoundary onReset={() => setBundleOpen(false)}>
           <Suspense fallback={<div className="panel">正在加载一包连测配置…</div>}>
@@ -1088,7 +1687,7 @@ export default function DesignPanel({ project, study, update, navigate, notify }
       )}
       {studioOpen && (
         <ExperimentBoundary onReset={() => setStudioOpen(false)}>
-          <Suspense fallback={<div className="panel">正在按需加载 Stroop 实验工作室…</div>}>
+          <Suspense fallback={<div className="panel">正在加载行为实验工作室…</div>}>
             <ExperimentStudio
               project={project}
               study={study}
@@ -1101,11 +1700,7 @@ export default function DesignPanel({ project, study, update, navigate, notify }
                 setStudioOpen(false)
                 setPilotDesign(saved)
               }}
-              onOpenPower={() => {
-                setStudioOpen(false)
-                setPowerPreset({ method: 'paired_t', key: Date.now() })
-                document.querySelector('.power-planner')?.scrollIntoView({ behavior: 'smooth' })
-              }}
+              onOpenPower={setPowerPreset}
             />
           </Suspense>
         </ExperimentBoundary>
@@ -1117,404 +1712,12 @@ export default function DesignPanel({ project, study, update, navigate, notify }
               projectId={project.id}
               studyId={study.id}
               design={pilotDesign}
-              onClose={() => setPilotDesign(null)}
+              onClose={closePilot}
               notify={notify}
             />
           </Suspense>
         </ExperimentBoundary>
       )}
-      {draftWarning && (
-        <p className="design-draft-warning" role="alert">
-          {draftWarning}
-        </p>
-      )}
-      <div className="design-grid">
-        <section className="panel design-editor" style={{ minWidth: 0 }}>
-          <div className="row">
-            <h3>设计内容</h3>
-            {survey.items !== undefined && (
-              <button
-                className="btn"
-                disabled={busy}
-                onClick={() => {
-                  try {
-                    const fields = surveyDraft(survey)
-                    if (dirty && !window.confirm('替换未保存的设计草稿？已保存版本会保留。')) return
-                    setDraft({ ...blank(), ...fields })
-                    setExpanded(true)
-                    setLinkedProtocol('')
-                    setDirty(true)
-                    notify('已载入旧问卷草稿')
-                  } catch (error) {
-                    notify(error instanceof Error ? error.message : '旧问卷暂时无法读取', 'error')
-                  }
-                }}
-              >
-                载入旧问卷草稿
-              </button>
-            )}
-            <button type="button" className="btn ghost" onClick={() => setExpanded((v) => !v)}>
-              {expanded ? '收起编辑' : '展开编辑'}
-            </button>
-          </div>
-          {expanded && (
-            <div className="stack">
-              <div className="design-kind" role="group" aria-label="设计类型">
-                <button
-                  className={`btn ${draft.kind === 'survey' ? 'primary' : ''}`}
-                  onClick={() => change('kind', 'survey')}
-                >
-                  <ClipboardList size={16} />
-                  量表问卷
-                </button>
-                <button
-                  className={`btn ${draft.kind === 'experiment' ? 'primary' : ''}`}
-                  onClick={() => change('kind', 'experiment')}
-                >
-                  <FlaskConical size={16} />
-                  反应实验
-                </button>
-              </div>
-              <label className="field">
-                设计名称
-                <input
-                  value={draft.title}
-                  maxLength={200}
-                  placeholder="例如 学习压力与睡眠量表"
-                  onChange={(e) => change('title', e.target.value)}
-                />
-              </label>
-              {protocols.length > 0 && (
-                <label className="field">
-                  关联研究方案版本
-                  <select
-                    value={linkedProtocol}
-                    onChange={(e) => {
-                      setLinkedProtocol(e.target.value)
-                      setDirty(true)
-                    }}
-                  >
-                    <option value="">暂不关联</option>
-                    {protocols
-                      .slice()
-                      .reverse()
-                      .map((p) => (
-                        <option key={p.id} value={p.id}>
-                          版本 {p.version} · {p.title}
-                        </option>
-                      ))}
-                  </select>
-                  <small className="muted">
-                    关联只保留在研究内部，方案与文献证据不会进入参与者页面或回流文件。
-                  </small>
-                </label>
-              )}
-              <label className="field">
-                参与者说明
-                <textarea
-                  rows={3}
-                  value={draft.instructions}
-                  maxLength={5000}
-                  onChange={(e) => change('instructions', e.target.value)}
-                />
-                <small className="muted">
-                  请填写研究目的、参与者权益、退出方式和联系途径，不预置未经确认的保密承诺。
-                </small>
-              </label>
-              {draft.kind === 'survey' ? (
-                <>
-                  <div className="design-number-row">
-                    <label className="field">
-                      最低分
-                      <input
-                        type="number"
-                        min={0}
-                        max={9}
-                        value={draft.low}
-                        onChange={(e) => change('low', Number(e.target.value))}
-                      />
-                    </label>
-                    <label className="field">
-                      最高分
-                      <input
-                        type="number"
-                        min={1}
-                        max={10}
-                        value={draft.high}
-                        onChange={(e) => change('high', Number(e.target.value))}
-                      />
-                    </label>
-                  </div>
-                  <label className="field">
-                    题目，每行一道
-                    <textarea
-                      className="design-lines"
-                      rows={7}
-                      value={draft.text}
-                      onChange={(e) => change('text', e.target.value)}
-                      placeholder={
-                        'Q1 | 我觉得难以放松 | 压力 | 正向\nQ2 | 我能从睡眠中恢复精力 | 睡眠 | 反向'
-                      }
-                    />
-                  </label>
-                  <p className="design-format">
-                    按「题号 | 题干 | 维度 | 正向或反向」填写，末尾可再加「| 最低分 |
-                    最高分」覆盖单题量尺。回收保留原始分数，反向计分在数据工作区核对后进行。
-                  </p>
-                </>
-              ) : (
-                <>
-                  <label className="field">
-                    设计与分配方式
-                    <select
-                      value={draft.assignment.mode}
-                      onChange={(e) =>
-                        change('assignment', {
-                          ...draft.assignment,
-                          mode: e.target.value as Assignment['mode'],
-                          fixed_group: e.target.value === 'fixed' ? draft.assignment.fixed_group : null,
-                        })
-                      }
-                    >
-                      <option value="within">被试内 · 所有人完成共同程序</option>
-                      <option value="participant">被试间 · 参与者按安排选择组别</option>
-                      <option value="fixed">被试间 · 研究者固定指定组别</option>
-                      <option value="random">被试间 · 独立等概率随机分配</option>
-                    </select>
-                  </label>
-                  {draft.assignment.mode !== 'within' && (
-                    <>
-                      <label className="field">
-                        组别名称，每行一个
-                        <textarea
-                          rows={2}
-                          value={draft.groupsText}
-                          onChange={(e) => change('groupsText', e.target.value)}
-                        />
-                      </label>
-                      {draft.assignment.mode === 'fixed' && (
-                        <label className="field">
-                          本次导出固定组别
-                          <select
-                            value={draft.assignment.fixed_group || ''}
-                            onChange={(e) =>
-                              change('assignment', { ...draft.assignment, fixed_group: e.target.value })
-                            }
-                          >
-                            <option value="">请选择</option>
-                            {draft.groupsText
-                              .split('\n')
-                              .map((s) => s.trim())
-                              .filter(Boolean)
-                              .map((s) => (
-                                <option key={s}>{s}</option>
-                              ))}
-                          </select>
-                        </label>
-                      )}
-                      <p className="design-format">
-                        {draft.assignment.mode === 'random'
-                          ? '每次新作答独立等概率分组，开始前保存分配记录，刷新与续答保留同组。不给出配额平衡或盲法保证。'
-                          : '参与者选择与固定指定均不属于随机分配。固定组别需要分别保存对应版本后导出。'}
-                      </p>
-                    </>
-                  )}
-                  <div className="design-materials">
-                    <div className="row">
-                      <strong>图片素材</strong>
-                      <label className="btn ghost design-image-upload">
-                        添加本地图片
-                        <input
-                          type="file"
-                          accept="image/png,image/jpeg"
-                          multiple
-                          aria-label="添加本地图片"
-                          disabled={busy}
-                          onChange={(e) => {
-                            void images(e.target.files)
-                            e.target.value = ''
-                          }}
-                        />
-                      </label>
-                    </div>
-                    <p className="muted">
-                      仅 PNG/JPEG，每张 256 KB 内，总量 2 MB
-                      内。保存时校验像素和实际格式，图片直接内嵌离线程序。
-                    </p>
-                    {draft.images.map((i) => (
-                      <div className="design-image" key={i.id}>
-                        <img src={i.data} alt={i.name} />
-                        <span>
-                          <strong>@{i.id}</strong>
-                          <small>{i.name}</small>
-                        </span>
-                        <button
-                          className="btn ghost"
-                          onClick={() =>
-                            change(
-                              'images',
-                              draft.images.filter((x) => x.id !== i.id),
-                            )
-                          }
-                        >
-                          移除
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                  <label className="field">
-                    每试次超时（毫秒）
-                    <input
-                      type="number"
-                      min={300}
-                      max={60000}
-                      step={100}
-                      value={draft.timeout}
-                      onChange={(e) => change('timeout', Number(e.target.value))}
-                    />
-                  </label>
-                  <label className="field">
-                    试次，按填写顺序执行
-                    <textarea
-                      className="design-lines"
-                      rows={7}
-                      value={draft.text}
-                      onChange={(e) => change('text', e.target.value)}
-                      placeholder={
-                        '一致 | 红 | f | 练习\n一致 | @image1 | f | 正式 | 组一\n不一致 | 蓝 | j | 正式 | 组二'
-                      }
-                    />
-                  </label>
-                  <p className="design-format">
-                    按「条件 | 文字或 @图片编号 | 正确按键 f/j | 练习或正式 |
-                    被试组别」填写。末列留空表示所有组共有。记录实际组别、反应时、错误、超时与练习状态。精密计时需在目标设备校验。
-                  </p>
-                </>
-              )}
-              <div className="row">
-                <button
-                  className="btn primary"
-                  disabled={busy || !draft.title.trim() || !draft.text.trim()}
-                  onClick={save}
-                >
-                  <Check size={16} />
-                  {busy ? '处理中' : '保存新设计版本'}
-                </button>
-                <span className="muted">保存新版本不会覆盖已有采集记录</span>
-              </div>
-            </div>
-          )}
-        </section>
-        <aside className="stack" style={{ minWidth: 0 }}>
-          <ItemReview project={project} study={study} update={update} notify={notify} />
-          <section className="panel design-versions">
-            <div className="row">
-              <h3>已保存的设计</h3>
-              <span className="pill">{legacyDesigns.length}</span>
-            </div>
-            {legacyDesigns.length === 0 ? (
-              <div className="design-empty">
-                <ClipboardList size={28} />
-                <p>先保存一份设计</p>
-                <span className="muted">随后下载可独立打开的离线程序</span>
-              </div>
-            ) : (
-              legacyDesigns
-                .slice()
-                .reverse()
-                .map((d) => (
-                  <article key={d.id} className="design-version">
-                    <div className="row">
-                      <strong>{d.title}</strong>
-                      <span className="pill">{d.kind === 'survey' ? '问卷' : '实验'}</span>
-                    </div>
-                    <p className="muted">
-                      {d.kind === 'survey' ? `${d.items?.length} 道题目` : `${d.trials?.length} 个试次`} ·{' '}
-                      {new Date(d.created_at).toLocaleDateString()} · {d.version.slice(0, 8)}
-                      {d.protocol_id ? ' · 已关联内部方案' : ''}
-                    </p>
-                    <div className="row">
-                      <button
-                        className="btn primary"
-                        disabled={busy}
-                        onClick={() =>
-                          attempt(async () => {
-                            await download(
-                              `${base}/designs/${d.id}/offline`,
-                              'research-' + d.version.slice(0, 8) + '.html',
-                            )
-                            notify('已下载离线程序，正式采集前请先试答并回收一份记录')
-                          })
-                        }
-                      >
-                        <ArrowDownToLine size={15} />
-                        离线程序
-                      </button>
-                      <button className="btn ghost" onClick={() => edit(d)}>
-                        <RotateCcw size={14} />
-                        以此编辑
-                      </button>
-                    </div>
-                  </article>
-                ))
-            )}
-          </section>
-          <section className="panel design-return">
-            <div className="row">
-              <h3>回收作答记录</h3>
-              <FolderOpen size={19} />
-            </div>
-            <p className="muted">
-              参与者完成任务后下载 JSON 结果文件。可一次选择同一版本的多份文件，系统会识别重复与错放记录。
-            </p>
-            <label className="design-upload">
-              <Plus size={18} />
-              <span>选择本地结果文件</span>
-              <input
-                type="file"
-                accept=".json,application/json"
-                multiple
-                disabled={busy}
-                aria-label="选择本地结果文件"
-                onChange={(e) => {
-                  void select(e.target.files)
-                  e.target.value = ''
-                }}
-              />
-            </label>
-            {fileNames.length > 0 && <p className="muted">已选择 {fileNames.length} 份文件</p>}
-            {preview && (
-              <div className="design-preview">
-                <div className="design-preview-numbers">
-                  <span>
-                    <strong>{preview.accepted}</strong>新增作答
-                  </span>
-                  <span>
-                    <strong>{preview.duplicates}</strong>重复文件
-                  </span>
-                  <span>
-                    <strong>{preview.interrupted}</strong>中断记录
-                  </span>
-                </div>
-                {preview.interrupted > 0 && <p>中断记录会保留标记，分析前需明确是否纳入。</p>}
-                <button className="btn primary" disabled={busy || preview.accepted === 0} onClick={commit}>
-                  确认导入 {preview.accepted} 份<ArrowRight size={15} />
-                </button>
-              </div>
-            )}
-          </section>
-        </aside>
-      </div>
-      <div className="design-footnote">
-        <ShieldCheck size={17} />
-        <span>
-          离线程序无联网依赖，答案不会上传。请在实际采集设备上先完成试答、文件下载和回收检查。外部平台导出文件可直接进入数据工作区导入。
-        </span>
-        <button className="btn ghost" onClick={() => navigate('data')}>
-          导入外部数据
-          <ArrowRight size={15} />
-        </button>
-      </div>
     </div>
   )
 }

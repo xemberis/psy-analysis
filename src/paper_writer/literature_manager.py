@@ -1765,8 +1765,10 @@ def validate_doi(doi: str) -> Optional[Dict]:
     )
 
     try:
+        from src.paper_writer.literature_crawler import _read_bounded_response
+
         with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(_read_bounded_response(resp).decode("utf-8"))
     except Exception:
         return None
 

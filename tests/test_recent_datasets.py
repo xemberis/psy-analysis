@@ -272,3 +272,27 @@ class TestLegacyAPI:
 
     def test_add_recent_does_not_crash(self):
         add_recent("test.csv", 100.0, ["col1", "col2"])
+
+
+def test_wave45_recent_files_rejects_links_and_oversized(_clean_data_dir, monkeypatch):
+    from src.utils import recent_files
+
+    df = _make_df()
+    ds_id = save_dataset(df, "ok.csv")
+    assert ds_id is not None
+
+    # Linked _DATA_DIR rejected on load, restore, and save
+    monkeypatch.setattr(recent_files, "_is_link", lambda p: p == _clean_data_dir)
+    assert load_index() == []
+    assert restore_dataset(ds_id) is None
+    assert save_dataset(df, "blocked.csv") is None
+
+    # Oversized index rejected cleanly
+    monkeypatch.setattr(recent_files, "_is_link", lambda p: False)
+    monkeypatch.setattr(recent_files, "_MAX_INDEX_BYTES", 8)
+    assert load_index() == []
+    monkeypatch.setattr(recent_files, "_MAX_INDEX_BYTES", 5 * 1024 * 1024)
+
+    # Oversized snapshot rejected cleanly
+    monkeypatch.setattr(recent_files, "_MAX_SNAPSHOT_BYTES", 8)
+    assert restore_dataset(ds_id) is None

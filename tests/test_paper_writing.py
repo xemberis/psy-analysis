@@ -293,3 +293,282 @@ class TestFormatGapContext:
         assert "gap 0" in out
         assert "gap 4" in out
         assert "gap 5" not in out  # 第 6 条不应出现
+
+
+class TestParseMethodsExcelSecurity:
+    def test_happy_path_excel(self, tmp_path):
+        import pandas as pd
+        from src.paper_writer.paper_engine import PaperEngine
+
+        xlsx = tmp_path / "methods.xlsx"
+        with pd.ExcelWriter(xlsx) as writer:
+            pd.DataFrame([{"participants_n": 120, "ethics": "已获伦理批准"}]).to_excel(
+                writer, sheet_name="基本信息", index=False
+            )
+        engine = PaperEngine()
+        data = engine._parse_methods_excel(xlsx)
+        assert data["participants_n"] == 120
+        assert data["ethics"] == "已获伦理批准"
+
+    def test_rejects_zip_bomb_even_with_xls_suffix(self, tmp_path, monkeypatch):
+        import zipfile
+        import pytest
+        from src.data import tabular
+        from src.paper_writer.paper_engine import PaperEngine
+
+        bomb_path = tmp_path / "disguised.xls"
+        with zipfile.ZipFile(bomb_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("xl/worksheets/sheet1.xml", b"0" * 10_000)
+        monkeypatch.setattr(tabular, "_MAX_XLSX_UNCOMPRESSED", 4096)
+
+        with pytest.raises(ValueError, match="200 MB"):
+            PaperEngine()._parse_methods_excel(bomb_path)
+
+    def test_rejects_encrypted_and_symlink(self, tmp_path, monkeypatch):
+        import zipfile
+        import pytest
+        from src.paper_writer import paper_engine
+        from src.paper_writer.paper_engine import PaperEngine
+
+        enc_path = tmp_path / "enc.xlsx"
+        with zipfile.ZipFile(enc_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("xl/workbook.xml", b"<workbook/>")
+        orig_infolist = zipfile.ZipFile.infolist
+
+        def flagged(self):
+            infos = orig_infolist(self)
+            infos[0].flag_bits |= 0x1
+            return infos
+
+        monkeypatch.setattr(zipfile.ZipFile, "infolist", flagged)
+        with pytest.raises(ValueError, match="加密"):
+            PaperEngine()._parse_methods_excel(enc_path)
+
+        monkeypatch.setattr(paper_engine, "_is_link", lambda p: True)
+        with pytest.raises(ValueError, match="符号链接"):
+            PaperEngine()._parse_methods_excel(enc_path)
+
+    def test_import_methods_json_happy_path_and_security_guards(self, tmp_path, monkeypatch):
+        import json
+        import pytest
+        from src.paper_writer import paper_engine
+        from src.paper_writer.paper_engine import PaperEngine
+
+        good = tmp_path / "methods.json"
+        good.write_text(
+            json.dumps({"participants_n": 88, "ethics": "已批准"}),
+            encoding="utf-8-sig",
+        )
+        engine = PaperEngine().import_methods_from_file(str(good))
+        assert engine.state.participants_n == 88
+        assert engine.state.ethics == "已批准"
+
+        # Non-dict JSON rejected
+        arr = tmp_path / "bad.json"
+        arr.write_text("[1, 2, 3]", encoding="utf-8")
+        with pytest.raises(ValueError, match="对象"):
+            PaperEngine().import_methods_from_file(str(arr))
+
+        # Oversized JSON (> 10 MB) rejected
+        big = tmp_path / "big.json"
+        big.write_bytes(b'{"ethics":"' + b"a" * (10 * 1024 * 1024 + 16) + b'"}')
+        with pytest.raises(ValueError, match="10 MB"):
+            PaperEngine().import_methods_from_file(str(big))
+
+        # Symlinked JSON rejected
+        monkeypatch.setattr(paper_engine, "_is_link", lambda p: p == good)
+        with pytest.raises(ValueError, match="符号链接"):
+            PaperEngine().import_methods_from_file(str(good))
+
+    def test_import_literature_security_and_happy_paths(self, tmp_path, monkeypatch):
+        import json
+        import pytest
+        from src.paper_writer import paper_engine
+        from src.paper_writer.paper_engine import PaperEngine
+
+        lit_json = tmp_path / "lit.json"
+        lit_json.write_text(
+            json.dumps([{"title": "焦虑研究", "authors": ["张三"], "year": "2024"}]),
+            encoding="utf-8-sig",
+        )
+        eng = PaperEngine().import_literature_from_file(str(lit_json))
+        assert len(eng.state.user_literature) == 1
+
+        lit_csv = tmp_path / "lit.csv"
+        lit_csv.write_text(
+            "title,authors,year,journal\n睡眠研究,李四,2025,心理学报\n",
+            encoding="utf-8-sig",
+        )
+        eng2 = PaperEngine().import_literature_from_file(str(lit_csv))
+        assert len(eng2.state.user_literature) == 1
+
+        lit_bib = tmp_path / "lit.bib"
+        lit_bib.write_text(
+            "@article{k1, title={Stress Study}, author={Doe, Jane}, year={2024}, journal={Psy}}\n",
+            encoding="utf-8-sig",
+        )
+        eng3 = PaperEngine().import_literature_from_file(str(lit_bib))
+        assert len(eng3.state.user_literature) == 1
+
+        # Non-list JSON rejected
+        bad_json = tmp_path / "obj.json"
+        bad_json.write_text('{"title": "not a list"}', encoding="utf-8")
+        with pytest.raises(ValueError, match="列表"):
+            PaperEngine().import_literature_from_file(str(bad_json))
+
+        # Oversized CSV rejected (monkeypatch limit for speed)
+        monkeypatch.setattr(paper_engine, "_MAX_IMPORT_BYTES", 32)
+        with pytest.raises(ValueError, match="上限"):
+            PaperEngine().import_literature_from_file(str(lit_csv))
+
+        # Symlinked .bib rejected
+        monkeypatch.setattr(paper_engine, "_MAX_IMPORT_BYTES", 10 * 1024 * 1024)
+        monkeypatch.setattr(paper_engine, "_is_link", lambda p: p == lit_bib)
+        with pytest.raises(ValueError, match="符号链接"):
+            PaperEngine().import_literature_from_file(str(lit_bib))
+
+    def test_http_bounded_response_rejects_oversized_payload(self, monkeypatch):
+        import io
+        import urllib.request
+        import pytest
+        from src.paper_writer import literature_crawler, literature_manager
+
+        class _BigResp:
+            def __init__(self, payload: bytes):
+                self._buf = io.BytesIO(payload)
+
+            def read(self, n=-1):
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with pytest.raises(OSError, match="上限"):
+            literature_crawler._read_bounded_response(_BigResp(b"x" * 100), max_bytes=32)
+
+        monkeypatch.setattr(literature_crawler, "_MAX_HTTP_BYTES", 32)
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            lambda req, timeout=30: _BigResp(b"{" + b" " * 100 + b"}"),
+        )
+        res = literature_crawler.search_crossref("stress", use_cache=False)
+        assert res.total_found == 0 and res.references == []
+        assert literature_manager.validate_doi("10.1000/test") is None
+
+    def test_wave36_bounded_http_in_kb_academic_and_polish(self, monkeypatch):
+        import io
+        import json
+        import urllib.request
+        from src.paper_writer import literature_crawler, paper_engine
+        from src.questionnaire import academic_literature, kb_search
+
+        class _MockResp:
+            def __init__(self, payload: bytes):
+                self._buf = io.BytesIO(payload)
+
+            def read(self, n=-1):
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # 1. Oversized responses (> limit) degrade cleanly
+        monkeypatch.setattr(literature_crawler, "_MAX_HTTP_BYTES", 32)
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            lambda req, timeout=30: _MockResp(b"{" + b" " * 100 + b"}"),
+        )
+        assert kb_search.verify_by_doi("10.1000/xyz") is None
+        assert academic_literature._search_crossref_scales("anxiety") == []
+        polished = paper_engine.polish_with_llm(
+            "这是一段足够长的心理学方法学测试正文用于验证润色接口。",
+            api_key="sk-test",
+            base_url="https://example.invalid/v1",
+        )
+        assert polished["success"] is False
+
+        # 2. Normal bounded responses still succeed
+        monkeypatch.setattr(literature_crawler, "_MAX_HTTP_BYTES", 10 * 1024 * 1024)
+        ok_doi = json.dumps(
+            {"message": {"title": ["Stress Scale"], "publisher": "APA", "published-print": {"date-parts": [[2024]]}}}
+        ).encode("utf-8")
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            lambda req, timeout=30: _MockResp(ok_doi),
+        )
+        meta = kb_search.verify_by_doi("10.1000/xyz")
+        assert meta is not None and meta["verified"] is True and meta["title"] == "Stress Scale"
+
+        ok_polish = json.dumps(
+            {"choices": [{"message": {"content": '{"polished_text": "润色后的正文内容。", "changes": ["精简"]}'}}]}
+        ).encode("utf-8")
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            lambda req, timeout=30: _MockResp(ok_polish),
+        )
+        res_ok = paper_engine.polish_with_llm(
+            "这是一段足够长的心理学方法学测试正文用于验证润色接口。",
+            api_key="sk-test",
+            base_url="https://example.invalid/v1",
+        )
+        assert res_ok["success"] is True and res_ok["polished_text"] == "润色后的正文内容。"
+
+    def test_wave39_psychopy_atomic_write_and_symlink_rejection(self, tmp_path, monkeypatch):
+        from pathlib import Path
+        import pytest
+        from src.experiment_design import psychopy_generator as pg
+
+        exp = pg.PsychoPyExperiment(title="Stroop")
+        out_py = tmp_path / "scripts" / "stroop.py"
+        script = pg.generate_psychopy_script(exp, output_path=str(out_py))
+        assert out_py.exists() and out_py.read_text(encoding="utf-8") == script
+
+        monkeypatch.setattr(pg, "_is_link", lambda p: Path(p) == out_py)
+        with pytest.raises(ValueError, match="符号链接"):
+            pg.generate_psychopy_script(exp, output_path=str(out_py))
+
+        monkeypatch.setattr(pg, "_is_link", lambda p: Path(p) == out_py.parent)
+        with pytest.raises(ValueError, match="符号链接"):
+            pg.generate_psychopy_script(exp, output_path=str(out_py))
+
+    def test_wave39_confirm_paper_file_blocks_oversized_before_temp_write(self, monkeypatch):
+        import io
+        from unittest.mock import MagicMock
+        from src.ui import paper_actions
+
+        monkeypatch.setattr(paper_actions, "_MAX_IMPORT_BYTES", 32)
+        temp_called = []
+        monkeypatch.setattr(
+            paper_actions,
+            "TemporaryDirectory",
+            lambda *a, **kw: temp_called.append(True),
+        )
+
+        ui = MagicMock()
+        ui.button.return_value = True
+        upload = io.BytesIO(b"{" + b"x" * 100 + b"}")
+        upload.name = "big.json"
+        engine = MagicMock()
+
+        paper_actions.confirm_paper_file(ui, upload, engine, methods=True)
+        ui.error.assert_called_once()
+        assert "10 MB" in ui.error.call_args.args[0]
+        assert temp_called == []
+        engine.import_methods_from_file.assert_not_called()
+
+        ui.reset_mock()
+        ui.button.return_value = True
+        paper_actions.confirm_paper_file(ui, upload, engine, methods=False)
+        ui.error.assert_called_once()
+        assert temp_called == []
+        engine.import_literature_from_file.assert_not_called()

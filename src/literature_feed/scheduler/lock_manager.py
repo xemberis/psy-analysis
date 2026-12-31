@@ -14,12 +14,14 @@ import contextlib
 import logging
 import os
 import re
+import stat
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from src.utils.cache_manager import _is_link
 from ..paths import FETCH_LOCK_FILE, ensure_dirs
 
 
@@ -72,10 +74,16 @@ class LockManager:
         任何整文件读取都会 ``PermissionError``；而 ``_write_owner_info`` 本就把
         ``pid=…`` 写在 byte 1 之后（以 ``\\n`` 当 sentinel），偏移 1 正好绕开锁字节。
         """
+        if _is_link(self.lock_path):
+            return None
         try:
             with open(self.lock_path, "rb") as fh:
-                fh.seek(1)
-                text = fh.read().decode("utf-8", errors="replace")
+                st = os.fstat(fh.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_size <= 1:
+                    return None
+                start = max(1, st.st_size - 8192)
+                fh.seek(start)
+                text = fh.read(8192).decode("utf-8", errors="replace")
         except OSError:
             return None
         # s1002-18（s924-70 遗留5）：追加累积形态下取**最末条** pid——re.search 取首条
@@ -183,6 +191,8 @@ class LockManager:
         """
         if not self.is_stale(now=now):
             return False
+        if _is_link(self.lock_path):
+            return False
         with contextlib.suppress(OSError):
             self.lock_path.unlink()
             return True
@@ -200,6 +210,9 @@ class LockManager:
         if self.is_stale(now=now):
             self.break_stale(now=now)
 
+        if _is_link(self.lock_path.parent) or _is_link(self.lock_path):
+            raise LockBusyError(f"锁文件路径不可为符号链接或目录联接：{self.lock_path}")
+
         # 打开/创建文件
         try:
             fh = open(self.lock_path, "a+", encoding="utf-8")
@@ -207,6 +220,8 @@ class LockManager:
             raise LockBusyError(f"无法打开锁文件 {self.lock_path}: {exc}") from exc
 
         try:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise LockBusyError(f"锁文件必须为常规文件：{self.lock_path}")
             self._do_lock(fh)
         except LockBusyError as exc:
             with contextlib.suppress(OSError):

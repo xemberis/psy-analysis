@@ -333,6 +333,10 @@
   padding-bottom: 12px;
 }
 
+.dt-dictionary .dt-identifier-range {
+  white-space: normal;
+}
+
 .dt-dictionary td strong {
   font-weight: 600;
 }
@@ -1141,6 +1145,15 @@
   margin-top: 12px;
 }
 
+.dt-preview-swipe {
+  display: none;
+}
+@media (max-width: 680px) {
+  .dt-preview-swipe {
+    display: block;
+    margin-block: 10px 6px;
+  }
+}
 .dt-import-preview details {
   font-size: 12px;
   color: var(--muted);

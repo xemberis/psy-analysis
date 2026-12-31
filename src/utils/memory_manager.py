@@ -7,6 +7,8 @@
 - 手动清理入口
 """
 
+import os
+import stat
 import sys
 import time
 from datetime import datetime, timedelta
@@ -15,6 +17,8 @@ from typing import Dict, Any
 
 import pandas as pd
 import streamlit as st
+
+from src.utils.cache_manager import _is_link
 
 
 # 默认阈值（可根据机器内存调整）
@@ -134,26 +138,55 @@ def auto_cleanup_session_state(
     }
 
 
+def _literature_cache_dir() -> Path:
+    return Path(__file__).parent.parent / "paper_writer" / ".literature_cache"
+
+
+def _iter_literature_cache_files(cache_dir: Path):
+    """遍历文献缓存中的常规 JSON 文件，跳过符号链接/目录联接并忽略单文件 OSError。"""
+    if _is_link(cache_dir) or not cache_dir.is_dir():
+        return
+    try:
+        with os.scandir(cache_dir) as it:
+            entries = list(it)
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.endswith(".json"):
+            continue
+        entry_path = Path(entry.path)
+        try:
+            if entry.is_symlink() or _is_link(entry_path):
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            st_res = entry.stat(follow_symlinks=False)
+            if stat.S_ISREG(st_res.st_mode):
+                yield entry_path, st_res
+        except OSError:
+            continue
+
+
 def cleanup_literature_cache(older_than_days: int = LITERATURE_CACHE_DAYS) -> dict:
     """清理过期的文献爬取缓存文件。
 
     扫描 .literature_cache/ 目录，删除超过指定天数的缓存文件。
     返回 {"cleaned": int, "freed_mb": float}
     """
-    cache_dir = Path(__file__).parent.parent / "paper_writer" / ".literature_cache"
-    if not cache_dir.exists():
+    cache_dir = _literature_cache_dir()
+    if _is_link(cache_dir) or not cache_dir.exists():
         return {"cleaned": 0, "freed_mb": 0.0}
 
     cutoff = datetime.now() - timedelta(days=older_than_days)
     cleaned = 0
     freed_bytes = 0
 
-    for cache_file in cache_dir.glob("*.json"):
+    for cache_file, st_res in _iter_literature_cache_files(cache_dir):
         try:
-            mtime = datetime.fromtimestamp(cache_file.stat().st_mtime)
+            mtime = datetime.fromtimestamp(st_res.st_mtime)
             if mtime < cutoff:
-                freed_bytes += cache_file.stat().st_size
                 cache_file.unlink()
+                freed_bytes += st_res.st_size
                 cleaned += 1
         except OSError:
             pass
@@ -193,14 +226,17 @@ def cleanup_stale_cancel_ids():
 
 def get_cache_stats() -> dict:
     """获取文献缓存统计"""
-    cache_dir = Path(__file__).parent.parent / "paper_writer" / ".literature_cache"
-    if not cache_dir.exists():
+    cache_dir = _literature_cache_dir()
+    if _is_link(cache_dir) or not cache_dir.exists():
         return {"file_count": 0, "total_mb": 0.0}
 
-    files = list(cache_dir.glob("*.json"))
-    total_bytes = sum(f.stat().st_size for f in files)
+    file_count = 0
+    total_bytes = 0
+    for _, st_res in _iter_literature_cache_files(cache_dir):
+        file_count += 1
+        total_bytes += st_res.st_size
     return {
-        "file_count": len(files),
+        "file_count": file_count,
         "total_mb": total_bytes / (1024 * 1024),
     }
 

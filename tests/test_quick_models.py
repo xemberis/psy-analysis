@@ -187,3 +187,26 @@ def test_load_env_local_does_not_overwrite_by_default(monkeypatch, tmp_path):
     monkeypatch.setattr(qm, "_candidate_env_paths", lambda: [env_file])
     qm.load_env_local()  # force=False
     assert os.environ.get("GPT_API_KEY") == "from-os"
+
+
+def test_wave48_load_env_local_skips_oversized_symlink_and_oserror(monkeypatch, tmp_path):
+    env_file = tmp_path / ".env.local"
+    env_file.write_text("WAVE48_SECRET=yes\n", encoding="utf-8")
+    monkeypatch.delenv("WAVE48_SECRET", raising=False)
+    monkeypatch.setattr(qm, "_candidate_env_paths", lambda: [env_file])
+
+    # 1. Symlinked .env.local skipped
+    monkeypatch.setattr(qm, "_is_link", lambda p: p == env_file)
+    assert qm.load_env_local(force=True) == {}
+    assert "WAVE48_SECRET" not in os.environ
+
+    # 2. Oversized .env.local skipped
+    monkeypatch.setattr(qm, "_is_link", lambda p: False)
+    monkeypatch.setattr(qm, "_MAX_ENV_LOCAL_BYTES", 8)
+    assert qm.load_env_local(force=True) == {}
+    assert "WAVE48_SECRET" not in os.environ
+
+    # 3. Unreadable (OSError) skipped cleanly without crashing
+    monkeypatch.setattr(qm, "_MAX_ENV_LOCAL_BYTES", 256 * 1024)
+    monkeypatch.setattr("builtins.open", lambda *a, **kw: (_ for _ in ()).throw(PermissionError("denied")))
+    assert qm.load_env_local(force=True) == {}

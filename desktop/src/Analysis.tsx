@@ -6,6 +6,7 @@ import type { DeskProps, Meta, Plan, Project, Run, RunResult, ResultTable } from
 import { api, json } from './api'
 import { JsonField, ResultCharts, Scripts } from './AnalysisFields'
 import ExperimentAnalysisCard, { type RecommendedAnalysis } from './experiment/ExperimentAnalysisCard'
+import { isExternalBatch } from './shellState'
 import './analysis.css'
 
 export interface Field {
@@ -306,7 +307,7 @@ export default function Analysis(props: DeskProps) {
           <button className="btn primary" onClick={() => props.navigate('data')}>
             导入数据
           </button>
-          <button className="btn" onClick={() => props.navigate('design')}>
+          <button className="btn" onClick={() => props.navigate('design', 'protocol')}>
             设计研究
           </button>
         </div>
@@ -354,6 +355,7 @@ function Workbench({
   const drafts = useRef<Record<string, { variables: string[]; groups: string[]; options: Meta }>>({})
   const [methods, setMethods] = useState<Method[]>([])
   const [profile, setProfile] = useState<Profile[]>([])
+  const [recommendations, setRecommendations] = useState<{ scope: string; items: RecommendedAnalysis[] }>()
   const [error, setError] = useState('')
   const [advanced, setAdvanced] = useState(savedDraft?.advanced ?? false)
   const [phrase, setPhrase] = useState(savedDraft?.phrase ?? '')
@@ -462,13 +464,14 @@ function Workbench({
     Promise.all([
       api<Method[]>('/methods'),
       api<Record<string, string>>('/methods/compatibility').catch(() => ({})),
-      api<{ profile: Profile[] }>(base + '/datasets/' + ds.id + '/versions/' + v.id + '?limit=1'),
+      api<{ profile: Profile[]; recommended_analyses?: RecommendedAnalysis[] }>(base + '/datasets/' + ds.id + '/versions/' + v.id + '?limit=1'),
     ])
       .then(([catalog, routes, preview]) => {
         if (!live) return
         if (!catalog.length) throw new Error('没有读取到可用方法，请重试或检查本机环境。')
         setError('')
         setProfile(preview.profile)
+        setRecommendations({ scope, items: preview.recommended_analyses || [] })
         setAliases(routes)
         setMethods(catalog)
         const cached = cache.drafts.get(scope)
@@ -853,20 +856,26 @@ function Workbench({
         )}
         <section className="panel an-plan">
           <h2>分析设置</h2>
-          <ExperimentAnalysisCard
-            version={v}
-            onSelect={(rec: RecommendedAnalysis) => {
-              const target = methods.find((item) => item.id === rec.method)
-              if (!target) return
-              markEdited()
-              setMethod(rec.method)
-              setVars(rec.variables)
-              setGroups(rec.groups || [])
-              setOptions(optionsOf(target, rec.options || {}))
-              setProposed(false)
-              notify(`已载入「${rec.label}」设置，请核对后点击「确认并运行」`)
-            }}
-          />
+          {Boolean(ds.synthetic || v.summary?.synthetic || v.meta?.synthetic) && (
+            <p role="status">含合成演练数据，结果仅供流程验证。</p>
+          )}
+          {!isExternalBatch(ds, v) && (
+            <ExperimentAnalysisCard
+              version={v}
+              items={recommendations?.scope === scope ? recommendations.items : []}
+              onSelect={(rec: RecommendedAnalysis) => {
+                const target = methods.find((item) => item.id === rec.method)
+                if (!target) return
+                markEdited()
+                setMethod(rec.method)
+                setVars(rec.variables)
+                setGroups(rec.groups || [])
+                setOptions(optionsOf(target, rec.options || {}))
+                setProposed(false)
+                notify(`已载入「${rec.label}」设置，请核对后点击「确认并运行」`)
+              }}
+            />
+          )}
           {!advanced && (
             <div className="an-phrase">
               <label htmlFor={'phrase-' + v.id}>用一句话生成设置 · 本地关键词匹配</label>

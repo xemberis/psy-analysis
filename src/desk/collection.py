@@ -163,39 +163,167 @@ def offline(pid: str, sid: str, did: str, request: Request):
         payload["experiment_design"] = {
             k: v for k, v in exp.items() if k in public_fields
         }
+    from .table_download import safe_filename
+
     page = export_page(pid, sid, payload)
+    download_name = safe_filename(f"study-{did[:12]}.html", "study.html")
     return Response(
         page,
         media_type="text/html; charset=utf-8",
         headers={
-            "Content-Disposition": f'attachment; filename="study-{did[:12]}.html"',
+            "Content-Disposition": f'attachment; filename="{download_name}"',
             "X-Content-Type-Options": "nosniff",
         },
     )
 
 
-def _split_bundle_receipts(receipts: list[dict]):
+def _split_bundle_receipts(project, sid, receipts: list[dict]):
     if not isinstance(receipts, list) or not receipts:
         return None
+    if len(receipts) > 500:
+        raise ValueError("每批需导入 1 至 500 个结果文件")
     schemas = {r.get("schema") for r in receipts if isinstance(r, dict)}
     if "psy-local-bundle-v1" not in schemas:
         return None
     if len(schemas) > 1:
         raise ValueError("连测包结果文件请单独导入，勿与普通单任务结果混放。")
+    from .experiment.receipts import reject_pilot_record
+
+    designs = {d["id"]: d for d in study_in(project, sid).get("designs", [])}
+    sources = [project["id"], *project.get("collection_source_ids", [])]
     surveys, experiments = [], []
+    survey_ids, experiment_ids = set(), set()
     for rec in receipts:
+        if not isinstance(rec, dict):
+            raise ValueError("连测包结果文件格式不受支持")
         sr, er = rec.get("survey_receipt"), rec.get("experiment_receipt")
         if not isinstance(sr, dict) or not isinstance(er, dict):
             raise ValueError("连测包结果缺少问卷或实验子记录。")
-        if sr.get("participant_id") != er.get("participant_id"):
-            raise ValueError("连测包内问卷与实验的匿名编号不一致。")
+        # Reject the whole bundle before writing even the survey asset.
+        for record in (rec, sr, er):
+            reject_pilot_record(record)
+        bundle_id = rec.get("bundle_id")
+        bundle = designs.get(bundle_id) if isinstance(bundle_id, str) else None
+        if (not bundle or bundle.get("kind") != "bundle"
+                or rec.get("bundle_version", bundle["version"]) != bundle["version"]):
+            raise ValueError("找不到当前研究对应的连测包版本。")
+        if rec.get("project_id") not in sources or rec.get("study_id") != sid:
+            raise ValueError("连测包的项目或研究不一致。")
+        for child, kind, schema in ((sr, "survey", "psy-local-v1"), (er, "experiment", "psy-local-v2")):
+            design = designs.get(bundle.get(f"{kind}_design_id"))
+            if (not design or design.get("kind") != kind or child.get("schema") != schema
+                    or child.get("design_id") != design["id"]
+                    or child.get("design_version") != design["version"]):
+                raise ValueError("连测包与问卷或实验的设计版本不一致。")
+            if any(child.get(k) != rec.get(k) for k in ("project_id", "study_id", "participant_id")):
+                raise ValueError("连测包与子记录的项目、研究或匿名编号不一致。")
+            if not isinstance(child.get("receipt_id"), str) or not child["receipt_id"]:
+                raise ValueError("连测包缺少子记录的作答编号。")
+        survey_ids.add(sr["receipt_id"])
+        experiment_ids.add(er["receipt_id"])
         surveys.append(sr)
         experiments.append(er)
+    if not survey_ids.isdisjoint(experiment_ids):
+        raise ValueError("连测包问卷和实验不能共用作答编号。")
     return surveys, experiments
 
 
-def _commit_one_receipt_batch(svc, project, pid, sid, receipts):
-    frame, accepted, summary = receipt_frame(project, sid, receipts)
+def _check_saved_legacy_revisions(svc, project, sid, receipts, summary):
+    registry = project.get("collection_versions", {})
+    existing = set(project.get("collection_receipts", []))
+    design_id = summary["design_id"]
+    check = {}
+    for record in receipts:
+        rid = record["receipt_id"]
+        prior = registry.get(rid, {})
+        if (rid in existing and prior.get("study_id") == sid
+                and prior.get("design_id") == design_id
+                and prior.get("design_version") == summary["design_version"]
+                and prior.get("record_revision") == record.get("record_revision", 1)):
+            check[rid] = record
+    if not check:
+        return
+
+    study = study_in(project, sid)
+    dataset = next((ds for ds in study["datasets"] if ds.get("collection_design_id") == design_id), None)
+    if dataset is None:
+        return
+    vid = dataset.get("collection_version_id", dataset["active_version_id"])
+    version = next((v for v in dataset["versions"] if v["id"] == vid), None)
+    if not version or (version.get("summary") or {}).get("source") != "local_collection":
+        return
+
+    design = next(d for d in study["designs"] if d["id"] == design_id)
+    columns = ["collection_status", "duration_ms"]
+    is_experiment = design["kind"] == "experiment"
+    columns += (["trial_index", "response", "rt_ms"] if is_experiment
+                else [item["id"] for item in design["items"]])
+    source = svc.store.frame(project["id"], version["asset"])
+    if not {"receipt_id", *columns}.issubset(source.columns):
+        return
+    saved = source.loc[source["receipt_id"].isin(check), ["receipt_id", *columns]]
+    if saved.empty:
+        return
+    new, _, _ = receipt_frame(
+        dict(project, collection_receipts=[], collection_versions={}), sid,
+        [check[rid] for rid in saved["receipt_id"].unique()],
+    )
+
+    def observations(frame):
+        if is_experiment:
+            frame = frame.sort_values("trial_index")
+        return frame.astype(object).where(frame.notna(), None).to_numpy().tolist()
+
+    incoming = new.groupby("receipt_id")
+    for rid, prior_rows in saved.groupby("receipt_id"):
+        if observations(prior_rows[columns]) != observations(incoming.get_group(rid)[columns]):
+            raise ValueError("同一作答编号的相同修订号存在内容冲突，请核对原文件。")
+
+
+def _prepare_batch(svc, project, sid, receipts):
+    """Load saved trial prefixes only for older files or pre-upgrade projects."""
+    registry = project.get("collection_versions", {})
+    needed = set()
+    if isinstance(receipts, list) and len(receipts) <= 500:
+        for rec in receipts:
+            if not isinstance(rec, dict) or rec.get("schema") != "psy-local-v2":
+                continue
+            rid = rec.get("receipt_id")
+            prior = registry.get(rid) if isinstance(rid, str) else None
+            rev = rec.get("record_revision", 1)
+            if prior and type(rev) is int and (not prior.get("evidence") or rev < prior.get("record_revision", 1)):
+                needed.add(rid)
+    if needed:
+        from .experiment.receipts import historical_evidence
+
+        registry = registry.copy()
+        for ds in study_in(project, sid)["datasets"]:
+            if not ds.get("collection_design_id") or not any(
+                registry[r].get("design_id") == ds["collection_design_id"] for r in needed
+            ):
+                continue
+            vid = ds.get("collection_version_id", ds["active_version_id"])
+            version = next((v for v in ds["versions"] if v["id"] == vid), None)
+            if not version:
+                continue
+            df = svc.store.frame(project["id"], version["asset"])
+            if "receipt_id" not in df or "trial_index" not in df:
+                continue
+            for rid, part in df[df["receipt_id"].isin(needed)].groupby("receipt_id"):
+                proof, trials = historical_evidence(part)
+                registry[rid] = dict(registry[rid], evidence=proof, _observations=trials)
+                needed.remove(rid)
+        if needed:
+            raise ValueError("原回收表中缺少对应试次，无法排除续答冲突。")
+        project = dict(project, collection_versions=registry)
+    prepared = receipt_frame(project, sid, receipts)
+    if receipts[0]["schema"] == "psy-local-v1":
+        _check_saved_legacy_revisions(svc, project, sid, receipts, prepared[2])
+    return prepared
+
+
+def _commit_one_receipt_batch(svc, project, pid, sid, prepared):
+    frame, accepted, summary = prepared
     if not accepted:
         return None, summary
     study = study_in(project, sid)
@@ -289,25 +417,64 @@ def _commit_one_receipt_batch(svc, project, pid, sid, receipts):
     return did, summary
 
 
+def _reused_ids(project, accepted):
+    """Warn about distinct sessions sharing a code, not a revision of the same receipt."""
+    if not accepted:
+        return set()
+    incoming = {r["receipt_id"] for r in accepted}
+    seen = {
+        r["participant_id"] for rid, r in project.get("collection_versions", {}).items()
+        if rid not in incoming and r.get("design_id") == accepted[0]["design_id"]
+    }
+    repeated = set()
+    for record in accepted:
+        code = record["participant_id"]
+        if code in seen:
+            repeated.add(code)
+        seen.add(code)
+    return repeated
+
+
 @router.post("/projects/{pid}/studies/{sid}/receipts/preview")
 def preview_receipts(pid: str, sid: str, body: dict, request: Request):
-    project = request.app.state.service.get(pid)
+    svc = request.app.state.service
+    project = svc.get(pid)
     raw = body.get("receipts", [])
-    split = _split_bundle_receipts(raw)
+    split = _split_bundle_receipts(project, sid, raw)
     if split is not None:
         surveys, experiments = split
-        _, _, s_sum = receipt_frame(project, sid, surveys)
-        _, _, e_sum = receipt_frame(project, sid, experiments)
+        _, s_new, s_sum = _prepare_batch(svc, project, sid, surveys)
+        _, e_new, e_sum = _prepare_batch(svc, project, sid, experiments)
+        repeated = _reused_ids(project, s_new) | _reused_ids(project, e_new)
+        accepted = {r["receipt_id"]: r for r in (*s_new, *e_new)}
+        pairs = {
+            (survey["receipt_id"], experiment["receipt_id"])
+            for survey, experiment in zip(surveys, experiments, strict=True)
+            if survey["receipt_id"] in accepted or experiment["receipt_id"] in accepted
+        }
+        registry = project.get("collection_versions", {})
+
+        def was_interrupted(rid):
+            record = accepted.get(rid, registry.get(rid, {}))
+            return record.get("status") == "interrupted"
+
+        interrupted = sum(
+            any(was_interrupted(rid) for rid in pair)
+            for pair in pairs
+        )
         return {
             "bundle": True,
-            "accepted": max(s_sum["accepted"], e_sum["accepted"]),
-            "duplicates": max(s_sum["duplicates"], e_sum["duplicates"]),
-            "interrupted": max(s_sum["interrupted"], e_sum["interrupted"]),
+            **({"reused_participants": len(repeated)} if repeated else {}),
+            "accepted": len(pairs),
+            "duplicates": len(surveys) - len(pairs),
+            "interrupted": interrupted,
             "rows": s_sum["rows"] + e_sum["rows"],
             "survey_rows": s_sum["rows"],
             "experiment_rows": e_sum["rows"],
         }
-    _, _, summary = receipt_frame(project, sid, raw)
+    _, accepted, summary = _prepare_batch(svc, project, sid, raw)
+    if repeated := _reused_ids(project, accepted):
+        summary["reused_participants"] = len(repeated)
     return summary
 
 
@@ -317,16 +484,21 @@ def import_receipts(pid: str, sid: str, body: dict, request: Request):
 
     def apply(project):
         raw = body.get("receipts", [])
-        split = _split_bundle_receipts(raw)
+        split = _split_bundle_receipts(project, sid, raw)
         if split is not None:
             surveys, experiments = split
-            s_did, _ = _commit_one_receipt_batch(svc, project, pid, sid, surveys)
-            e_did, _ = _commit_one_receipt_batch(svc, project, pid, sid, experiments)
+            # Validate both halves before creating either data asset.
+            survey_batch = _prepare_batch(svc, project, sid, surveys)
+            experiment_batch = _prepare_batch(svc, project, sid, experiments)
+            s_did, _ = _commit_one_receipt_batch(svc, project, pid, sid, survey_batch)
+            e_did, _ = _commit_one_receipt_batch(svc, project, pid, sid, experiment_batch)
             if not s_did and not e_did:
                 raise ValueError("所选连测包结果已经导入，未新增数据")
             return
-        did, _ = _commit_one_receipt_batch(svc, project, pid, sid, raw)
+        prepared = _prepare_batch(svc, project, sid, raw)
+        did, _ = _commit_one_receipt_batch(svc, project, pid, sid, prepared)
         if not did:
             raise ValueError("所选结果已经导入，未新增数据")
 
-    return svc.mutate(pid, body.get("revision"), apply)
+    with svc.store.receipt_assets(pid):
+        return svc.mutate(pid, body.get("revision"), apply)

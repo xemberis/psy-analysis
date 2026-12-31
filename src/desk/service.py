@@ -9,7 +9,7 @@ from threading import RLock
 
 from .store import ConflictError, Store, new_study, stamp, uid
 from .worker import ComputeQueue
-from .automation import lineage, replay, source_signature
+from .automation import external_batch, lineage, replay, source_signature
 
 ACTIVE = ("queued", "running")
 
@@ -26,6 +26,15 @@ def selection(project, sid, did=None, vid=None):
     ds = find(study["datasets"], did or study["active_dataset_id"])
     version = find(ds["versions"], vid or ds["active_version_id"])
     return study, ds, version
+
+
+def contains_synthetic(ds, version):
+    """Check version metadata too, including pre-existing example projects."""
+    return bool(
+        ds.get("synthetic")
+        or (version.get("summary") or {}).get("synthetic")
+        or (version.get("meta") or {}).get("synthetic")
+    )
 
 
 def _invalidate(study, ds):
@@ -148,6 +157,8 @@ def _new_run(study, ds, ver, plan, key):
         result=None,
         stale=False,
     )
+    if contains_synthetic(ds, ver):
+        run["synthetic"] = True
     study["runs"].append(run)
     return run
 
@@ -186,6 +197,8 @@ class DeskService:
         return self.store.get(pid)
 
     def _current(self, pid, rev):
+        if type(rev) is not int or rev < 0:
+            raise ValueError("项目版本号无效。")
         project = self.get(pid)
         if project["revision"] != rev:
             raise ConflictError("项目版本已变化，请刷新并核对后重试。")
@@ -235,6 +248,8 @@ class DeskService:
                 if not summary.get("dictionary"):
                     summary["dictionary"] = _dictionary(ver, rules, next_frame.columns)
                 summary["automatic"] = True
+                if contains_synthetic(ds, ver):
+                    summary["synthetic"] = True
                 ver = _version(
                     self.store.put_frame(pid, next_frame),
                     next_frame,
@@ -299,6 +314,9 @@ class DeskService:
             study = find(p["studies"], sid)
             v = _version(self.store.put_frame(pid, df), df, {}, {}, meta=meta)
             ds = dict(id=uid(), name=name, versions=[v], active_version_id=v["id"])
+            if meta.get("synthetic"):
+                ds["synthetic"] = True
+                v["summary"]["synthetic"] = True
             study["datasets"].append(ds)
             study["active_dataset_id"] = ds["id"]
             p["active_study_id"] = sid
@@ -319,7 +337,12 @@ class DeskService:
                 inherited = _dictionary(parent, rules, df.columns)
                 if inherited:
                     summary["dictionary"] = inherited
-            parent_summary = parent.get("summary") or {}
+            # An uploaded replacement is a fresh source, even inside a collection dataset.
+            # The versions list keeps the history independently of transformation ancestry.
+            imported = meta is not None or summary.get("kind") == "import"
+            parent_summary = {} if imported or external_batch(ds, parent) else parent.get("summary") or {}
+            if contains_synthetic(ds, parent):
+                summary["synthetic"] = True
             for inherit_key in (
                 "design_id",
                 "design_version",
@@ -327,7 +350,6 @@ class DeskService:
                 "design_contract",
                 "engine",
                 "paradigm",
-                "synthetic",
             ):
                 if inherit_key not in summary and inherit_key in parent_summary:
                     summary[inherit_key] = copy.deepcopy(parent_summary[inherit_key])
@@ -336,7 +358,7 @@ class DeskService:
                 df,
                 rules,
                 summary,
-                parent_id=parent["id"],
+                parent_id=None if imported else parent["id"],
                 meta=meta or {},
             )
             ds["versions"].append(ver)

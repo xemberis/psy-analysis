@@ -7,6 +7,12 @@ from numbers import Real
 
 TESTS = {"chi_square": "chi", "chi_square_gof": "gof", "fisher_exact": "fisher"}
 
+
+def category_missing_policy(method, requested):
+    # Older workdesk plans offered this setting, but neither category was imputed.
+    return "listwise" if method == "chi_square" and requested == "mean_imputation" else requested
+
+
 COUNT_TESTS_R = r'''# Pearson effect sizes and equal-tail intervals from noncentral chi-square inversion.
 chi_effect_ci <- function(stat,df,n,dim=NULL,level=.95) {
   stopifnot(is.finite(stat),stat>=0,df>=1,n>0,level>0,level<1,is.null(dim)||dim>=1)
@@ -179,13 +185,16 @@ def _labels(values, literal):
         for x in values
     ):
         raise ValueError("请核对类别顺序。")
+    if any(isinstance(value, str) and not value.strip() for value in values):
+        raise ValueError("空白标签表示缺失，不能作为类别顺序中的零频类别。")
     return "c(" + ",".join(literal(str(x)) for x in values) + ")"
 
 
 def reference_counts(plan, lines, number, literal, modes=None):
     kind = TESTS[plan["method"]]
     options = plan.get("options", {})
-    if options.get("missing_strategy", "listwise") != "listwise":
+    requested = options.get("missing_strategy", "listwise")
+    if category_missing_policy(plan["method"], requested) != "listwise":
         raise ValueError("分类检验复算只接受完整记录。")
     rows = options.get("category_order" if kind == "gof" else "row_order")
     columns = options.get("column_order")
@@ -195,15 +204,23 @@ def reference_counts(plan, lines, number, literal, modes=None):
     if side is None:
         raise ValueError("Fisher 检验的备择方向无效。")
     props = options.get("expected_props")
-    if props and (not isinstance(props, list) or kind != "gof"):
+    if props is not None and (not isinstance(props, list) or (props and kind != "gof")):
         raise ValueError("请核对拟合优度期望比例。")
-    probabilities = "c(" + ",".join(map(number, props)) + ")" if props else "NULL"
+    probabilities = "NULL"
+    if props:
+        if any(isinstance(value, bool) for value in props):
+            raise ValueError("期望比例不能使用布尔值。")
+        try:
+            probabilities = "c(" + ",".join(number(float(value)) for value in props) + ")"
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("期望比例须是有限数值列表。") from exc
     modes = modes or [_mode(rows), _mode(columns)]
     if len(modes) != 2 or any(x not in ("number", "text") for x in modes):
         raise ValueError("无法识别类别顺序。")
     code = [
         *lines,
         "# 每行一条观测。以导出表的行、列顺序判断单侧检验方向。",
+        *(["# 旧记录的均值插补选项不插补类别，按完整分类行复算。"] if requested == "mean_imputation" else []),
         COUNT_TESTS_R,
         CATEGORY_INPUT_R,
         f'answer <- selected_categories(raw,cols,"{kind}",',

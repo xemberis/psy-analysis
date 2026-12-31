@@ -3,6 +3,8 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+_MAX_IMPORT_BYTES = 10 * 1024 * 1024
+
 METHOD_KEYS = {
     "paper_n", "paper_male", "paper_age_m", "paper_age_sd", "paper_p_desc",
     "paper_proc", "paper_ethics", "paper_theo", "paper_limit", "paper_pract",
@@ -53,11 +55,15 @@ def confirm_paper_file(ui, upload, engine, *, methods):
     if suffix not in allowed:
         ui.error("文件格式不支持，请核对扩展名。")
         return
+    raw = upload.getvalue()
+    if not raw or len(raw) > _MAX_IMPORT_BYTES:
+        ui.error(f"导入失败。{label}文件为空或超过 10 MB 上限。")
+        return
     try:
         # 保持引擎对路径的兼容性。只使用固定名称及允许的后缀，成功与失败都清理。
         with TemporaryDirectory(prefix="psy-paper-") as directory:
             path = Path(directory) / ("upload" + suffix)
-            path.write_bytes(upload.getvalue())
+            path.write_bytes(raw)
             if methods:
                 engine.import_methods_from_file(str(path))
             else:

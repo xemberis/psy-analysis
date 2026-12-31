@@ -1,4 +1,4 @@
-import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
+import { Component, type ErrorInfo, type ReactNode, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import {
   Activity,
   ArrowDownToLine,
@@ -25,15 +25,16 @@ import {
   X,
 } from 'lucide-react'
 import { api, download, form, json } from './api'
-import type { DeskProps, Mode, Page, Project, ProjectSummary, Run } from './types'
+import type { DesignTask, DeskProps, Mode, Page, Project, ProjectSummary, Run } from './types'
 import Home, { relativeTime } from './Home'
-import Data from './Data'
-import Analysis from './Analysis'
-import Design from './Design'
-import Literature from './Literature'
-import Paper from './Paper'
 import { atStudy, isEditableTarget, receiveProject, shouldPoll } from './shellState'
 import './styles.css'
+
+const Data = lazy(() => import('./Data'))
+const Analysis = lazy(() => import('./Analysis'))
+const Design = lazy(() => import('./Design'))
+const Literature = lazy(() => import('./Literature'))
+const Paper = lazy(() => import('./Paper'))
 
 const pages = [
   { id: 'home', name: '研究概览', icon: House, hint: '从上次停下的地方继续' },
@@ -57,7 +58,7 @@ const modeHints: Record<Mode, string> = {
   confirm: '系统预览处理差异，关键变更经你确认后采用。',
   auto: '使用已确认的规则执行。未覆盖的例外仍需核对。',
 }
-type Workspace = { pid: string; sid: string; page: Page; visited: Page[] }
+type Workspace = { pid: string; sid: string; page: Page; visited: Page[]; designTask?: DesignTask }
 type Notice = { id: number; message: string; kind: 'ok' | 'error' }
 
 function localGet(key: string) {
@@ -74,6 +75,10 @@ function localSet(key: string, value: string) {
   } catch {
     /* The desktop remains usable when storage is disabled. */
   }
+}
+function savedDesignTask(id: string): DesignTask {
+  const task = localGet('psy-design-task:' + id)
+  return task === 'survey' || task === 'experiment' || task === 'receipts' ? task : 'protocol'
 }
 function savedPage(pid: string, sid: string): Page {
   const p = localGet(`psy-desk-page:${pid}:${sid}`)
@@ -272,7 +277,7 @@ export default function App() {
           ? old
           : {
               ...old,
-              [key]: { pid: next.id, sid, page: savedPage(next.id, sid), visited: [savedPage(next.id, sid)] },
+              [key]: { pid: next.id, sid, designTask: savedDesignTask(key), page: savedPage(next.id, sid), visited: [savedPage(next.id, sid)] },
             },
       )
     },
@@ -447,9 +452,10 @@ export default function App() {
     }
   }, [project?.id, project?.revision, pendingRuns.length, update])
 
-  const navigateFor = useCallback((pid: string, sid: string, target: Page) => {
+  const navigateFor = useCallback((pid: string, sid: string, target: Page, task?: DesignTask, withinDesign = false) => {
     const id = `${pid}:${sid}`
     localSet(`psy-desk-page:${pid}:${sid}`, target)
+    if (task) localSet('psy-design-task:' + id, task)
     setWorkspaces((old) => {
       const prior = old[id] || { pid, sid, page: 'home' as Page, visited: [] }
       return {
@@ -457,11 +463,13 @@ export default function App() {
         [id]: {
           ...prior,
           page: target,
+          designTask: task ?? prior.designTask,
           visited: prior.visited.includes(target) ? prior.visited : [...prior.visited, target],
         },
       }
     })
     if (activeRef.current !== pid || docsRef.current[pid]?.active_study_id !== sid) return
+    if (withinDesign) return // Preserve tab focus and notices during local task changes.
     // A completed action on the previous page should not cover the next action.
     setNotices((old) => old.filter((notice) => notice.kind === 'error'))
     setMobileNav(false)
@@ -1095,7 +1103,9 @@ export default function App() {
                   version: selectedVersion,
                   update,
                   refresh: () => refresh(doc.id),
-                  navigate: (target) => navigateFor(doc.id, selectedStudy.id, target),
+                  designTask: session.designTask,
+                  navigate: (target, task) => navigateFor(doc.id, selectedStudy.id, target, task,
+                    !!task && session.page === 'design' && target === 'design'),
                   notify,
                 }
                 return (
@@ -1107,18 +1117,20 @@ export default function App() {
                         return (
                           <div key={visited} hidden={visited !== page}>
                             <PageBoundary resetKey={sessionKey + visited}>
-                              <PageComponent
-                                {...props}
-                                {...(visited === 'home'
-                                  ? {
-                                      addStudy: () => openCreate('study'),
-                                      selectStudy: (id: string, target?: Page) =>
-                                        void selectStudy(id, doc.id).then((ok) => {
-                                          if (ok && target) navigateFor(doc.id, id, target)
-                                        }),
-                                    }
-                                  : {})}
-                              />
+                              <Suspense fallback={<div className="empty-card">正在载入工作区…</div>}>
+                                <PageComponent
+                                  {...props}
+                                  {...(visited === 'home'
+                                    ? {
+                                        addStudy: () => openCreate('study'),
+                                        selectStudy: (id: string, target?: Page) =>
+                                          void selectStudy(id, doc.id).then((ok) => {
+                                            if (ok && target) navigateFor(doc.id, id, target)
+                                          }),
+                                      }
+                                    : {})}
+                                />
+                              </Suspense>
                             </PageBoundary>
                           </div>
                         )
@@ -1161,7 +1173,9 @@ export default function App() {
                         return (
                           <div key={sharedPage} hidden={page !== sharedPage}>
                             <PageBoundary resetKey={doc.id + sharedPage}>
-                              <PageComponent {...props} />
+                              <Suspense fallback={<div className="empty-card">正在载入工作区…</div>}>
+                                <PageComponent {...props} />
+                              </Suspense>
                             </PageBoundary>
                           </div>
                         )

@@ -502,3 +502,51 @@ def test_adding_and_removing_references_after_normalizing_legacy_entry(tmp_path)
             assert [e["title"] for e in removed.json()["literature"]] == ["新题录"]
     finally:
         svc.close()
+
+
+def test_zip_csv_neutralizes_bom_tab_and_fullwidth_formula_cells(project):
+    import csv
+    import io
+    from src.desk.publication import export_file
+
+    project["studies"][0]["runs"][0]["result"]["tables"].append(
+        {
+            "title": "公式防注入校验表",
+            "columns": ["\ufeff=CMD()", "\t+1", "＝SUM(A1)", "普通列"],
+            "rows": [["\r-2", "\n@risk", "＋3", "安全文本"]],
+        }
+    )
+    project["paper"]["review_fingerprint"] = fingerprint(project)
+
+    payload, media, _ = export_file(project, "zip")
+    assert media == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(payload)) as z:
+        raw = z.read("tables/analysis-1-table-2.csv").decode("utf-8-sig")
+    rows = list(csv.reader(io.StringIO(raw)))
+    assert rows[0] == ["'\ufeff=CMD()", "'\t+1", "'＝SUM(A1)", "普通列"]
+    assert rows[1] == ["'\r-2", "'\n@risk", "'＋3", "安全文本"]
+
+
+def test_docx_and_html_export_skip_redundant_markdown_renders(project, monkeypatch):
+    from src.desk import publication
+
+    project["paper"]["review_fingerprint"] = fingerprint(project)
+
+    calls = []
+    real_as_markdown = publication.as_markdown
+
+    def spy_as_markdown(parts):
+        calls.append(len(parts.get("figures", [])))
+        return real_as_markdown(parts)
+
+    monkeypatch.setattr(publication, "as_markdown", spy_as_markdown)
+
+    docx_bytes, docx_media, _ = publication.export_file(project, "docx")
+    assert docx_bytes[:2] == b"PK"
+    assert "wordprocessingml" in docx_media
+    assert calls == []
+
+    html_bytes, html_media, _ = publication.export_file(project, "html")
+    assert b"<!doctype html>" in html_bytes
+    assert html_media == "text/html; charset=utf-8"
+    assert calls == [0]

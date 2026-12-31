@@ -9,6 +9,7 @@ from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from src.desk.publication import literature_entries, parse_references
+from src.desk.publication_refs import citation_index, reject_new_citation_conflicts
 
 
 def canonical_doi(value):
@@ -110,7 +111,7 @@ def review_import(project, text, fmt):
 
     for entry in existing:
         index(entry, "library")
-    keys = {e.get("key") for e in existing if e.get("key")}
+    keys = set(citation_index(existing))
     rows = []
     for position, raw in enumerate(incoming):
         entry = dict(raw)
@@ -217,10 +218,12 @@ def append_selected(project, review, selected=None):
         or len(selected) != len(set(selected))
     ):
         raise ValueError("导入选择无效，请重新预览并勾选文献。")
-    entries = literature_entries(project)
+    previous = literature_entries(project)
+    entries = previous.copy()
     # Imports are always new records. An uploaded ID must never update an existing
     # reference or replace its evidence, even when the source is a project export.
     for index in sorted(selected):
         entries.append({**rows[index]["entry"], "id": str(uuid4())})
+    reject_new_citation_conflicts(previous, entries)
     project["literature"] = entries
     return len(selected)

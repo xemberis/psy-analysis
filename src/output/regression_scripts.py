@@ -137,7 +137,19 @@ print(pd.DataFrame(steps).to_string(index=False))
 print(coefficients)
 """
 
-_R = """
+# Use the same centered projection and machine-precision bound as the Python fit.
+REGRESSION_EXACT_R = """
+regression_is_exact <- function(x, y, qr_tol) {
+  xc <- scale(sweep(x,2,x[1,],"-"), center=TRUE, scale=FALSE)
+  yc <- y-y[1]
+  yc <- yc-mean(yc)
+  tol <- .Machine$double.eps*max(dim(xc))*sqrt(sum(yc^2))
+  sqrt(sum(lm.fit(xc,yc,tol=qr_tol)$residuals^2)) <= tol
+}
+"""
+
+
+_R = REGRESSION_EXACT_R + """
 y <- data[,1]
 x <- data[,-1,drop=FALSE]
 stopifnot(n > ncol(x)+1, var(y)>0, qr(cbind(1,x))$rank == ncol(x)+1)
@@ -154,11 +166,7 @@ for (i in seq_along(blocks)) {
   fit <- lm(y ~ ., data=d)
   stopifnot(fit$rank == k+1)
   # 去掉大偏移后再判定完全拟合，避免误报显著。
-  xc <- scale(sweep(sub,2,sub[1,],"-"), center=TRUE, scale=FALSE)
-  yc <- y-y[1]
-  yc <- yc-mean(yc)
-  tol <- .Machine$double.eps*max(dim(xc))*sqrt(sum(yc^2))
-  exact <- sqrt(sum(lm.fit(xc,yc)$residuals^2)) <= tol
+  exact <- regression_is_exact(sub, y, 1e-7)
   rss <- sum(residuals(fit)^2)
   gain <- max(0,previous-rss)
   previous <- rss

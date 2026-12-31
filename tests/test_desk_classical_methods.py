@@ -121,6 +121,19 @@ def test_point_biserial_hand_pearson_value_and_coding_are_stable():
     assert reversed_rows["statistics"]["r"] == pytest.approx(expected)
 
 
+def test_point_biserial_displays_exact_large_integer_category_labels():
+    frame = pd.DataFrame({"value": range(1, 7), "group": [2**53] * 3 + [2**53 + 1] * 3})
+    answer = report(frame, plan("point_biserial", ["value"], ["group"]))
+    labels = [str(2**53), str(2**53 + 1)]
+    assert answer["statistics"]["r"] == pytest.approx(9 / sqrt(105))
+    assert answer["settings"]["binary_order"] == labels
+    coded = next(table for table in answer["tables"] if table["title"] == "编码与组内描述")
+    assert [row[:3] for row in coded["rows"]] == [[labels[0], 0, 3], [labels[1], 1, 3]]
+    safe = frame.assign(group=[0] * 3 + [1] * 3)
+    regular = report(safe, plan("point_biserial", ["value"], ["group"]))
+    assert [type(label) for label in regular["settings"]["binary_order"]] == [int, int]
+
+
 def test_normality_uses_joint_complete_records_and_unrounded_scipy_p():
     frame = pd.DataFrame(
         {"x": [1.0, 2, 3, 4, 6, 8, np.nan], "y": [1.0, 3, 2, 4, 7, np.nan, 8]}

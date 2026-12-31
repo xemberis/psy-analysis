@@ -168,15 +168,17 @@ def _format_ttest(r: TTestResult) -> str:
         )
 
     elif r.test_type == "paired":
+        comparison = getattr(r, "comparison", "")
         if is_en:
+            contrast = comparison or "the two paired measurements"
             return (
-                f"A paired-samples t-test revealed a {sig_en} difference between pre- and post-test, "
+                f"A paired-samples t-test for {contrast} yielded a {sig_en} difference, "
                 f"t({r.df}) = {r.t_statistic:.3f}, {group_p_text(r.p_value, 4)}, "
                 f"{r.effect_size_name} = {r.effect_size:.3f}. "
                 f"Mean difference = {group_number(r.mean_diff)}, {r.confidence_label} CI {group_interval(r.ci_lower, r.ci_upper)}."
             )
         return (
-            f"配对样本t检验结果显示，前后测之间存在{sig_zh}差异"
+            f"配对样本t检验结果显示，{comparison or '两项配对测量'}的差异{sig_zh}"
             f"（t({r.df})={r.t_statistic:.3f}, {group_p_text(r.p_value, 4)}, "
             f"{r.effect_size_name}={r.effect_size:.3f}）。\n\n"
             f"均值差={group_number(r.mean_diff)} {r.confidence_label} CI {group_interval(r.ci_lower, r.ci_upper)}"

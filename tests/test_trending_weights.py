@@ -285,3 +285,62 @@ class TestLoadDefaultTrending:
         result = load_default_trending(path=path)
         assert len(result.entries) == 1
         assert result.entries[0].keyword == "test"
+
+
+class TestWave41TrendYamlSecurity:
+    def test_trending_write_atomic_no_tmp_and_rejects_links(self, tmp_path, monkeypatch):
+        from src.literature_feed.trend import trending_weights as tw_mod
+
+        tw = TrendingWeights(
+            entries=(
+                TrendingEntry(
+                    keyword="burnout",
+                    multiplier=1.1,
+                    spike_ratio=2.5,
+                    window_count=5,
+                    baseline_count=2,
+                ),
+            ),
+            generated_at="2026-05-30T00:00:00+00:00",
+        )
+        out = tmp_path / "sub" / "trending.yaml"
+        tw_mod.write_trending_yaml(tw, out)
+        assert out.exists()
+        assert list(out.parent.glob("*.tmp")) == []
+
+        # Symlinked target rejected on write and returns empty on read
+        monkeypatch.setattr(tw_mod, "_is_link", lambda p: Path(p) == out)
+        with pytest.raises(ValueError, match="符号链接"):
+            tw_mod.write_trending_yaml(tw, out)
+        assert tw_mod.load_trending_weights(out).entries == ()
+
+        # Non-dict and oversized YAML return empty
+        monkeypatch.setattr(tw_mod, "_is_link", lambda p: False)
+        out.write_text("- not\n- a\n- dict\n", encoding="utf-8")
+        assert tw_mod.load_trending_weights(out).entries == ()
+
+        monkeypatch.setattr(tw_mod, "_MAX_YAML_BYTES", 16)
+        out.write_text("version: 1\ntrends:\n  - keyword: abcdefghijk\n", encoding="utf-8")
+        assert tw_mod.load_trending_weights(out).entries == ()
+
+    def test_domain_and_method_weights_reject_links_non_dict_and_oversized(
+        self, tmp_path, monkeypatch
+    ):
+        from src.literature_feed.trend import domain_weights as dw_mod
+        from src.literature_feed.trend import method_weights as mw_mod
+
+        for mod, cls, fname in (
+            (dw_mod, dw_mod.DomainWeights, "domain.yaml"),
+            (mw_mod, mw_mod.MethodWeights, "method.yaml"),
+        ):
+            p = tmp_path / fname
+            p.write_text("- item1\n- item2\n", encoding="utf-8")
+            assert cls.from_yaml_path(p) == cls.empty()
+
+            monkeypatch.setattr(mod, "_MAX_YAML_BYTES", 16)
+            p.write_text("version: 1\ndefault_weight: 1.0\nextra: 1234567890\n", encoding="utf-8")
+            assert cls.from_yaml_path(p) == cls.empty()
+            monkeypatch.setattr(mod, "_MAX_YAML_BYTES", 5 * 1024 * 1024)
+
+            monkeypatch.setattr(mod, "_is_link", lambda x, target=p: Path(x) == target)
+            assert cls.from_yaml_path(p) == cls.empty()

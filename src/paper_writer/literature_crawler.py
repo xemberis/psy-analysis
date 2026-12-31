@@ -12,6 +12,8 @@
 
 import json
 import hashlib
+import os
+import stat
 import time
 import urllib.request
 import urllib.parse
@@ -21,9 +23,26 @@ from typing import List, Dict, Optional
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from src.utils.cache_manager import _is_link
+
 
 # 缓存目录
 _CACHE_DIR = Path(__file__).parent / ".literature_cache"
+_MAX_HTTP_BYTES = 10 * 1024 * 1024
+_MAX_CACHE_BYTES = 10 * 1024 * 1024
+
+
+def _read_bounded_response(resp, max_bytes: Optional[int] = None) -> bytes:
+    """按上限读取 HTTP 响应体，防止异常远程响应耗尽内存。"""
+    limit = _MAX_HTTP_BYTES if max_bytes is None else max_bytes
+    try:
+        data = resp.read(limit + 1)
+    except TypeError:
+        # 兼容只实现无参 read() 的测试替身；仍校验返回体长度上限
+        data = resp.read()
+    if len(data) > limit:
+        raise OSError(f"远程响应超过 {limit // (1024 * 1024)} MB 上限")
+    return data
 
 
 @dataclass
@@ -124,7 +143,7 @@ def search_crossref(
         req = urllib.request.Request(url)
         req.add_header("User-Agent", "PsyAnalysisBot/2.0 (mailto:research@example.com)")
         with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(_read_bounded_response(resp).decode("utf-8"))
     except (urllib.error.URLError, json.JSONDecodeError, OSError) as e:
         return CrawlResult(
             query=query,
@@ -195,7 +214,7 @@ def search_semantic_scholar(
         req = urllib.request.Request(url)
         req.add_header("User-Agent", "PsyAnalysisBot/2.0")
         with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(_read_bounded_response(resp).decode("utf-8"))
     except (urllib.error.URLError, json.JSONDecodeError, OSError) as e:
         return CrawlResult(
             query=query,
@@ -411,7 +430,7 @@ def search_chinese_literature(
         req = urllib.request.Request(url)
         req.add_header("User-Agent", "PsyAnalysisBot/2.0 (mailto:research@example.com)")
         with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(_read_bounded_response(resp).decode("utf-8"))
         items = data.get("message", {}).get("items", [])
         for item in items:
             ref = _parse_crossref_item(item)
@@ -439,7 +458,7 @@ def search_chinese_literature(
             req = urllib.request.Request(s2_url_full)
             req.add_header("User-Agent", "PsyAnalysisBot/2.0")
             with urllib.request.urlopen(req, timeout=30) as resp:
-                s2_data = json.loads(resp.read().decode("utf-8"))
+                s2_data = json.loads(_read_bounded_response(resp).decode("utf-8"))
             for paper in s2_data.get("data", []):
                 ref = _parse_s2_paper(paper)
                 if ref:
@@ -515,7 +534,7 @@ def search_idata(
         req = urllib.request.Request(url)
         req.add_header("User-Agent", "PsyAnalysisBot/2.0")
         with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(_read_bounded_response(resp).decode("utf-8"))
 
         for item in data.get("results", data.get("data", [])):
             ref = _parse_idata_item(item)
@@ -554,7 +573,7 @@ def resolve_cnki_doi(doi: str) -> Optional[Dict]:
         req = urllib.request.Request(url)
         req.add_header("User-Agent", "PsyAnalysisBot/2.0")
         with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(_read_bounded_response(resp).decode("utf-8"))
         item = data.get("message", {})
         if not item:
             return None
@@ -718,13 +737,29 @@ def _translate_query_for_search(query: str) -> str:
 
 def clear_cache(older_than_hours: int = 24):
     """清理过期缓存"""
-    if not _CACHE_DIR.exists():
+    if _is_link(_CACHE_DIR) or not _CACHE_DIR.is_dir():
         return
 
     cutoff = datetime.now() - timedelta(hours=older_than_hours)
-    for cache_file in _CACHE_DIR.glob("*.json"):
+    try:
+        with os.scandir(_CACHE_DIR) as it:
+            entries = list(it)
+    except OSError:
+        return
+
+    for entry in entries:
+        if not entry.name.endswith(".json"):
+            continue
+        cache_file = Path(entry.path)
         try:
-            mtime = datetime.fromtimestamp(cache_file.stat().st_mtime)
+            if entry.is_symlink() or _is_link(cache_file):
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            mtime = datetime.fromtimestamp(st.st_mtime)
             if mtime < cutoff:
                 cache_file.unlink()
         except OSError:
@@ -857,16 +892,24 @@ def _strip_html(text: str) -> str:
 
 def _load_cache(query: str, source: str) -> Optional[CrawlResult]:
     """加载缓存的搜索结果"""
-    _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    if _is_link(_CACHE_DIR) or not _CACHE_DIR.is_dir():
+        return None
     cache_key = hashlib.md5(f"{query}_{source}".encode()).hexdigest()
     cache_file = _CACHE_DIR / f"{cache_key}.json"
 
-    if not cache_file.exists():
+    if _is_link(cache_file) or not cache_file.exists():
         return None
 
     try:
-        with open(cache_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        with open(cache_file, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            raw = f.read(_MAX_CACHE_BYTES + 1)
+        if len(raw) > _MAX_CACHE_BYTES:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
 
         # 检查TTL（24小时）
         cached_time = datetime.fromisoformat(data.get("search_time", "2000-01-01"))
@@ -899,15 +942,19 @@ def _load_cache(query: str, source: str) -> Optional[CrawlResult]:
             search_time=data.get("search_time", ""),
             cached=True,
         )
-    except (json.JSONDecodeError, KeyError, OSError):
+    except (json.JSONDecodeError, KeyError, OSError, ValueError, TypeError):
         return None
 
 
 def _save_cache(query: str, source: str, result: CrawlResult):
     """保存搜索结果到缓存"""
+    if _is_link(_CACHE_DIR):
+        return
     _CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cache_key = hashlib.md5(f"{query}_{source}".encode()).hexdigest()
     cache_file = _CACHE_DIR / f"{cache_key}.json"
+    if _is_link(cache_file):
+        return
 
     data = {
         "query": query,
@@ -917,5 +964,9 @@ def _save_cache(query: str, source: str, result: CrawlResult):
         "references": [r.to_dict() for r in result.references],
     }
 
-    with open(cache_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    from src.utils.atomic_files import atomic_write_bytes
+
+    atomic_write_bytes(
+        cache_file,
+        json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"),
+    )

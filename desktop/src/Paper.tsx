@@ -44,6 +44,7 @@ interface Status {
   review_required: boolean
   drafted: boolean
   can_export: boolean
+  synthetic_blocked?: boolean
   missing_citations: string[]
   available_runs: RefRun[]
 }
@@ -411,6 +412,11 @@ export default function Paper({ project, update, notify, navigate, openRun }: De
               <h2>交付前核对</h2>
               <ShieldCheck size={20} />
             </div>
+            {status?.synthetic_blocked && (
+              <p className="paper-warning" role="alert">
+                引用或手稿含合成演练数据。可预览草稿，正式导出前请移除演练结果并用真实数据重新核对。
+              </p>
+            )}
             <div className="paper-check-row">
               <span>手稿保存</span>
               <b className={dirty ? 'paper-amber' : ''}>{dirty ? '待保存' : '已保存'}</b>

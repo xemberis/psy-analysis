@@ -74,7 +74,11 @@ def _oneway_fit(df, dv, iv, confidence, *, welch):
         raise ValueError("分组标签显示后有重复，请统一分组列的数据类型。")
     # Remember the type/order only. Generated scripts need no observed category names.
     if all(isinstance(x, Real) and not isinstance(x, (bool, np.bool_)) for x in keys) and list(keys) == sorted(keys):
-        order = "number"
+        numeric_codes = [float(key) for key in keys]
+        if np.isfinite(numeric_codes).all() and len(set(numeric_codes)) == len(keys):
+            order = "number"
+        else:
+            order = ordered_group_positions(clean[iv], keys)
     elif list(names) == sorted(names):
         order = "text"
     else:

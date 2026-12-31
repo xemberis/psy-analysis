@@ -80,7 +80,7 @@ export default function LegacyArchive({ project, study, navigate, notify }: Desk
           <button className="btn small primary" onClick={() => navigate('paper')}>
             继续编辑论文
           </button>
-          <button className="btn small" onClick={() => navigate('design')}>
+          <button className="btn small" onClick={() => navigate('design', 'protocol')}>
             核对研究方案
           </button>
           {!!study.runs.length && (

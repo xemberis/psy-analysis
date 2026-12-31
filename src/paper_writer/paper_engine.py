@@ -1,12 +1,18 @@
 """论文写作引擎 — 论文初稿生成的核心调度器"""
 
+import io
 import json
+import os
+import stat
 import time
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Any
 
 import pandas as pd
+
+from src.data.tabular import _check_ooxml_zip
+from src.utils.cache_manager import _is_link
 
 from .psychology_report_format import PAPER_SECTIONS
 from .literature_manager import LiteratureManager, LiteratureEntry, smart_search_literature
@@ -18,6 +24,32 @@ from .section_writers import (
     write_introduction, write_methods, write_results,
     write_discussion, write_references,
 )
+
+
+_MAX_IMPORT_BYTES = 10 * 1024 * 1024
+
+
+def _read_bounded_regular_file(
+    path: Path, *, max_bytes: Optional[int] = None, label: str = "文件"
+) -> bytes:
+    """读取常规本地文件并限制体积，拒绝符号链接、目录联接和非普通文件。"""
+    limit = _MAX_IMPORT_BYTES if max_bytes is None else max_bytes
+    path = Path(path)
+    if _is_link(path):
+        raise ValueError(f"{label}不可为符号链接或目录联接。")
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        raise ValueError(f"无法读取{label}：{exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{label}必须为常规文件。")
+    with open(path, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError(f"{label}必须为常规文件。")
+        raw = f.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"{label}超过 {limit // (1024 * 1024)} MB 上限。")
+    return raw
 
 
 @dataclass
@@ -271,8 +303,10 @@ class PaperEngine:
         path = Path(file_path)
 
         if path.suffix.lower() == ".json":
-            with open(path, "r", encoding="utf-8-sig") as f:
-                data = json.load(f)
+            raw = _read_bounded_regular_file(path, label="方法信息 JSON 文件")
+            data = json.loads(raw.decode("utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("方法信息 JSON 顶层必须为对象。")
         elif path.suffix.lower() in (".xlsx", ".xls"):
             data = self._parse_methods_excel(path)
         else:
@@ -304,6 +338,16 @@ class PaperEngine:
 
     def _parse_methods_excel(self, path: Path) -> Dict:
         """解析Excel格式的方法信息文件"""
+        path = Path(path)
+        if _is_link(path):
+            raise ValueError("方法信息文件不可为符号链接或目录联接。")
+        try:
+            st = path.lstat()
+        except OSError as exc:
+            raise ValueError(f"无法读取方法信息文件：{exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("方法信息文件必须为常规文件。")
+        _check_ooxml_zip(path, label="Excel")
         df_dict = pd.read_excel(path, sheet_name=None)
 
         data = {}
@@ -369,8 +413,10 @@ class PaperEngine:
         elif suffix == ".csv":
             lit_dicts = self._parse_lit_csv(path)
         elif suffix == ".json":
-            with open(path, "r", encoding="utf-8-sig") as f:
-                lit_dicts = json.load(f)
+            raw = _read_bounded_regular_file(path, label="文献 JSON 文件")
+            lit_dicts = json.loads(raw.decode("utf-8-sig"))
+            if not isinstance(lit_dicts, list):
+                raise ValueError("文献 JSON 顶层必须为列表。")
         else:
             raise ValueError(f"不支持的文献文件格式: {suffix}。请使用 .bib, .csv 或 .json 文件。")
 
@@ -380,7 +426,8 @@ class PaperEngine:
 
     def _parse_bibtex(self, path: Path) -> List[Dict]:
         from src.literature.bibtex_ris_io import parse_bibtex
-        entries = parse_bibtex(path.read_text(encoding="utf-8-sig"))
+        raw = _read_bounded_regular_file(path, label="BibTeX 文件")
+        entries = parse_bibtex(raw.decode("utf-8-sig"))
         return [{
             "key": item.citation_key, "authors": item.author,
             "title": item.title.replace("{", "").replace("}", ""), "year": item.year,
@@ -390,7 +437,8 @@ class PaperEngine:
         } for item in entries]
 
     def _parse_lit_csv(self, path: Path) -> List[Dict]:
-        frame = pd.read_csv(path, encoding="utf-8-sig", keep_default_na=False, dtype=str)
+        raw = _read_bounded_regular_file(path, label="文献 CSV 文件")
+        frame = pd.read_csv(io.BytesIO(raw), encoding="utf-8-sig", keep_default_na=False, dtype=str)
         return [{**row, "source": "csv"} for row in frame.to_dict("records")]
 
     # ================================================================
@@ -1010,8 +1058,10 @@ def polish_with_llm(
             },
         )
 
+        from src.paper_writer.literature_crawler import _read_bounded_response
+
         with urllib.request.urlopen(req, timeout=120) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(_read_bounded_response(resp).decode("utf-8"))
 
         content = data["choices"][0]["message"]["content"]
         json_start = content.find("{")

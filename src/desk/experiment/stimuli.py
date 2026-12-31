@@ -6,6 +6,8 @@ import io
 import re
 from pathlib import Path
 
+import pandas as pd
+
 from src.data.loader import load_data
 
 MAX_STIMULUS_BYTES = 5 * 1024 * 1024
@@ -20,6 +22,14 @@ def _find_col(columns: list[str], candidates: tuple[str, ...]) -> str | None:
         if cand.lower() in lower_map:
             return lower_map[cand.lower()]
     return None
+
+
+def _clean_cell(val) -> str:
+    if val is None or pd.isna(val):
+        return ""
+    if isinstance(val, float) and val.is_integer():
+        return str(int(val))
+    return str(val).strip()
 
 
 def parse_stimulus_upload(payload: bytes, filename: str, paradigm: str) -> dict:
@@ -54,18 +64,16 @@ def parse_stimulus_upload(payload: bytes, filename: str, paradigm: str) -> dict:
 
     for idx, row in enumerate(df.itertuples(index=False), 1):
         rec = dict(zip(cols, row))
-        word = str(rec.get(word_col, "") if rec.get(word_col) is not None else "").strip()
-        if not word or word.lower() == "nan":
+        word = _clean_cell(rec.get(word_col))
+        if not word:
             warnings.append(f"第 {idx} 行刺激词为空，已跳过。")
             continue
         if len(word) > 80:
             raise ValueError(f"第 {idx} 行刺激词超过 80 字，请精简。")
 
-        cond = (
-            str(rec.get(cond_col, "")).strip()
-            if cond_col and rec.get(cond_col) is not None and str(rec.get(cond_col)).strip().lower() != "nan"
-            else "自定义"
-        )
+        cond = _clean_cell(rec.get(cond_col)) if cond_col else ""
+        if not cond:
+            cond = "自定义"
         if len(cond) > 40:
             raise ValueError(f"第 {idx} 行条件名称超过 40 字。")
         if cond not in seen_conditions:
@@ -73,38 +81,36 @@ def parse_stimulus_upload(payload: bytes, filename: str, paradigm: str) -> dict:
 
         item: dict = {"id": f"stim_{idx:03d}", "word": word, "condition": cond}
         if paradigm == "recognition":
-            raw_type = (
-                str(rec.get(type_col, "")).strip().lower()
-                if type_col and rec.get(type_col) is not None
-                else ""
-            )
+            raw_type = _clean_cell(rec.get(type_col)).lower() if type_col else ""
             if raw_type in {"old", "study", "target", "旧", "旧词", "学习"}:
                 item["item_type"] = "old"
             elif raw_type in {"new", "foil", "lure", "新", "新词", "干扰"}:
                 item["item_type"] = "new"
             else:
-                item["item_type"] = "old" if idx % 2 == 1 else "new"
-        if key_col and rec.get(key_col) is not None:
-            raw_key = str(rec.get(key_col)).strip().lower()
-            if raw_key and raw_key != "nan":
+                raise ValueError(f"第 {idx} 行缺少有效的新旧词标签，请在 item_type 列明确填写 old 或 new")
+        if key_col:
+            raw_key = _clean_cell(rec.get(key_col)).lower()
+            if raw_key:
                 if raw_key in {"none", "null", "无", "不按"}:
-                    item["correct_key"] = None
+                    raise ValueError(f"第 {idx} 行不能指定抑制反应，请使用有效按键或将按键列留空")
                 elif _KEY_RE.fullmatch(raw_key):
                     item["correct_key"] = raw_key
                 else:
                     raise ValueError(f"第 {idx} 行按键「{raw_key}」无效，仅支持单个字母/数字或留空。")
-        if hex_col and rec.get(hex_col) is not None:
-            raw_hex = str(rec.get(hex_col)).strip().lower()
-            if raw_hex and raw_hex != "nan":
+        if hex_col:
+            raw_hex = _clean_cell(rec.get(hex_col)).lower()
+            if raw_hex:
                 if _HEX_RE.fullmatch(raw_hex):
                     item["color_hex"] = raw_hex
                 else:
-                    warnings.append(f"第 {idx} 行色值「{raw_hex}」不是 #RRGGBB 格式，已忽略。")
+                    raise ValueError(f"第 {idx} 行色值「{raw_hex}」应为 #RRGGBB 格式")
         items.append(item)
 
     if len(items) < 2:
         raise ValueError("有效刺激材料少于 2 条，无法用于实验。")
     if paradigm == "recognition":
+        if len({item["word"] for item in items}) != len(items):
+            raise ValueError("再认词表中每个词只能出现一次，不能重复或同时标为新旧词")
         n_old = sum(1 for x in items if x.get("item_type") == "old")
         n_new = len(items) - n_old
         if n_old < 2 or n_new < 2:

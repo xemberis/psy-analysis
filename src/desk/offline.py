@@ -19,6 +19,12 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 MAX_IMAGE_BYTES = 256 * 1024
 MAX_IMAGES_BYTES = 2 * 1024 * 1024
+_IMAGE_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+_DATA_URI_RE = re.compile(r"data:image/(png|jpeg);base64,([A-Za-z0-9+/=]+)")
+_ITEM_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,39}")
+_RECEIPT_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,80}")
+_PARTICIPANT_SURVEY_RE = re.compile(r"[A-Za-z0-9_-]{2,80}")
+_PARTICIPANT_EXP_RE = re.compile(r"[A-Za-z0-9_-]{8,80}")
 
 
 def clean_images(value) -> list[dict]:
@@ -31,13 +37,13 @@ def clean_images(value) -> list[dict]:
         identifier, data = image.get("id"), image.get("data")
         if (
             not isinstance(identifier, str)
-            or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", identifier)
+            or not _IMAGE_ID_RE.fullmatch(identifier)
             or identifier in seen
         ):
             raise ValueError("图片编号需以字母开头且不能重复")
         if not isinstance(data, str) or len(data) > MAX_IMAGE_BYTES * 4 // 3 + 100:
             raise ValueError("单张图片不能超过 256 KB")
-        matched = re.fullmatch(r"data:image/(png|jpeg);base64,([A-Za-z0-9+/=]+)", data)
+        matched = _DATA_URI_RE.fullmatch(data)
         if not matched:
             raise ValueError("只支持本地 PNG 或 JPEG 图片")
         try:
@@ -57,17 +63,25 @@ def clean_images(value) -> list[dict]:
                     )
                 check.verify()
             with Image.open(io.BytesIO(raw)) as source:
-                plain = ImageOps.exif_transpose(source).convert(
-                    "RGBA" if matched[1] == "png" else "RGB"
-                )
-                output = io.BytesIO()
-                plain.save(
-                    output,
-                    format="PNG" if matched[1] == "png" else "JPEG",
-                    **({"quality": 95} if matched[1] == "jpeg" else {}),
-                )
-                encoded = output.getvalue()
-                width, height = plain.size
+                transposed = ImageOps.exif_transpose(source)
+                plain = None
+                try:
+                    plain = transposed.convert(
+                        "RGBA" if matched[1] == "png" else "RGB"
+                    )
+                    output = io.BytesIO()
+                    plain.save(
+                        output,
+                        format="PNG" if matched[1] == "png" else "JPEG",
+                        **({"quality": 95} if matched[1] == "jpeg" else {}),
+                    )
+                    encoded = output.getvalue()
+                    width, height = plain.size
+                finally:
+                    if plain is not None and plain is not transposed and plain is not source:
+                        plain.close()
+                    if transposed is not source:
+                        transposed.close()
         except (
             UnidentifiedImageError,
             OSError,
@@ -102,17 +116,35 @@ def stamp():
     return datetime.now(timezone.utc).isoformat()
 
 
+_SURVEY_SYSTEM_COLUMNS = frozenset({
+    "participant_id", "receipt_id", "collection_status", "duration_ms",
+    "design_id", "design_version",
+})
+
+
+def check_survey_ids(items: list[dict]) -> None:
+    conflicts = [
+        str(item["id"]) for item in items
+        if str(item["id"]).casefold() in _SURVEY_SYSTEM_COLUMNS
+    ]
+    if conflicts:
+        raise ValueError(
+            "问卷题号与回收系统字段冲突：" + "、".join(conflicts)
+            + "。请改用 Q1 等题号后另存新版本。旧作答请保留原文件，核对题号映射后再处理。"
+        )
+
+
 def clean_design(value: dict) -> dict:
     if not isinstance(value, dict):
         raise ValueError("研究设计应为对象")  # noqa: TRY004 - Request validation uses the shared 400 handler.
-    d = copy.deepcopy(value)
+    d = value
     kind = d.get("kind", "survey")
     if kind not in {"survey", "experiment"}:
         raise ValueError("请选择问卷或反应实验")
     if kind == "experiment" and d.get("engine") == "jspsych_v8":
         from .experiment.schema import clean_jspsych_design
 
-        return clean_jspsych_design(d)
+        return clean_jspsych_design(copy.deepcopy(d))
     title = str(d.get("title", "")).strip()
     if not title or len(title) > 200:
         raise ValueError("请填写不超过 200 字的设计名称")
@@ -135,7 +167,7 @@ def clean_design(value: dict) -> dict:
             key = str(item.get("id", f"Q{i + 1}"))
             text = str(item.get("text", "")).strip()
             lo, hi = item.get("min", 1), item.get("max", 5)
-            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,39}", key) or key in seen:
+            if not _ITEM_ID_RE.fullmatch(key) or key in seen:
                 raise ValueError("题号需以字母开头，且不得重复")
             if not text or len(text) > 2000:
                 raise ValueError("题干不能为空且需在 2000 字以内")
@@ -152,6 +184,7 @@ def clean_design(value: dict) -> dict:
                     "dimension": str(item.get("dimension", "总分"))[:80],
                 }
             )
+        check_survey_ids(items)
         result["items"] = items
     else:
         trials = d.get("trials", [])
@@ -241,6 +274,8 @@ def clean_design(value: dict) -> dict:
 
 
 def export_page(pid: str, sid: str, design: dict) -> str:
+    if design.get("kind") == "survey":
+        check_survey_ids(design["items"])
     if design.get("engine") == "jspsych_v8":
         from .experiment.exporter import export_jspsych_offline_html
 
@@ -303,6 +338,33 @@ def _assignment_fields(design, receipt):
     }
 
 
+def _legacy_observations(receipt, survey_item_ids):
+    """Compare the stored observations, ignoring export-only timestamps and labels."""
+
+    def timing(value):
+        if type(value) in {int, float} and abs(value) <= 86400000:
+            return float(value)
+        return value
+
+    duration = timing(receipt.get("duration_ms"))
+    if survey_item_ids is not None:
+        observations = receipt.get("answers")
+        if isinstance(observations, dict):
+            observations = {
+                item: value for item, value in observations.items()
+                if value is not None or item not in survey_item_ids
+            }
+    else:
+        observations = receipt.get("trials")
+        if isinstance(observations, list):
+            observations = [
+                [trial.get("index"), trial.get("response"), timing(trial.get("rt_ms"))]
+                if isinstance(trial, dict) else trial
+                for trial in observations
+            ]
+    return json.dumps([receipt.get("status"), duration, observations], sort_keys=True)
+
+
 def receipt_frame(
     project: dict, sid: str, receipts: list[dict]
 ) -> tuple[pd.DataFrame, list[dict], dict]:
@@ -322,8 +384,9 @@ def receipt_frame(
         return verify_v2_receipts(project, sid, receipts)
     existing = set(project.get("collection_receipts", []))
     registry = project.get("collection_versions", {})
-    seen, rows, accepted, duplicate, interrupted = set(), [], [], 0, 0
+    rows, accepted, duplicate, interrupted = [], [], 0, 0
     batch_identities = {}
+    batch_revisions = {}
     source_design = None
 
     def latest_first(record):
@@ -352,13 +415,18 @@ def receipt_frame(
             raise ValueError("找不到结果对应的设计版本")
         if source_design and source_design != (did, version):
             raise ValueError("不同设计版本请分别导入，以便核对量尺与试次")
+        if not source_design and design["kind"] == "survey":
+            check_survey_ids(design["items"])
+            survey_item_ids = {i["id"] for i in design["items"]}
         source_design = (did, version)
         rid, participant = receipt.get("receipt_id"), receipt.get("participant_id")
-        if not isinstance(rid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", rid):
+        if not isinstance(rid, str) or not _RECEIPT_ID_RE.fullmatch(rid):
             raise ValueError("结果缺少有效作答编号")
-        if not isinstance(participant, str) or not re.fullmatch(
-            r"[A-Za-z0-9_-]{8,80}", participant
-        ):
+        # Bundled surveys share the exact jsPsych ID, including its leading zeros.
+        participant_re = (
+            _PARTICIPANT_SURVEY_RE if design["kind"] == "survey" else _PARTICIPANT_EXP_RE
+        )
+        if not isinstance(participant, str) or not participant_re.fullmatch(participant):
             raise ValueError("结果缺少有效匿名参与者编号")
         assignment_fields = (
             _assignment_fields(design, receipt)
@@ -366,16 +434,24 @@ def receipt_frame(
             else {}
         )
         identity = (participant, tuple(assignment_fields.items()))
-        if rid in seen:
-            if batch_identities[rid] != identity:
-                raise ValueError("同一作答编号的参与者或分组记录不一致")
-            duplicate += 1
-            continue
-        seen.add(rid)
-        batch_identities[rid] = identity
         record_revision = receipt.get("record_revision", 1)
         if type(record_revision) is not int or not 1 <= record_revision <= 100000:
             raise ValueError("作答记录修订号无效")
+        revision_key = (rid, record_revision)
+        if rid in batch_identities:
+            if batch_identities[rid] != identity:
+                raise ValueError("同一作答编号的参与者或分组记录不一致")
+            same_revision = batch_revisions.setdefault(revision_key, receipt)
+            if same_revision is not receipt:
+                item_ids = survey_item_ids if design["kind"] == "survey" else None
+                if _legacy_observations(same_revision, item_ids) != _legacy_observations(
+                    receipt, item_ids
+                ):
+                    raise ValueError("同一作答编号的相同修订号存在内容冲突，请核对原文件。")
+            duplicate += 1
+            continue
+        batch_identities[rid] = identity
+        batch_revisions[revision_key] = receipt
         prior = registry.get(rid)
         if prior and (
             prior.get("participant_id") != participant
@@ -420,9 +496,7 @@ def receipt_frame(
         }
         if design["kind"] == "survey":
             answers = receipt.get("answers")
-            if not isinstance(answers, dict) or set(answers) - {
-                i["id"] for i in design["items"]
-            }:
+            if not isinstance(answers, dict) or set(answers) - survey_item_ids:
                 raise ValueError("问卷答案包含未知题号")
             for item in design["items"]:
                 answer = answers.get(item["id"])

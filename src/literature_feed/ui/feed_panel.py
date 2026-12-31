@@ -21,6 +21,8 @@ from typing import Any, Dict, List, Optional
 
 import streamlit as st
 
+from src.utils.atomic_files import atomic_write_bytes
+from src.utils.cache_manager import _is_link
 from ..paths import DOMAIN_WEIGHTS_PATH, METHOD_WEIGHTS_PATH, TRENDING_WEIGHTS_PATH
 from ..scheduler.bootstrap_check import (
     evaluate as bootstrap_evaluate,
@@ -838,13 +840,14 @@ def _save_domain_weights(
     }
 
     target = DOMAIN_WEIGHTS_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".yaml.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("# 心理学构念 IO / HR / OB 加权配置（UI 自动保存）\n")
-        f.write(f"# 保存时间：{datetime.now(timezone.utc).isoformat(timespec='seconds')}\n\n")
-        yaml.safe_dump(payload, f, allow_unicode=True, sort_keys=False)
-    tmp.replace(target)
+    if _is_link(target.parent) or _is_link(target):
+        raise ValueError("域权重文件路径不可为符号链接或目录联接。")
+    content = (
+        "# 心理学构念 IO / HR / OB 加权配置（UI 自动保存）\n"
+        f"# 保存时间：{datetime.now(timezone.utc).isoformat(timespec='seconds')}\n\n"
+        + yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+    )
+    atomic_write_bytes(target, content.encode("utf-8"))
 
 
 def _save_method_weights(
@@ -880,10 +883,11 @@ def _save_method_weights(
     }
 
     target = target_path or METHOD_WEIGHTS_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".yaml.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("# 心理学研究方法加权配置（UI 自动保存）\n")
-        f.write(f"# 保存时间：{datetime.now(timezone.utc).isoformat(timespec='seconds')}\n\n")
-        yaml.safe_dump(payload, f, allow_unicode=True, sort_keys=False)
-    tmp.replace(target)
+    if _is_link(target.parent) or _is_link(target):
+        raise ValueError("研究方法权重文件路径不可为符号链接或目录联接。")
+    content = (
+        "# 心理学研究方法加权配置（UI 自动保存）\n"
+        f"# 保存时间：{datetime.now(timezone.utc).isoformat(timespec='seconds')}\n\n"
+        + yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+    )
+    atomic_write_bytes(target, content.encode("utf-8"))

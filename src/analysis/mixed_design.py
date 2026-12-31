@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from .group_sample import welch_pair
 from .within_subject import _row_generator, spherical_residuals
 
 
@@ -67,18 +68,11 @@ def _mixed_comparisons(blocks):
     for t in range(k):
         for a, b in combinations(range(len(blocks)), 2):
             x, y = blocks[a][:, t], blocks[b][:, t]
+            contrast = welch_pair(x, y)
+            if contrast is None:
+                continue
+            diff, t_value, df, p, vx, vy = contrast
             n, m = len(x), len(y)
-            if min(n, m) < 2:
-                continue
-            vx, vy = x.var(ddof=1), y.var(ddof=1)
-            u, v = vx/n, vy/m
-            se2 = u + v
-            if not np.isfinite(se2) or se2 <= 0:
-                continue
-            df = 1 / ((u/se2)**2/(n-1) + (v/se2)**2/(m-1))
-            diff = x.mean()-y.mean()
-            t_value = diff / np.sqrt(se2)
-            p = float(2*stats.t.sf(abs(t_value), df))
             sd = np.sqrt(((n-1)*vx+(m-1)*vy)/(n+m-2))
             rows.append((t+1, a+1, b+1, diff, t_value, df, p, min(1., total*p), diff/sd))
     return pd.DataFrame(rows, columns=["wave", "first", "second", "diff", "t", "df", "p", "bonf", "d"])
@@ -99,8 +93,7 @@ def mixed_test(matrix, groups, level=.95, repeats=0, seed=42):
     g = len(np.unique(codes))
     if g < 2 or n <= g or not np.array_equal(np.unique(codes), np.arange(g)):
         raise ValueError("Invalid groups")
-    x = x - x[0, 0]
-    blocks = [x[codes == j] for j in range(g)]
+    blocks = [x[codes == j] - x[0, 0] for j in range(g)]
     effect, errors = _mixed_sums([block[None] for block in blocks])
     numerator, denominator = effect[0], errors[0]
     overall = numerator.sum() + denominator[0] + denominator[1]
@@ -131,5 +124,7 @@ def mixed_test(matrix, groups, level=.95, repeats=0, seed=42):
                          sphericity_p=sph["p"] if j and sph else None,
                          adjusted=int(use_gg), report_df1=eps*df1, report_df2=eps*df2,
                          report_p=pgg if use_gg else p))
-    pairs = _mixed_comparisons(blocks) if rows[2]["report_p"] < .05 else pd.DataFrame()
+    pairs = pd.DataFrame()
+    if rows[2]["report_p"] < .05:
+        pairs = _mixed_comparisons([x[codes == j] for j in range(g)])
     return pd.DataFrame(rows), pairs, sph

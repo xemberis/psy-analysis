@@ -228,3 +228,62 @@ def test_filter_by_values_reports_missing_configuration_and_column(survey_df):
 
     assert no_values.success is False and no_values.df is None
     assert missing_col.success is False and missing_col.df is None
+
+
+def test_wave44_compute_formula_safe_arithmetic_and_blocks_injection():
+    df = pd.DataFrame({"Q1": [2.0, 4.0], "Q2": [6.0, 8.0]})
+
+    # Legitimate arithmetic formulas work
+    r1 = compute_formula(df, "avg", "(Q1 + Q2) / 2")
+    assert r1.success is True and r1.df["avg"].tolist() == [4.0, 6.0]
+
+    r2 = compute_formula(df, "neg", "-Q1")
+    assert r2.success is True and r2.df["neg"].tolist() == [-2.0, -4.0]
+
+    r3 = compute_formula(df, "sq", "Q1 ** 2")
+    assert r3.success is True and r3.df["sq"].tolist() == [4.0, 16.0]
+
+    # Code injection, attribute traversal, @local access, and exponent DoS are blocked
+    for malicious in (
+        "__import__('os').system('echo pwned')",
+        "@os.system('echo pwned')",
+        "Q1.__class__",
+        "Q1.sum()",
+        "Q1[0]",
+        "Q1 ** 1000",
+        "10 ** 100000",
+        "True + Q1",
+    ):
+        res = compute_formula(df, "out", malicious)
+        assert res.success is False and res.df is None, f"Should reject: {malicious}"
+
+
+def test_wave45_filter_by_condition_safe_ast_and_blocks_rce():
+    df = pd.DataFrame(
+        {
+            "age": [15, 22, 40, 70],
+            "group": ["A", "B", "A", "C"],
+            "score": [50, 80, 90, 60],
+        }
+    )
+
+    # Chained comparison, and/or/not, in/not in, string equality, bitwise &/|/~
+    assert filter_by_condition(df, "18 < age < 65").df.index.tolist() == [1, 2]
+    assert filter_by_condition(df, "group == 'A' and score >= 80").df.index.tolist() == [2]
+    assert filter_by_condition(df, "group == 'B' or score < 55").df.index.tolist() == [0, 1]
+    assert filter_by_condition(df, "not (age < 30)").df.index.tolist() == [2, 3]
+    assert filter_by_condition(df, "group in ['A', 'C']").df.index.tolist() == [0, 2, 3]
+    assert filter_by_condition(df, "group not in ('A', 'C')").df.index.tolist() == [1]
+    assert filter_by_condition(df, "(age > 20) & ~(group == 'C')").df.index.tolist() == [1, 2]
+
+    # RCE / injection payloads & non-boolean top-level rejected
+    for malicious in (
+        "__import__('os').system('echo pwn')",
+        "age.__class__",
+        "@os.system('echo pwn')",
+        "age.mean() > 0",
+        "age[0] > 0",
+        "age + 1",
+    ):
+        res = filter_by_condition(df, malicious)
+        assert res.success is False and res.df is None, f"Should reject: {malicious}"

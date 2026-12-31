@@ -1,6 +1,85 @@
-"""Small non-executing BibTeX importer with balanced value parsing."""
+"""Local citation identity and non-executing BibTeX parsing."""
 
+from collections import defaultdict
 import re
+
+
+CITATION_MARKER = re.compile(r"\[@([^\]\s]+)\]")
+
+
+def citation_markers(sections):
+    return {
+        marker
+        for text in sections.values()
+        for marker in CITATION_MARKER.findall(str(text))
+    }
+
+
+def citation_index(entries):
+    """Map an ID or key to every matching entry and its one-based reference number."""
+    index = defaultdict(list)
+    for position, entry in enumerate(entries, 1):
+        for marker in {entry["id"], entry.get("key", "")} - {""}:
+            index[marker].append((position, entry))
+    return dict(index)
+
+
+def reject_new_citation_conflicts(before, after):
+    """Existing ambiguous markers may be repaired, but writes cannot add a target."""
+    previous = citation_index(before)
+    for marker, matches in citation_index(after).items():
+        if len(matches) <= 1:
+            continue
+        previous_ids = {entry["id"] for _, entry in previous.get(marker, [])}
+        if any(entry["id"] not in previous_ids for _, entry in matches):
+            raise ValueError(f"文献引用标记冲突（{marker}），请使用其他引用键。")
+
+
+def preserve_cited_entries(sections, before, after):
+    """A library edit must preserve the target of each resolved manuscript citation."""
+    markers = citation_markers(sections)
+    if not markers:
+        return
+    previous, updated = citation_index(before), citation_index(after)
+    for marker in sorted(markers):
+        old = previous.get(marker, [])
+        if len(old) != 1:
+            continue
+        new = updated.get(marker, [])
+        if len(new) != 1 or old[0][1]["id"] != new[0][1]["id"]:
+            raise ValueError(
+                f"论文正文仍引用 [@{marker}]。请先在正文替换或移除该标记并保存，再改键或删除文献。"
+            )
+
+
+def apa_year_labels(entries):
+    """Disambiguate ordinary four-digit years for the same ordered authors."""
+    groups = defaultdict(list)
+    manually_labeled = set()
+    for position, entry in enumerate(entries, 1):
+        authors = tuple(
+            " ".join(author.split()).casefold() for author in entry["authors"] if author.strip()
+        )
+        match = re.fullmatch(r"([0-9]{4})([A-Za-z]+)?", entry["year"])
+        if authors and match:
+            group_key = authors, match[1]
+            if match[2]:
+                manually_labeled.add(group_key)
+            else:
+                groups[group_key].append((entry["title"].strip().casefold(), position))
+
+    labels = {}
+    for group_key, group in groups.items():
+        if (
+            group_key in manually_labeled
+            or not 2 <= len(group) <= 26
+            or len({title for title, _ in group}) != len(group)
+        ):
+            continue
+        _, year = group_key
+        for i, (_, position) in enumerate(sorted(group)):
+            labels[position] = f"{year}{chr(ord('a') + i)}"
+    return labels
 
 
 def parse_bibtex(text):

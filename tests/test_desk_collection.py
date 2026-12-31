@@ -263,3 +263,22 @@ def test_api_roundtrip_partial_then_complete_replaces_without_duplicate(tmp_path
 def test_invalid_design(d):
     with pytest.raises(ValueError):
         clean_design(d)
+
+
+def test_oversized_receipt_batch_rejected_fast(tmp_path):
+    from src.desk.collection import _split_bundle_receipts
+
+    oversized = [{"schema": "psy-local-bundle-v1"}] * 501
+    with pytest.raises(ValueError, match="1 至 500"):
+        _split_bundle_receipts({"id": "p", "studies": []}, "s", oversized)
+
+    c, _, p = client(tmp_path)
+    sid = p["studies"][0]["id"]
+    prefix = f"/projects/{p['id']}/studies/{sid}"
+    with pytest.raises(ValueError, match="1 至 500"):
+        c.post(prefix + "/receipts/preview", json={"receipts": oversized})
+    with pytest.raises(ValueError, match="1 至 500"):
+        c.post(
+            prefix + "/receipts",
+            json={"revision": p["revision"], "receipts": oversized},
+        )

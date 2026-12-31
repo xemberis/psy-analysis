@@ -122,6 +122,62 @@ def test_cache_clear_reports_os_errors(tmp_path, monkeypatch):
     assert "locked" in result["errors"][0]
 
 
+def test_cache_clear_and_dir_size_skip_symlink_or_junction(tmp_path, monkeypatch):
+    import os
+
+    outside = tmp_path / "outside_secret"
+    outside.mkdir()
+    secret = outside / "important.txt"
+    secret.write_bytes(b"x" * 1024)
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    linked_cache = data_dir / "cache"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(linked_cache))
+    else:
+        os.symlink(outside, linked_cache, target_is_directory=True)
+
+    rmtree_called = []
+    monkeypatch.setattr(
+        privacy_ethics.shutil,
+        "rmtree",
+        lambda p, *a, **kw: rmtree_called.append(p),
+    )
+
+    try:
+        assert privacy_ethics._dir_size(str(linked_cache)) == 0
+        result = privacy_ethics.clear_cache(str(tmp_path), targets=["data/cache"])
+        assert result["cleared"] == []
+        assert len(result["errors"]) == 1
+        assert "data/cache" in result["errors"][0]
+        assert rmtree_called == []
+        assert secret.exists()
+    finally:
+        if linked_cache.exists() or linked_cache.is_symlink():
+            os.rmdir(linked_cache) if os.name == "nt" else linked_cache.unlink()
+
+
+def test_dir_size_skips_linked_child_entries(tmp_path, monkeypatch):
+    cache = tmp_path / "data" / "cache"
+    nested = cache / "linked_sub"
+    nested.mkdir(parents=True)
+    real_file = cache / "real.bin"
+    linked_file = cache / "alias.bin"
+    hidden_file = nested / "nested.bin"
+    real_file.write_bytes(b"a" * 100)
+    linked_file.write_bytes(b"b" * 500)
+    hidden_file.write_bytes(b"c" * 700)
+
+    monkeypatch.setattr(
+        privacy_ethics,
+        "_is_link",
+        lambda p: Path(p) in {nested, linked_file},
+    )
+    assert privacy_ethics._dir_size(str(cache)) == 100
+
+
 @pytest.fixture
 def isolated_archive(tmp_path, monkeypatch):
     root = tmp_path / "archive"
@@ -276,3 +332,155 @@ def test_feedback_package_and_log_cleanup(isolated_usage_logs, tmp_path, monkeyp
 
     usage_logger.clear_logs()
     assert list(isolated_usage_logs.glob("*.jsonl")) == []
+
+
+def test_usage_logger_clear_logs_skips_linked_dir_and_files(tmp_path, monkeypatch):
+    import os
+
+    outside = tmp_path / "outside_logs"
+    outside.mkdir()
+    secret = outside / "usage_events_20260101.jsonl"
+    secret.write_text('{"event":"keep"}\n', encoding="utf-8")
+
+    linked_dir = tmp_path / "linked_logs"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(linked_dir))
+    else:
+        os.symlink(outside, linked_dir, target_is_directory=True)
+
+    monkeypatch.setattr(usage_logger, "_log_dir", lambda: linked_dir)
+    try:
+        usage_logger.clear_logs()
+        assert secret.exists()
+    finally:
+        if linked_dir.exists() or linked_dir.is_symlink():
+            os.rmdir(linked_dir) if os.name == "nt" else linked_dir.unlink()
+
+    real_dir = tmp_path / "real_logs"
+    real_dir.mkdir()
+    real_log = real_dir / "usage_events_20260101.jsonl"
+    linked_log = real_dir / "alias.jsonl"
+    real_log.write_text('{"event":"rm"}\n', encoding="utf-8")
+    linked_log.write_text('{"event":"keep"}\n', encoding="utf-8")
+
+    monkeypatch.setattr(usage_logger, "_log_dir", lambda: real_dir)
+    monkeypatch.setattr(usage_logger, "_is_link", lambda p: Path(p) == linked_log)
+    usage_logger.clear_logs()
+    assert not real_log.exists()
+    assert linked_log.exists()
+
+
+def test_feedback_logger_clear_skips_linked_dir_and_files(tmp_path, monkeypatch):
+    import os
+    from src.utils import feedback_logger
+
+    outside = tmp_path / "outside_fb"
+    outside.mkdir()
+    secret = outside / "fb.jsonl"
+    secret.write_text('{"a":1}\n', encoding="utf-8")
+
+    linked_dir = tmp_path / "linked_fb"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(linked_dir))
+    else:
+        os.symlink(outside, linked_dir, target_is_directory=True)
+
+    try:
+        assert feedback_logger.clear_feedback_logs(linked_dir) == 0
+        assert secret.exists()
+    finally:
+        if linked_dir.exists() or linked_dir.is_symlink():
+            os.rmdir(linked_dir) if os.name == "nt" else linked_dir.unlink()
+
+    real_dir = tmp_path / "real_fb"
+    real_dir.mkdir()
+    real_f = real_dir / "one.jsonl"
+    linked_f = real_dir / "alias.jsonl"
+    real_f.write_text('{"x":1}\n', encoding="utf-8")
+    linked_f.write_text('{"y":2}\n', encoding="utf-8")
+    monkeypatch.setattr(feedback_logger, "_is_link", lambda p: Path(p) == linked_f)
+    assert feedback_logger.clear_feedback_logs(real_dir) == 1
+    assert not real_f.exists()
+    assert linked_f.exists()
+
+
+def test_usage_logger_days_le_zero_non_dict_jsonl_and_symlink_guards(tmp_path, monkeypatch):
+    from datetime import date
+
+    missing_dir = tmp_path / "does_not_exist"
+    monkeypatch.setattr(usage_logger, "_LOG_DIR", missing_dir)
+    # Readers must not create missing dir
+    assert usage_logger.get_usage_summary(days=7)["total_events"] == 0
+    assert not missing_dir.exists()
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    monkeypatch.setattr(usage_logger, "_LOG_DIR", log_dir)
+    monkeypatch.setattr(usage_logger, "_ALERTED", set())
+    day = date.today().strftime("%Y%m%d")
+    ufile = log_dir / f"usage_events_{day}.jsonl"
+    efile = log_dir / f"error_events_{day}.jsonl"
+    ufile.write_text('123\n["arr"]\n{"event":"ok"}\n', encoding="utf-8")
+    efile.write_text('true\n{"error":"boom"}\n', encoding="utf-8")
+
+    # Non-dict JSONL lines skipped cleanly; dict lines counted
+    assert usage_logger.get_usage_summary(days=7)["total_events"] == 1
+    assert usage_logger.get_error_summary(days=7)["total_errors"] == 1
+    # days <= 0 returns empty summary instead of all files
+    assert usage_logger.get_usage_summary(days=0)["total_events"] == 0
+    assert usage_logger.get_error_summary(days=-1)["total_errors"] == 0
+
+    # Linked dir rejected on both read and write
+    monkeypatch.setattr(usage_logger, "_is_link", lambda p: Path(p) == log_dir)
+    before = ufile.read_text(encoding="utf-8")
+    usage_logger.log_event("should_skip")
+    assert ufile.read_text(encoding="utf-8") == before
+    assert usage_logger.get_usage_summary(days=7)["total_events"] == 0
+
+
+def test_feedback_logger_save_session_atomic_and_rejects_links(tmp_path, monkeypatch):
+    from src.utils import feedback_logger
+
+    fb_dir = tmp_path / "fb"
+    logger = feedback_logger.FeedbackLogger(log_dir=fb_dir)
+    logger.log_page_visit("home")
+    saved = logger.save_session()
+    assert saved.exists()
+    assert json.loads(saved.read_text(encoding="utf-8").strip())["page"] == "home"
+
+    monkeypatch.setattr(feedback_logger, "_is_link", lambda p: Path(p) == fb_dir)
+    with pytest.raises(OSError, match="符号链接"):
+        logger.save_session()
+
+
+def test_export_feedback_package_rejects_linked_dir_and_files(tmp_path, monkeypatch):
+    out_dir = tmp_path / "pkg"
+    monkeypatch.setattr(usage_logger, "_is_link", lambda p: Path(p) == out_dir)
+    with pytest.raises(OSError, match="符号链接"):
+        usage_logger.export_feedback_package(out_dir)
+
+    out_dir.mkdir()
+    target = out_dir / "README.md"
+    monkeypatch.setattr(usage_logger, "_is_link", lambda p: Path(p) == target)
+    with pytest.raises(OSError, match="符号链接"):
+        usage_logger.export_feedback_package(out_dir)
+
+
+def test_wave46_archive_manager_rejects_oversized_files(isolated_archive, monkeypatch):
+    df = pd.DataFrame({"score": [1, 2], "group": ["a", "b"]})
+    saved = archive_manager.archive_analysis(
+        df, {"test_type": "ttest", "test_name_zh": "T"}, "# report", {"alpha": 0.05}
+    )
+    aid = saved["archive_id"]
+
+    # Oversized data file rejected by _read_checked
+    monkeypatch.setattr(archive_manager, "_MAX_DATA_BYTES", 8)
+    with pytest.raises(ValueError, match="大小上限"):
+        archive_manager.load_archive(aid, include_data=True, include_report=False)
+
+    # Oversized index / params handled cleanly via _MAX_META_BYTES
+    monkeypatch.setattr(archive_manager, "_MAX_DATA_BYTES", 100 * 1024 * 1024)
+    monkeypatch.setattr(archive_manager, "_MAX_META_BYTES", 8)
+    assert archive_manager.list_archives() == []

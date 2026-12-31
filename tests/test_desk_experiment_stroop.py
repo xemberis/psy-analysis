@@ -296,15 +296,16 @@ def test_full_api_stroop_loop_dryrun_stats_paper_and_backup(tmp_path):
         # Poll until run succeeds
         import time
 
-        for _ in range(80):
-            cur = client.get(f"/v1/projects/{pid}").json()
-            run_obj = cur["studies"][0]["runs"][0]
+        deadline = time.monotonic() + 30
+        while True:
+            proj = client.get(f"/v1/projects/{pid}").json()
+            run_obj = proj["studies"][0]["runs"][0]
             if run_obj["status"] == "success":
-                proj = cur
                 break
             assert run_obj["status"] in ("queued", "running"), run_obj
+            if time.monotonic() >= deadline:
+                pytest.fail(f"Stroop 分析 30 秒内未完成，最后状态为 {run_obj['status']}")
             time.sleep(0.1)
-        assert proj["studies"][0]["runs"][0]["status"] == "success"
 
         # 9. Add run to paper & generate living Methods + Results draft
         ref_resp = client.post(
@@ -316,6 +317,19 @@ def test_full_api_stroop_loop_dryrun_stats_paper_and_backup(tmp_path):
 
         sections = draft_sections(proj)
         assert "Stroop" in sections["methods"]
+        assert "前后测" not in sections["results"]
+        assert " − ".join(rec_plan["variables"]) in sections["results"]
+        assert all("合成演练" in sections[k] for k in ("methods", "results"))
+        from src.desk.publication import export_parts, fingerprint, paper_status
+        import copy
+        marked = copy.deepcopy(proj)
+        marked["paper"]["sections"] = {"methods": "手工改写文本"}
+        marked["paper"]["review_fingerprint"] = fingerprint(marked)
+        assert not paper_status(marked)["can_export"]
+        assert paper_status(marked)["refs"][0]["provenance"]["synthetic"]
+        assert marked["studies"][0]["runs"][0]["synthetic"]
+        with pytest.raises(ValueError, match="合成演练"):
+            export_parts(marked)
         assert "jsPsych 8" in sections["methods"]
         assert "数据预处理与排除" in sections["methods"]
         assert "[待研究者补充]" in sections["methods"]
@@ -331,6 +345,8 @@ def test_full_api_stroop_loop_dryrun_stats_paper_and_backup(tmp_path):
         )
         assert restored.status_code == 200
         assert restored.json()["studies"][0]["designs"][0]["engine"] == "jspsych_v8"
+
+        assert "合成演练" in draft_sections(restored.json())["results"]
 
         # 11. Removing synthetic dataset is blocked while cited, succeeds after removing ref
         blocked = client.post(

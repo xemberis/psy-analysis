@@ -9,6 +9,8 @@
 """
 
 import json
+import os
+import stat
 import time
 import hashlib
 import urllib.request
@@ -17,11 +19,39 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from src.utils.atomic_files import atomic_write_bytes
+from src.utils.cache_manager import _is_link
+
 CACHE_DIR = Path(__file__).parent / ".academic_cache"
 CACHE_DIR.mkdir(exist_ok=True)
 
 API_TIMEOUT = 15
 CACHE_TTL = 604800  # 7天
+_MAX_CACHE_BYTES = 5 * 1024 * 1024
+
+
+def _read_cache_json(path: Path) -> Optional[dict]:
+    """安全读取学术缓存 JSON：拒绝符号链接/非普通文件、限制体积、校验 dict 根。"""
+    if _is_link(path.parent) or _is_link(path) or not path.exists():
+        return None
+    with open(path, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            return None
+        raw = f.read(_MAX_CACHE_BYTES + 1)
+    if len(raw) > _MAX_CACHE_BYTES:
+        return None
+    data = json.loads(raw.decode("utf-8"))
+    return data if isinstance(data, dict) else None
+
+
+def _write_cache_json(path: Path, payload: dict) -> None:
+    """拒绝链接目标并原子写入学术缓存 JSON。"""
+    if _is_link(path.parent) or _is_link(path):
+        return
+    atomic_write_bytes(
+        path,
+        json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+    )
 
 
 def search_established_scales(
@@ -82,23 +112,22 @@ def search_established_scales(
     cache_file = CACHE_DIR / f"scales_{cache_key}.json"
 
     api_results = []
-    if cache_file.exists():
-        try:
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            if time.time() - cached.get("timestamp", 0) < CACHE_TTL:
-                api_results = cached.get("results", [])
-        except Exception:
-            pass
+    try:
+        cached = _read_cache_json(cache_file)
+        if cached and time.time() - cached.get("timestamp", 0) < CACHE_TTL:
+            api_results = cached.get("results", [])
+    except Exception:
+        pass
 
     if not api_results:
         try:
             api_results = _search_crossref_scales(construct_name, domain, max_results)
-            cache_file.write_text(
-                json.dumps({
+            _write_cache_json(
+                cache_file,
+                {
                     "timestamp": time.time(),
                     "results": api_results,
-                }, ensure_ascii=False, indent=2),
-                encoding="utf-8",
+                },
             )
         except Exception:
             api_results = []
@@ -364,8 +393,10 @@ def _search_crossref_scales(
 
     results = []
     try:
+        from src.paper_writer.literature_crawler import _read_bounded_response
+
         with urllib.request.urlopen(req, timeout=API_TIMEOUT) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(_read_bounded_response(resp).decode("utf-8"))
         for item in data.get("message", {}).get("items", []):
             parsed = _parse_crossref_item(item)
             if parsed:

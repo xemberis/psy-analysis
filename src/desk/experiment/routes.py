@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Annotated
 
@@ -9,7 +10,9 @@ from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import Response
 
 from ..collection import study_in
-from ..offline import stamp
+from ..offline import check_survey_ids, stamp
+from ..table_download import safe_filename
+from .custom_blocks import validate_ending
 from .paradigms import check_experiment_design, generate_synthetic_experiment_receipts
 from .project_zip import export_jspsych_project_zip
 from .receipts import verify_v2_receipts
@@ -29,14 +32,15 @@ def list_paradigms():
 def download_jspsych_project(pid: str, sid: str, did: str, request: Request):
     study = study_in(request.app.state.service.get(pid), sid)
     design = next((d for d in study.get("designs", []) if d["id"] == did), None)
-    if design is None or design.get("engine") != "jspsych_v8":
+    if design is None or design.get("engine") != "jspsych_v8" or design.get("kind", "experiment") != "experiment":
         raise ValueError("找不到对应的 jsPsych 实验设计版本")
     payload = export_jspsych_project_zip(pid, sid, design)
+    safe_did = re.sub(r"[^A-Za-z0-9_-]", "", did[:10]) or "design"
     return Response(
         payload,
         media_type="application/zip",
         headers={
-            "Content-Disposition": f'attachment; filename="jspsych-project-{did[:10]}.zip"',
+            "Content-Disposition": f'attachment; filename="jspsych-project-{safe_did}.zip"',
             "X-Content-Type-Options": "nosniff",
         },
     )
@@ -63,7 +67,8 @@ def upload_stimuli(
 ):
     study_in(request.app.state.service.get(pid), sid)
     payload = file.file.read(MAX_STIMULUS_BYTES + 1)
-    return parse_stimulus_upload(payload, file.filename or "stimuli.csv", paradigm)
+    safe_name = safe_filename(file.filename or "stimuli.csv", "stimuli.csv")
+    return parse_stimulus_upload(payload, safe_name, paradigm)
 
 
 @router.post(STUDY + "/bundles")
@@ -95,6 +100,9 @@ def save_bundle(pid: str, sid: str, body: dict, request: Request):
         )
         if survey is None or exp is None:
             raise ValueError("所选问卷或行为实验不属于当前研究")
+        check_survey_ids(survey["items"])
+        if exp.get("paradigm") == "custom_blocks":
+            validate_ending(exp["stages"])
         bundle = {
             "id": uuid.uuid4().hex,
             "version": uuid.uuid4().hex,
@@ -126,18 +134,23 @@ def verify_pilot_receipt(pid: str, sid: str, did: str, body: dict, request: Requ
     project = request.app.state.service.get(pid)
     study = study_in(project, sid)
     design = next((d for d in study.get("designs", []) if d["id"] == did), None)
-    if design is None or design.get("engine") != "jspsych_v8":
+    if design is None or design.get("engine") != "jspsych_v8" or design.get("kind", "experiment") != "experiment":
         raise ValueError("找不到对应的 jsPsych 实验设计版本")
     receipt = body.get("receipt")
     if not isinstance(receipt, dict):
         raise ValueError("缺少试跑结果记录")
-    quick = bool(body.get("quick_pilot", receipt.get("quick_pilot", False)))
+    if receipt.get("design_id") != did:
+        raise ValueError("试跑记录与所选设计不一致")
+    quick = body.get("quick_pilot", False)
+    if not isinstance(quick, bool):
+        raise ValueError("试跑模式必须是布尔值")
     frame, accepted, summary = verify_v2_receipts(
         project,
         sid,
         [receipt],
         allow_synthetic=True,
         ignore_existing=True,
+        pilot=True,
         quick_pilot=quick,
     )
     formal = frame.loc[~frame["practice"]] if len(frame) else frame
@@ -210,7 +223,7 @@ def create_synthetic_dryrun(pid: str, sid: str, did: str, body: dict, request: R
     def apply(project):
         study = study_in(project, sid)
         design = next((d for d in study.get("designs", []) if d["id"] == did), None)
-        if design is None or design.get("engine") != "jspsych_v8":
+        if design is None or design.get("engine") != "jspsych_v8" or design.get("kind", "experiment") != "experiment":
             raise ValueError("找不到对应的 jsPsych 实验设计版本")
         receipts = generate_synthetic_experiment_receipts(
             pid, sid, design, n_participants=n_participants
@@ -268,7 +281,15 @@ def remove_synthetic_dataset(pid: str, sid: str, did: str, body: dict, request: 
         ds = next((d for d in study["datasets"] if d["id"] == did), None)
         if ds is None:
             raise KeyError("数据集不存在")
-        if not ds.get("synthetic"):
+        # A merged table may contain real participants. Only a standalone
+        # dry-run dataset and its cleaning descendants can be cleared here.
+        versions = ds.get("versions") or []
+        if (
+            not ds.get("synthetic")
+            or not versions
+            or versions[0].get("summary", {}).get("source") != "synthetic_dryrun"
+            or any((v.get("meta") or {}).get("source_type") for v in versions)
+        ):
             raise ValueError("仅允许一键清理合成演练数据集，真实研究数据不可直接删除。")
         cited = set(project.get("paper", {}).get("refs", []))
         cited_runs = [

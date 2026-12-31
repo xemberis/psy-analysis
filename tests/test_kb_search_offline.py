@@ -377,3 +377,68 @@ class TestSearchViaLlmConfigResolution:
         src = inspect.getsource(K)
         assert "from config.llm_providers import" not in src   # 悬空导入语句本体
         assert "resolve_headless_model" in src
+
+
+class TestWave37CacheIOHardening:
+    def test_kb_clear_cache_skips_linked_dir_and_files(self, tmp_path, monkeypatch):
+        import os
+
+        outside = tmp_path / "outside_kb"
+        outside.mkdir()
+        secret = outside / "api_keep.json"
+        secret.write_text('{"timestamp": 1, "results": []}', encoding="utf-8")
+
+        linked_dir = tmp_path / "linked_kb"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(linked_dir))
+        else:
+            os.symlink(outside, linked_dir, target_is_directory=True)
+
+        monkeypatch.setattr(K, "CACHE_DIR", linked_dir)
+        try:
+            assert K.clear_cache(None) is True
+            assert secret.exists()
+        finally:
+            if linked_dir.exists() or linked_dir.is_symlink():
+                os.rmdir(linked_dir) if os.name == "nt" else linked_dir.unlink()
+
+        real_dir = tmp_path / "real_kb"
+        real_dir.mkdir()
+        real_f = real_dir / "api_rm.json"
+        linked_f = real_dir / "api_alias.json"
+        real_f.write_text("{}", encoding="utf-8")
+        linked_f.write_text("{}", encoding="utf-8")
+        monkeypatch.setattr(K, "CACHE_DIR", real_dir)
+        monkeypatch.setattr(K, "_is_link", lambda p: Path(p) == linked_f)
+        assert K.clear_cache("academic_api") is True
+        assert not real_f.exists()
+        assert linked_f.exists()
+
+    def test_kb_and_academic_cache_read_write_hardening(self, tmp_path, monkeypatch):
+        from src.questionnaire import academic_literature as A
+
+        for mod, name in ((K, "kb"), (A, "acad")):
+            cache_dir = tmp_path / f"{name}_cache"
+            target = cache_dir / "entry.json"
+
+            # Atomic write & read round-trip (creates parent dir automatically)
+            mod._write_cache_json(target, {"timestamp": 123, "results": [{"k": "v"}]})
+            assert mod._read_cache_json(target) == {"timestamp": 123, "results": [{"k": "v"}]}
+
+            # Non-dict JSON returns None
+            target.write_text("[1, 2, 3]", encoding="utf-8")
+            assert mod._read_cache_json(target) is None
+
+            # Oversized JSON returns None
+            monkeypatch.setattr(mod, "_MAX_CACHE_BYTES", 16)
+            target.write_text('{"timestamp": 123, "results": [1, 2, 3]}', encoding="utf-8")
+            assert mod._read_cache_json(target) is None
+            monkeypatch.setattr(mod, "_MAX_CACHE_BYTES", 5 * 1024 * 1024)
+
+            # Symlinked target skipped on read & write
+            target.write_text('{"ok": true}', encoding="utf-8")
+            monkeypatch.setattr(mod, "_is_link", lambda p, t=target: Path(p) == t)
+            assert mod._read_cache_json(target) is None
+            mod._write_cache_json(target, {"overwritten": True})
+            assert target.read_text(encoding="utf-8") == '{"ok": true}'

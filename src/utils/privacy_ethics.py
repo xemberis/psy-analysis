@@ -10,10 +10,12 @@
 
 from __future__ import annotations
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 import re
 import os
 import shutil
+import stat
 
 
 # --- 声明文本 ---
@@ -238,6 +240,23 @@ def get_cache_dirs(project_root: str = ".") -> list[dict]:
     return result
 
 
+def _is_link(path: str | Path) -> bool:
+    """判断路径是否为符号链接或 Windows 目录联接（junction）。"""
+    p = Path(path)
+    try:
+        if p.is_symlink():
+            return True
+        is_junction = getattr(p, "is_junction", None)
+        if callable(is_junction) and is_junction():
+            return True
+        st = p.lstat()
+        return stat.S_ISLNK(st.st_mode) or bool(
+            getattr(st, "st_file_attributes", 0) & 0x400
+        )
+    except OSError:
+        return False
+
+
 def clear_cache(project_root: str = ".", targets: Optional[list[str]] = None) -> dict:
     """清理指定缓存目录。返回清理结果。"""
     all_dirs = get_cache_dirs(project_root)
@@ -249,6 +268,9 @@ def clear_cache(project_root: str = ".", targets: Optional[list[str]] = None) ->
             continue
         full_path = os.path.join(project_root, d["path"])
         try:
+            if _is_link(full_path):
+                errors.append(f"{d['path']}: 跳过符号链接或目录联接")
+                continue
             if os.path.isdir(full_path):
                 shutil.rmtree(full_path)
                 os.makedirs(full_path, exist_ok=True)
@@ -260,13 +282,22 @@ def clear_cache(project_root: str = ".", targets: Optional[list[str]] = None) ->
 
 
 def _dir_size(path: str) -> int:
-    """计算目录大小（字节）。"""
+    """计算目录大小（字节），跳过符号链接与目录联接。"""
+    if _is_link(path):
+        return 0
     total = 0
-    for dirpath, _, filenames in os.walk(path):
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        dirnames[:] = [
+            d for d in dirnames if not _is_link(os.path.join(dirpath, d))
+        ]
         for f in filenames:
             fp = os.path.join(dirpath, f)
             try:
-                total += os.path.getsize(fp)
+                if _is_link(fp):
+                    continue
+                st = os.lstat(fp)
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
             except OSError:
                 pass
     return total

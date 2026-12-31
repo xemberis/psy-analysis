@@ -29,9 +29,9 @@ interface PilotReport {
     word_label: string
     ink_color: string
     response: string | null
-    correct_response: string
+    correct_response: string | null
     outcome: string
-    rt_ms: number
+    rt_ms: number | null
   }[]
 }
 
@@ -58,6 +58,7 @@ export default function PilotRunner({ projectId, studyId, design, onClose, notif
       projectId,
       studyId,
       design,
+      pilot: true,
       quickPilot,
       onExit: onClose,
       onFinish: (receipt: StroopReceiptV2) => {
@@ -221,9 +222,9 @@ export default function PilotRunner({ projectId, studyId, design, onClose, notif
                           {t.word_label}（{t.ink_color}）
                         </td>
                         <td>{t.response ? t.response.toUpperCase() : '无'}</td>
-                        <td>{t.correct_response.toUpperCase()}</td>
+                        <td>{t.correct_response?.toUpperCase() ?? '不按键'}</td>
                         <td>{t.outcome}</td>
-                        <td>{t.rt_ms}</td>
+                        <td>{t.rt_ms ?? '—'}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -249,7 +250,7 @@ export default function PilotRunner({ projectId, studyId, design, onClose, notif
           </div>
         </div>
       ) : (
-        <div ref={stageRef} className="exp-pilot-stage" />
+        <div key="experiment-runtime" ref={stageRef} className="exp-pilot-stage" />
       )}
     </div>
   )

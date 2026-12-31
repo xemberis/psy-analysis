@@ -448,7 +448,7 @@ def catalog() -> list[dict]:
         ]
         if row["id"] in _CORRELATIONS:
             fields[0]["choices"].append(dict(value="pairwise", label="逐对完整观测"))
-        if row["id"] in {"hlm", "meta", "clpm", "lgcm"}:
+        if row["id"] in {"hlm", "meta", "clpm", "lgcm", "chi_square"}:
             fields[0]["choices"] = [dict(value="listwise", label="完整记录")]
         if row["id"] in _CONFIDENCE:
             fields.append(
@@ -718,6 +718,10 @@ def _build_plan(spec: dict):
     missing = options.get("missing_strategy", "listwise")
     if missing not in {"listwise", "pairwise", "mean_imputation"}:
         raise ValueError("缺失策略应为 listwise、pairwise 或 mean_imputation。")
+    if method == "chi_square":
+        from .categorical_reference import category_missing_policy
+
+        missing = category_missing_policy(method, missing)
     if missing == "pairwise" and method not in _CORRELATIONS:
         raise ValueError("逐对删除仅用于相关分析。")
     if method in {"hlm", "meta", "clpm", "lgcm", "sdt"} and missing != "listwise":
@@ -1115,6 +1119,11 @@ def analyze(df: pd.DataFrame, plan: dict) -> dict:
             source[name] = source[name].mask(missing_group_mask(source[name]))
     elif plan["method"] == "logistic":
         numeric = plan["variables"][1:]
+    convert_measurement = pd.to_numeric
+    if plan["method"] in {"pearson", "spearman"}:
+        from .matrix_reference import correlation_measurement
+
+        convert_measurement = correlation_measurement
     for name in numeric:
         if plan["method"] == "wilcoxon":
             from .rank_reference import signed_column
@@ -1123,12 +1132,17 @@ def analyze(df: pd.DataFrame, plan: dict) -> dict:
                 source[name], impute=execution.missing_strategy == "mean_imputation",
             )
             continue
-        converted = pd.to_numeric(source[name], errors="coerce")
+        converted = convert_measurement(source[name], errors="coerce")
         malformed = source[name].notna() & converted.isna()
         if malformed.any():
             raise ValueError(
                 f"变量「{name}」含 {int(malformed.sum())} 个非数值内容，请先完成编码或清洗。"
             )
+        if (plan["method"] in {"pearson", "spearman"} and execution.missing_strategy == "listwise"
+                and pd.api.types.is_bool_dtype(converted.dtype)):
+            # The correlation already measures selected logical columns as 0/1.
+            # Include them in full-row screening without mean-imputing logical values.
+            converted = converted.astype(float)
         source[name] = converted.replace([np.inf, -np.inf], np.nan)
     if plan["method"] == "two_way_anova":
         from .factorial_reference import factor_labels
@@ -1413,6 +1427,20 @@ def analyze(df: pd.DataFrame, plan: dict) -> dict:
         for k in ("n_before", "n_after", "rows_removed", "description_zh")
         if k in meta
     }
+    prepared_n = preprocessing.get("n_after")
+    final_screen = {"regression": "回归完整个案筛选", "paired_ttest": "完整配对筛选"}.get(plan["method"])
+    if final_screen and isinstance(prepared_n, int) and prepared_n > n:
+        description = preprocessing.get("description_zh") or ""
+        if plan["method"] == "paired_ttest" and execution.missing_strategy == "mean_imputation" and any(
+            pd.api.types.is_bool_dtype(source[name].dtype) and source[name].isna().any()
+            for name in columns
+        ):
+            description += "逻辑类型测量的缺失值不作均值插补。"
+        preprocessing.update(
+            n_after=n,
+            rows_removed=len(source) - n,
+            description_zh=f"{description}{final_screen}另排除 {prepared_n - n} 行，有效 N={n}。",
+        )
     if plan["method"] == "chi_square":
         preprocessing.update(
             n_before=len(source),
@@ -1538,6 +1566,15 @@ def generate_run_code(run: dict, language: str) -> str:
 
         return generate_code(plan, language, category_modes=order_modes(run))
     text = generate_code(plan, language)
+    if plan.get("method") in {"pearson", "spearman"} and (
+        (plan.get("options") or {}).get("missing_strategy", "listwise") == "listwise"
+    ):
+        counts = (run.get("result") or {}).get("n_range")
+        if isinstance(counts, list) and len(counts) == 2 and counts[0] != counts[1]:
+            text = (
+                "# 此历史记录的完整观测配对人数不一致。当前脚本按完整行重算，"
+                "请重新分析后核对结果。\n" + text
+            )
     if plan.get("method") == "partial_corr":
         tables = (run.get("result") or {}).get("tables", [])
         if any(t.get("title") == "逐对相关结果" and len(t.get("rows", [])) > 1 for t in tables):

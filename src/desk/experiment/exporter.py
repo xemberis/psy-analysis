@@ -6,6 +6,9 @@ import html
 import json
 from pathlib import Path
 
+from ..offline import check_survey_ids
+from .custom_blocks import validate_ending
+
 ASSETS_DIR = Path(__file__).resolve().with_name("assets")
 PUBLIC_JSPSYCH_FIELDS = frozenset(
     {
@@ -78,8 +81,12 @@ def _safe_inline_style(source: str) -> str:
 
 
 def _sanitize_public_design(design: dict) -> dict:
+    experiment = design.get("experiment_design") or design
+    if experiment.get("paradigm") == "custom_blocks":
+        validate_ending(experiment["stages"])
     out = {k: v for k, v in design.items() if k in PUBLIC_JSPSYCH_FIELDS}
     if isinstance(out.get("survey_design"), dict):
+        check_survey_ids(out["survey_design"]["items"])
         allowed_survey = {"id", "version", "kind", "title", "instructions", "created_at", "items"}
         out["survey_design"] = {
             k: v for k, v in out["survey_design"].items() if k in allowed_survey

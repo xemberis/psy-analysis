@@ -63,6 +63,21 @@ def _custom_blocks_raw():
     }
 
 
+def test_custom_planning_counts_distinct_formal_conditions():
+    raw = _custom_blocks_raw()
+    trials = raw["stages"][2]["trials"]
+    for i, label in enumerate(("中性", "明确")):
+        trials.append(dict(trials[0], id=f"new{i}", condition=label))
+    # The practice condition must be ignored even when it precedes the formal block.
+    raw["stages"].insert(2, dict(raw["stages"][2], id="extra", practice=True,
+                                trials=[dict(trials[0], id="prac", condition="练习")]))
+    preset = clean_jspsych_design(raw)["design_contract"]["recommended_power"]
+    assert preset["method"] == "rm_anova" and preset["measurements"] == 4
+    single = _custom_blocks_raw()
+    single["stages"][2]["trials"][1]["condition"] = "积极"
+    assert clean_jspsych_design(single)["design_contract"]["recommended_power"]["method"] == ""
+
+
 def test_custom_blocks_schema_parity_and_v2_verification():
     design = clean_jspsych_design(_custom_blocks_raw())
     assert design["paradigm"] == "custom_blocks"
@@ -94,6 +109,24 @@ def test_custom_blocks_schema_parity_and_v2_verification():
     proj = {"id": "p1", "studies": [{"id": "s1", "designs": [design]}]}
     df, accepted, _ = verify_v2_receipts(proj, "s1", receipts, allow_synthetic=True)
     assert len(accepted) == 5
+    assert df["survey_s2_M1"].between(1, 7).all()
+    old = {k: v for k, v in receipts[0].items() if k != "stage_events"}
+    with pytest.raises(ValueError, match="必经阶段"):
+        verify_v2_receipts(proj, "s1", [old], allow_synthetic=True)
+    import copy
+    for bad in ("missing", "order", "answer", "position"):
+        invalid = copy.deepcopy(receipts[0])
+        events = invalid["stage_events"]
+        if bad == "missing":
+            events.pop()
+        elif bad == "order":
+            events.reverse()
+        elif bad == "answer":
+            events[1]["answers"]["M1"] = 8
+        else:
+            events[1]["after_trials"] = 1
+        with pytest.raises(ValueError, match="阶段|问卷"):
+            verify_v2_receipts(proj, "s1", [invalid], allow_synthetic=True)
     wide, _ = transform(df, {"trial_metrics": design["design_contract"]["recommended_cleaning"]})
     assert "积极_平均RT" in wide.columns and "消极_平均RT" in wide.columns
 
@@ -239,3 +272,78 @@ def test_two_way_rm_anova_exact_2x2_and_2x3_gg_reference():
     )
     assert 0.5 <= res_2x3["statistics"]["gg_eps_ab"] <= 1.0
     assert res_2x3["n"] == 12
+    from scipy.stats import f
+    from src.desk.publication import _draft_summary
+
+    table = res_2x3["tables"][0]
+    row = dict(zip(table["columns"], table["rows"][2]))
+    assert row["GG df1"] == pytest.approx(1.3885963, abs=1e-6)
+    assert row["GG df2"] == pytest.approx(15.274559, abs=1e-6)
+    assert row["原始 p"] == pytest.approx(f.sf(row["F"], 2, 22))
+    assert row["GG 校正 p"] == pytest.approx(f.sf(row["F"], row["GG df1"], row["GG df2"]))
+    assert "交互效应（GG 校正） F(1.3886, 15.2746) = 12.669, p = 0.001371" in res_2x3["summary"]
+    legacy = {"n": 12, "summary": "旧版 F(2, 22)", "tables": [
+        {**table, "columns": table["columns"][:-2], "rows": [r[:-2] for r in table["rows"]]}
+    ]}
+    assert _draft_summary(plan, legacy) == res_2x3["summary"]
+    assert legacy["summary"] == "旧版 F(2, 22)"
+
+
+@pytest.mark.parametrize("width,packaged", [(375, False), (1366, True)])
+def test_custom_pages_offline_resume_and_answers(tmp_path, width, packaged):
+    from playwright.sync_api import expect, sync_playwright
+    from src.desk.experiment import export_jspsych_offline_html
+
+    raw = _custom_blocks_raw()
+    raw["stages"][2].update(timeout_ms=400, fixation_ms=100, iti_ms=0)
+    raw["stages"][1]["items"].append({"id": "M2", "text": "疲倦程度", "min": 0, "max": 3})
+    d = clean_jspsych_design(raw)
+    p = {"id": "p1", "studies": [{"id": "s1", "designs": [d]}]}
+    page_path = tmp_path / "index.html"
+    if packaged:
+        with zipfile.ZipFile(io.BytesIO(export_jspsych_project_zip("p1", "s1", d))) as z:
+            z.extractall(tmp_path)
+    else:
+        page_path.write_text(export_jspsych_offline_html("p1", "s1", d), encoding="utf-8")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page(offline=True, viewport={"width": width, "height": 800})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.set_default_timeout(7500)
+        page.goto(page_path.as_uri())
+        page.locator("#psy-consent-check").check()
+        page.locator("#psy-start-btn").click()
+        expect(page.get_by_text("请按键作答", exact=True)).to_be_visible()
+        button = page.locator(".jspsych-btn")
+        button.click()
+        expect(button).to_be_disabled()
+        page.get_by_label("当前警觉度").select_option("6")
+        expect(button).to_be_disabled()
+        page.get_by_label("疲倦程度").select_option("0")
+        expect(button).to_be_enabled()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.screenshot(path=tmp_path / "survey.png")
+        button.click()
+        page.locator(".psy-stroop-word").first.wait_for()
+        expect(page.get_by_text("稍作休息", exact=True)).to_be_visible()
+        if not packaged:
+            page.reload()
+            page.locator("#psy-consent-check").check()
+            page.locator("#psy-resume-btn").click()
+            expect(page.get_by_text("稍作休息", exact=True)).to_be_visible()
+        button.click()
+        expect(page.get_by_text("谢谢参与", exact=True)).to_be_visible()
+        with page.expect_download() as download:
+            button.click()
+        result = json.loads(download.value.path().read_text(encoding="utf-8-sig"))
+        browser.close()
+    assert not errors
+    assert result["status"] == "completed"
+    assert [e["kind"] for e in result["stage_events"]] == ["instructions", "survey_mini", "rest", "ending"]
+    assert [e["after_trials"] for e in result["stage_events"]] == [0, 0, 4, 4]
+    assert len(result["trials"]) == 4
+    assert all(t["rt_ms"] is None for t in result["trials"])
+    frame, _, _ = verify_v2_receipts(p, "s1", [result])
+    assert frame["survey_s2_M1"].tolist() == [6] * 4
+    assert frame["survey_s2_M2"].tolist() == [0] * 4

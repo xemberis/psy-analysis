@@ -5,13 +5,23 @@
 2. LLM生成（llm_generated）— 训练知识推断 → 缓存24小时
 """
 
+import fnmatch
 import time
 import json
 import hashlib
 import logging
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Optional, List, Dict
+
+from src.utils.atomic_files import atomic_write_bytes
+from src.utils.cache_manager import _is_link
+
+logger = logging.getLogger(__name__)
+
+_MAX_CACHE_BYTES = 5 * 1024 * 1024
 
 CACHE_DIR = Path(__file__).parent / ".kb_cache"
 CACHE_DIR.mkdir(exist_ok=True)
@@ -34,6 +44,30 @@ CACHE_TTL = {
 
 # API请求超时
 API_TIMEOUT = 15  # 秒
+
+
+def _read_cache_json(path: Path) -> Optional[dict]:
+    """安全读取缓存 JSON：拒绝符号链接/非普通文件、限制体积、校验 dict 根。"""
+    if _is_link(path.parent) or _is_link(path) or not path.exists():
+        return None
+    with open(path, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            return None
+        raw = f.read(_MAX_CACHE_BYTES + 1)
+    if len(raw) > _MAX_CACHE_BYTES:
+        return None
+    data = json.loads(raw.decode("utf-8"))
+    return data if isinstance(data, dict) else None
+
+
+def _write_cache_json(path: Path, payload: dict) -> None:
+    """拒绝链接目标并原子写入缓存 JSON。"""
+    if _is_link(path.parent) or _is_link(path):
+        return
+    atomic_write_bytes(
+        path,
+        json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+    )
 
 
 def search_literature(
@@ -61,24 +95,23 @@ def search_literature(
         cache_key_api = hashlib.md5(f"crossref:{construct_name}:{domain}".encode()).hexdigest()
         cache_file_api = CACHE_DIR / f"api_{cache_key_api}.json"
 
-        if cache_file_api.exists():
-            try:
-                cached = json.loads(cache_file_api.read_text(encoding="utf-8"))
-                if time.time() - cached.get("timestamp", 0) < CACHE_TTL["academic_api"]:
-                    api_results = cached.get("results", [])
-            except Exception as exc:
-                logger.debug("search_literature: 静默回退 %s", exc)
+        try:
+            cached = _read_cache_json(cache_file_api)
+            if cached and time.time() - cached.get("timestamp", 0) < CACHE_TTL["academic_api"]:
+                api_results = cached.get("results", [])
+        except Exception as exc:
+            logger.debug("search_literature: 静默回退 %s", exc)
 
         if not api_results:
             try:
                 api_results = _search_crossref(construct_name, domain)
-                cache_file_api.write_text(
-                    json.dumps({
+                _write_cache_json(
+                    cache_file_api,
+                    {
                         "timestamp": time.time(),
                         "results": api_results,
                         "source": "academic_api",
-                    }, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
+                    },
                 )
             except Exception as exc:
                 logger.debug("search_literature: 静默回退 %s", exc)
@@ -93,25 +126,24 @@ def search_literature(
         cache_file_llm = CACHE_DIR / f"llm_{cache_key_llm}.json"
 
         llm_results = []
-        if cache_file_llm.exists():
-            try:
-                cached = json.loads(cache_file_llm.read_text(encoding="utf-8"))
-                if time.time() - cached.get("timestamp", 0) < CACHE_TTL["llm_generated"]:
-                    llm_results = cached.get("results", [])
-            except Exception as exc:
-                logger.debug("search_literature: 静默回退 %s", exc)
+        try:
+            cached = _read_cache_json(cache_file_llm)
+            if cached and time.time() - cached.get("timestamp", 0) < CACHE_TTL["llm_generated"]:
+                llm_results = cached.get("results", [])
+        except Exception as exc:
+            logger.debug("search_literature: 静默回退 %s", exc)
 
         if not llm_results:
             try:
                 llm_results = _search_via_llm(construct_name, domain)
                 if llm_results:
-                    cache_file_llm.write_text(
-                        json.dumps({
+                    _write_cache_json(
+                        cache_file_llm,
+                        {
                             "timestamp": time.time(),
                             "results": llm_results,
                             "source": "llm_generated",
-                        }, ensure_ascii=False, indent=2),
-                        encoding="utf-8",
+                        },
                     )
             except Exception as exc:
                 logger.debug("search_literature: 静默回退 %s", exc)
@@ -161,8 +193,10 @@ def _search_crossref(construct_name: str, domain: str = "") -> List[Dict]:
     from src.paper_writer.literature_manager import LiteratureEntry
 
     try:
+        from src.paper_writer.literature_crawler import _read_bounded_response
+
         with urllib.request.urlopen(req, timeout=API_TIMEOUT) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(_read_bounded_response(resp).decode("utf-8"))
 
         items = data.get("message", {}).get("items", [])
         if not items:
@@ -290,8 +324,10 @@ def _search_via_llm(construct_name: str, domain: str = "") -> List[Dict]:
                 "Content-Type": "application/json",
             },
         )
+        from src.paper_writer.literature_crawler import _read_bounded_response
+
         with urllib.request.urlopen(req, timeout=45) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(_read_bounded_response(resp).decode("utf-8"))
 
         content = data["choices"][0]["message"]["content"]
         json_start = content.find("{")
@@ -330,8 +366,10 @@ def verify_by_doi(doi: str) -> Optional[Dict]:
     )
 
     try:
+        from src.paper_writer.literature_crawler import _read_bounded_response
+
         with urllib.request.urlopen(req, timeout=API_TIMEOUT) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(_read_bounded_response(resp).decode("utf-8"))
         msg = data.get("message", {})
         return {
             "doi": doi,
@@ -372,10 +410,28 @@ def clear_cache(source: str = None):
             f"'academic_api'、'llm_generated' 或 None（全清）"
         )
 
-    for f in CACHE_DIR.glob(pattern):
-        if not f.is_file():
+    if _is_link(CACHE_DIR) or not CACHE_DIR.is_dir():
+        return True
+
+    try:
+        with os.scandir(CACHE_DIR) as it:
+            entries = list(it)
+    except OSError as exc:
+        logging.getLogger(__name__).warning("缓存目录扫描失败已跳过：%s（%s）", CACHE_DIR, exc)
+        return True
+
+    for entry in entries:
+        if not fnmatch.fnmatch(entry.name, pattern):
             continue
+        f = Path(entry.path)
         try:
+            if entry.is_symlink() or _is_link(f):
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):
+                continue
             f.unlink()
         except OSError as exc:  # 占用/只读/竞态：跳过该件，保留其余清理
             logging.getLogger(__name__).warning("缓存文件删除失败已跳过：%s（%s）", f, exc)

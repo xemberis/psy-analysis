@@ -103,3 +103,34 @@ def test_cleanup_swallows_exception(fake_st, monkeypatch):
     monkeypatch.setattr(memory_manager, "cleanup_literature_cache", boom)
     startup_checks.run_once_startup_cleanup()  # 不应抛出
     assert fake_st.session_state.has_auto_cleaned is True
+
+
+def test_environment_diagnosis_skips_linked_cache_dirs(tmp_path):
+    import os
+    from src.utils.environment_diagnosis import run_full_diagnosis
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "big.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+
+    project_root = tmp_path / "proj"
+    project_root.mkdir()
+    regular = project_root / "temp_exports"
+    regular.mkdir()
+    (regular / "small.bin").write_bytes(b"ok")
+
+    linked_cache = project_root / ".cache"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(linked_cache))
+    else:
+        os.symlink(outside, linked_cache, target_is_directory=True)
+
+    try:
+        diag = run_full_diagnosis(project_root=project_root)
+        cache_item = next(i for i in diag.items if i.name == "缓存目录")
+        assert "temp_exports: 0.0MB" in cache_item.detail
+        assert ".cache" not in cache_item.detail
+    finally:
+        if linked_cache.exists() or linked_cache.is_symlink():
+            os.rmdir(linked_cache) if os.name == "nt" else linked_cache.unlink()

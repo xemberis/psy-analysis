@@ -4,6 +4,28 @@ from inspect import getsource
 
 from src.analysis.t_interval import standardized_ci
 
+WELCH_PAIR_R = r'''# Compare two groups only when their standard error is estimable.
+welch_pair <- function(left,right) {
+  n <- length(left)
+  m <- length(right)
+  if(min(n,m)<2) return(NULL)
+  a <- left-left[1]
+  b <- right-right[1]
+  vx <- var(a)
+  vy <- var(b)
+  u <- vx/n
+  v <- vy/m
+  se2 <- u+v
+  if(!is.finite(se2) || se2<=0) return(NULL)
+  df <- 1/((u/se2)^2/(n-1)+(v/se2)^2/(m-1))
+  difference <- (left[1]-right[1])+(mean(a)-mean(b))
+  statistic <- difference/sqrt(se2)
+  list(diff=difference,t=statistic,df=df,p=2*pt(abs(statistic),df,lower.tail=FALSE),vx=vx,vy=vy)
+}
+
+'''
+
+
 T_PYTHON = r'''import math
 import numpy as np
 import pandas as pd

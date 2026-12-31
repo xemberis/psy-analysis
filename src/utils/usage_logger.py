@@ -13,12 +13,15 @@
 import json
 import logging
 import os
+import stat
 import time
 from datetime import datetime, date
 from pathlib import Path
 from typing import Optional, Any
 
 from src.utils.app_paths import LOG_DIR
+from src.utils.atomic_files import atomic_write_bytes
+from src.utils.cache_manager import _is_link
 
 logger = logging.getLogger(__name__)
 
@@ -113,10 +116,17 @@ def log_event(event_type: str, **kwargs):
         **kwargs,
     }
 
-    log_file = _log_dir() / f"usage_events_{date.today().strftime('%Y%m%d')}.jsonl"
+    log_dir = _log_dir()
+    log_file = log_dir / f"usage_events_{date.today().strftime('%Y%m%d')}.jsonl"
     try:
+        if _is_link(log_dir):
+            raise OSError("日志目录不可为符号链接或目录联接")
         _ensure_log_dir()
+        if _is_link(log_file):
+            raise OSError("日志文件不可为符号链接")
         with open(log_file, "a", encoding="utf-8") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise OSError("日志文件必须为常规文件")
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except OSError as exc:
         # 原先是裸 pass：写侧失败完全无痕，线上用量丢了没人知道（签名与返回值不变，纯加观测）。
@@ -139,10 +149,17 @@ def log_error(error_type: str, **kwargs):
         **kwargs,
     }
 
-    log_file = _log_dir() / f"error_events_{date.today().strftime('%Y%m%d')}.jsonl"
+    log_dir = _log_dir()
+    log_file = log_dir / f"error_events_{date.today().strftime('%Y%m%d')}.jsonl"
     try:
+        if _is_link(log_dir):
+            raise OSError("日志目录不可为符号链接或目录联接")
         _ensure_log_dir()
+        if _is_link(log_file):
+            raise OSError("日志文件不可为符号链接")
         with open(log_file, "a", encoding="utf-8") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise OSError("日志文件必须为常规文件")
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except OSError as exc:
         # 同上：`log_error` 的写侧原先也是裸 pass（卷宗把这处误记成"读侧同型"，实测它是写侧）。
@@ -150,28 +167,57 @@ def log_error(error_type: str, **kwargs):
                    f"写入错误日志失败 file={log_file} {_exc_summary(exc)}")
 
 
+def _recent_log_files(prefix: str, days: int) -> list[Path]:
+    """返回最近 N 天的常规日志文件，不创建目录、不跟随符号链接或目录联接。"""
+    if days <= 0:
+        return []
+    log_dir = _log_dir()
+    if _is_link(log_dir) or not log_dir.is_dir():
+        return []
+    try:
+        _ensure_log_dir()
+        with os.scandir(log_dir) as it:
+            matched = []
+            for entry in it:
+                if not (entry.name.startswith(prefix) and entry.name.endswith(".jsonl")):
+                    continue
+                p = Path(entry.path)
+                try:
+                    if entry.is_symlink() or _is_link(p):
+                        continue
+                    if entry.is_file(follow_symlinks=False):
+                        matched.append(p)
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    matched.sort()
+    return matched[-days:]
+
+
 def get_usage_summary(days: int = 7) -> dict:
-    """获取最近 N 天的使用摘要。目录建不出来只给空摘要——读侧不许把界面带崩。"""
+    """获取最近 N 天的使用摘要。目录不可用或为链接只给空摘要——读侧不许把界面带崩。"""
     events_by_type: dict[str, int] = {}
     total_events = 0
 
-    try:
-        _ensure_log_dir()
-        files = sorted(_log_dir().glob("usage_events_*.jsonl"))[-days:]
-    except OSError:
-        files = []
-
-    for log_file in files:
+    for log_file in _recent_log_files("usage_events_", days):
         seen_lines = counted = 0
         try:
-            for line in log_file.read_text(encoding="utf-8").splitlines():
-                seen_lines += 1
-                if line.strip():
-                    entry = json.loads(line)
-                    evt = entry.get("event", "unknown")
-                    events_by_type[evt] = events_by_type.get(evt, 0) + 1
-                    total_events += 1
-                    counted += 1
+            if _is_link(log_file):
+                continue
+            with open(log_file, "r", encoding="utf-8") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    continue
+                for line in f:
+                    seen_lines += 1
+                    if line.strip():
+                        entry = json.loads(line)
+                        if not isinstance(entry, dict):
+                            continue
+                        evt = entry.get("event", "unknown")
+                        events_by_type[evt] = events_by_type.get(evt, 0) + 1
+                        total_events += 1
+                        counted += 1
         except (OSError, json.JSONDecodeError) as exc:
             # 读侧按**文件**汇总一条 warning（不逐行刷屏）：坏行数量原本完全不可知。
             # 只报路径＋计数＋异常摘要，绝不回贴行内容——行里是事件字段，带进日志就是泄露。
@@ -190,23 +236,24 @@ def get_error_summary(days: int = 7) -> dict:
     errors_by_type: dict[str, int] = {}
     total_errors = 0
 
-    try:
-        _ensure_log_dir()
-        files = sorted(_log_dir().glob("error_events_*.jsonl"))[-days:]
-    except OSError:
-        files = []
-
-    for log_file in files:
+    for log_file in _recent_log_files("error_events_", days):
         seen_lines = counted = 0
         try:
-            for line in log_file.read_text(encoding="utf-8").splitlines():
-                seen_lines += 1
-                if line.strip():
-                    entry = json.loads(line)
-                    err = entry.get("error", "unknown")
-                    errors_by_type[err] = errors_by_type.get(err, 0) + 1
-                    total_errors += 1
-                    counted += 1
+            if _is_link(log_file):
+                continue
+            with open(log_file, "r", encoding="utf-8") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    continue
+                for line in f:
+                    seen_lines += 1
+                    if line.strip():
+                        entry = json.loads(line)
+                        if not isinstance(entry, dict):
+                            continue
+                        err = entry.get("error", "unknown")
+                        errors_by_type[err] = errors_by_type.get(err, 0) + 1
+                        total_errors += 1
+                        counted += 1
         except (OSError, json.JSONDecodeError) as exc:
             # 与 `get_usage_summary` 同型（卷宗未列这处，实测它是第 4 个静默吞错点）。
             logger.warning("%s read_degraded file=%s 读到=%d行 已计=%d条 %s",
@@ -231,53 +278,75 @@ def export_feedback_package(output_dir: Optional[Path] = None) -> Path:
     """
     if output_dir is None:
         output_dir = Path("feedback_package")
+    output_dir = Path(output_dir)
+    if _is_link(output_dir):
+        raise OSError("反馈包输出目录不可为符号链接或目录联接。")
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    def _write_pkg_file(name: str, text: str) -> None:
+        target = output_dir / name
+        if _is_link(target):
+            raise OSError(f"反馈包目标文件不可为符号链接：{name}")
+        atomic_write_bytes(target, text.encode("utf-8"))
 
     # Usage summary
     usage = get_usage_summary(days=30)
-    (output_dir / "usage_summary.json").write_text(
-        json.dumps(usage, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    _write_pkg_file("usage_summary.json", json.dumps(usage, ensure_ascii=False, indent=2))
 
     # Error summary
     errors = get_error_summary(days=30)
-    (output_dir / "error_summary.json").write_text(
-        json.dumps(errors, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    _write_pkg_file("error_summary.json", json.dumps(errors, ensure_ascii=False, indent=2))
 
     # Environment diagnosis
     try:
         from src.utils.environment_diagnosis import run_full_diagnosis
         diag = run_full_diagnosis()
-        (output_dir / "environment_diagnosis.json").write_text(
-            json.dumps(diag.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8"
+        _write_pkg_file(
+            "environment_diagnosis.json",
+            json.dumps(diag.to_dict(), ensure_ascii=False, indent=2),
         )
     except ImportError:
         pass
 
     # README
-    (output_dir / "README.md").write_text(
+    _write_pkg_file(
+        "README.md",
         "# 匿名反馈包\n\n"
         "本反馈包不包含任何原始数据、论文文本或个人可识别信息。\n"
         "仅包含匿名化的使用事件统计和环境诊断信息。\n\n"
         "如需提交反馈，可将此目录打包发送。\n",
-        encoding="utf-8",
     )
 
     return output_dir
 
 
 def clear_logs():
-    """清除所有本地日志文件。目录不可用时视为"没有可清的"，不抛。"""
+    """清除所有本地日志文件。目录不可用或为符号链接/目录联接时视为"没有可清的"，不抛。"""
+    log_dir = _log_dir()
+    if _is_link(log_dir):
+        return
     try:
         _ensure_log_dir()
-        files = list(_log_dir().glob("*.jsonl"))
+        if _is_link(log_dir) or not log_dir.is_dir():
+            return
+        with os.scandir(log_dir) as it:
+            entries = list(it)
     except OSError:
         return
 
-    for f in files:
+    for entry in entries:
+        if not entry.name.endswith(".jsonl"):
+            continue
+        f = Path(entry.path)
         try:
+            if entry.is_symlink() or _is_link(f):
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):
+                continue
             f.unlink()
         except OSError as exc:
             # 删不掉的日志文件要留痕（"清除"静默失败＝用户以为已清、实际还在盘上，属隐私面可观测性）。
-            _warn_once(f"clear_failed:{f.name}", f"清除日志失败 file={f} {_exc_summary(exc)}")
+            _warn_once(f"clear_failed:{entry.name}", f"清除日志失败 file={f} {_exc_summary(exc)}")

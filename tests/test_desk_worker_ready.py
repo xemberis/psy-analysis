@@ -175,3 +175,83 @@ def test_original_is_verified_and_not_in_study_only_backup(tmp_path, compressed)
         f = tmp_path / "desk" / p["id"] / "legacy-original.bin"
         f.write_bytes(payload + b" ")
         assert client.post(base + "/legacy-original", json=body).status_code == 422
+
+
+def test_end_escalates_to_kill_and_closes_pipe_when_worker_ignores_terminate():
+    events = []
+
+    class StubbornProcess:
+        pid = 42424
+
+        def __init__(self):
+            self._alive = True
+
+        def is_alive(self):
+            return self._alive
+
+        def terminate(self):
+            events.append("terminate")
+
+        def kill(self):
+            events.append("kill")
+            self._alive = False
+
+        def join(self, timeout=None):
+            events.append(("join", timeout))
+
+        def close(self):
+            assert not self._alive, "close() must not be called while alive"
+            events.append("close")
+
+    class StubPipe:
+        def close(self):
+            events.append("pipe.close")
+
+    queue = object.__new__(ComputeQueue)
+    queue._ready = object()
+    queue.process = StubbornProcess()
+    queue.pipe = StubPipe()
+
+    queue._end()
+
+    assert events == [
+        "terminate",
+        ("join", 3),
+        "kill",
+        ("join", 1),
+        "close",
+        "pipe.close",
+    ]
+    assert queue.process is None
+    assert queue.pipe is None
+    assert queue._ready is None
+
+
+def test_location_json_bounded_read_atomic_write_and_symlink_guard(tmp_path, monkeypatch):
+    from src.desk import api as desk_api
+
+    origin = "http://127.0.0.1:8159"
+    root = tmp_path / "desk"
+    app = create_app(root, origin=origin, ticket="loc")
+    with TestClient(
+        app, base_url=origin, headers={"X-Psy-Client": "desktop"}
+    ) as client:
+        client.post(
+            "/v1/session", headers={"X-Psy-Ticket": "loc"}, json={}
+        ).raise_for_status()
+
+        # 1. Atomic write & normal read
+        payload = {"pid": "proj_1", "sid": "study_1", "page": "data"}
+        assert client.post("/v1/location", json=payload).status_code == 200
+        assert client.get("/v1/projects").json()["location"] == payload
+
+        # 2. Oversized location.json (> 4096 bytes) is ignored cleanly
+        cursor = root / "location.json"
+        cursor.write_bytes(b" " * 5000 + json.dumps(payload).encode("utf-8"))
+        assert "location" not in client.get("/v1/projects").json()
+
+        # 3. Symlinked location.json is ignored on read and rejected (503) on write
+        cursor.write_text(json.dumps(payload), encoding="utf-8")
+        monkeypatch.setattr(desk_api, "_is_link", lambda p: p == cursor)
+        assert "location" not in client.get("/v1/projects").json()
+        assert client.post("/v1/location", json=payload).status_code == 503

@@ -132,3 +132,92 @@ def test_has_legacy_autosave_false_when_no_legacy():
     # 实际文件可能存在用户机器上，本测试只验证函数可调用
     result = autosave_mod.has_legacy_autosave()
     assert isinstance(result, bool)
+
+
+def test_migrate_legacy_autosave_skips_linked_files(temp_projects, monkeypatch):
+    legacy = temp_projects.parent / "autosave.json"
+    meta = temp_projects.parent / "autosave_meta.json"
+    legacy.write_text('{"_schema": "v2.9"}', encoding="utf-8")
+    meta.write_text('{"saved": true}', encoding="utf-8")
+
+    # Linked autosave.json must not be migrated or unlinked
+    monkeypatch.setattr(pm, "_is_link", lambda p: p == legacy)
+    assert pm.migrate_legacy_autosave() is None
+    assert legacy.exists() and meta.exists()
+
+    # Regular autosave.json migrates, while linked autosave_meta.json is preserved
+    monkeypatch.setattr(pm, "_is_link", lambda p: p == meta)
+    proj = pm.migrate_legacy_autosave()
+    assert proj is not None
+    assert not legacy.exists()
+    assert meta.exists()
+
+
+def test_wave46_project_manager_rejects_oversized_and_non_dict_workspace(temp_projects, monkeypatch):
+    proj = pm.create_project("ws-guard")
+
+    # Non-dict JSON workspace returns None instead of non-dict
+    proj.file_path.write_text('["not", "a", "dict"]', encoding="utf-8")
+    assert pm.load_workspace(proj.id) is None
+
+    # Oversized workspace returns None
+    proj.file_path.write_text('{"_schema": "v2.9", "pad": "' + "x" * 100 + '"}', encoding="utf-8")
+    monkeypatch.setattr(pm, "_MAX_WORKSPACE_BYTES", 32)
+    assert pm.load_workspace(proj.id) is None
+    monkeypatch.setattr(pm, "_MAX_WORKSPACE_BYTES", 200 * 1024 * 1024)
+    assert isinstance(pm.load_workspace(proj.id), dict)
+
+    # Linked workspace file returns None; linked PROJECTS_DIR raises OSError
+    monkeypatch.setattr(pm, "_is_link", lambda p: p == proj.file_path)
+    assert pm.load_workspace(proj.id) is None
+    monkeypatch.setattr(pm, "_is_link", lambda p: p == temp_projects)
+    with pytest.raises(OSError):
+        pm.load_workspace(proj.id)
+
+    # Wave 49: oversized legacy autosave.json is skipped cleanly
+    monkeypatch.setattr(pm, "_is_link", lambda p: False)
+    legacy = temp_projects.parent / "autosave.json"
+    legacy.write_text('{"_schema": "v2.9", "pad": "' + "x" * 64 + '"}', encoding="utf-8")
+    monkeypatch.setattr(pm, "_MAX_WORKSPACE_BYTES", 16)
+    assert pm.migrate_legacy_autosave() is None
+    assert legacy.exists()
+
+    # Wave 49: template_center_panel._read_template_bytes rejects oversized & symlinked assets
+    from src.ui import template_center_panel as tcp
+
+    tpl_json = temp_projects / "template_config.json"
+    tpl_json.write_text('{"title": "' + "a" * 64 + '"}', encoding="utf-8")
+    monkeypatch.setattr(tcp, "_MAX_TEMPLATE_FILE_BYTES", 16)
+    with pytest.raises(ValueError, match="上限"):
+        tcp._read_template_bytes(tpl_json)
+    monkeypatch.setattr(tcp, "_MAX_TEMPLATE_FILE_BYTES", 5 * 1024 * 1024)
+    monkeypatch.setattr(tcp, "_is_link", lambda p: p == tpl_json)
+    with pytest.raises(ValueError, match="符号链接"):
+        tcp._read_template_bytes(tpl_json)
+
+
+def test_wave50_atomic_writers_reject_symlink_targets_and_parents(tmp_path, monkeypatch):
+    from src.utils import atomic_files
+
+    target = tmp_path / "sub" / "out.bin"
+    atomic_files.atomic_write_bytes(target, b"ok")
+    assert target.read_bytes() == b"ok"
+
+    # atomic_write_bytes rejects symlinked target & parent
+    monkeypatch.setattr(atomic_files, "_is_link", lambda p: p == target)
+    with pytest.raises(OSError, match="符号链接"):
+        atomic_files.atomic_write_bytes(target, b"nope")
+    monkeypatch.setattr(atomic_files, "_is_link", lambda p: p == target.parent)
+    with pytest.raises(OSError, match="符号链接"):
+        atomic_files.atomic_write_bytes(target, b"nope")
+
+    # project_manager._atomic_write_json rejects symlinked target & parent
+    jpath = tmp_path / "sub" / "data.json"
+    pm._atomic_write_json(jpath, {"ok": True})
+    assert jpath.exists()
+    monkeypatch.setattr(pm, "_is_link", lambda p: p == jpath)
+    with pytest.raises(OSError, match="符号链接"):
+        pm._atomic_write_json(jpath, {"ok": False})
+    monkeypatch.setattr(pm, "_is_link", lambda p: p == jpath.parent)
+    with pytest.raises(OSError, match="符号链接"):
+        pm._atomic_write_json(jpath, {"ok": False})

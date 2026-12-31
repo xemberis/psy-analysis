@@ -12,12 +12,16 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
 import re
+import stat
 import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+
+from src.utils.cache_manager import _is_link
 
 
 FEEDBACK_DIR = Path("data/feedback_logs")
@@ -84,13 +88,21 @@ class FeedbackLogger:
 
     def save_session(self) -> Path:
         """保存当前 session 日志到本地文件。"""
+        if _is_link(self._log_dir):
+            raise OSError("反馈日志目录不可为符号链接或目录联接。")
         self._log_dir.mkdir(parents=True, exist_ok=True)
         filename = f"session_{self._session_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jsonl"
         filepath = self._log_dir / filename
+        if _is_link(filepath):
+            raise OSError("反馈日志文件不可为符号链接。")
 
-        with open(filepath, "w", encoding="utf-8") as f:
-            for event in self._events:
-                f.write(json.dumps(asdict(event), ensure_ascii=False) + "\n")
+        from src.utils.atomic_files import atomic_write_bytes
+
+        payload = "".join(
+            json.dumps(asdict(event), ensure_ascii=False) + "\n"
+            for event in self._events
+        ).encode("utf-8")
+        atomic_write_bytes(filepath, payload)
         return filepath
 
     def get_session_summary(self) -> dict:
@@ -145,12 +157,31 @@ def generate_diagnostic_package(
 
 def clear_feedback_logs(log_dir: Path = FEEDBACK_DIR) -> int:
     """清除所有本地反馈日志。返回删除的文件数量。"""
-    if not log_dir.exists():
+    log_dir = Path(log_dir)
+    if _is_link(log_dir) or not log_dir.is_dir():
+        return 0
+    try:
+        with os.scandir(log_dir) as it:
+            entries = list(it)
+    except OSError:
         return 0
     count = 0
-    for f in log_dir.glob("*.jsonl"):
-        f.unlink()
-        count += 1
+    for entry in entries:
+        if not entry.name.endswith(".jsonl"):
+            continue
+        path = Path(entry.path)
+        try:
+            if entry.is_symlink() or _is_link(path):
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            path.unlink()
+            count += 1
+        except OSError:
+            continue
     return count
 
 

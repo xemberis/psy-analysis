@@ -3,6 +3,7 @@ import jsPsychHtmlKeyboardResponse from '@jspsych/plugin-html-keyboard-response'
 import jsPsychHtmlButtonResponse from '@jspsych/plugin-html-button-response'
 import {
   generateExperimentSchedule,
+  type StageEvent,
   type StroopDesignConfig,
   type StroopReceiptV2,
   type StroopTrialRecord,
@@ -13,6 +14,7 @@ export interface RunStroopOptions {
   projectId: string
   studyId: string
   design: StroopDesignConfig
+  pilot?: boolean
   quickPilot?: boolean
   presetParticipantId?: string
   skipIntro?: boolean
@@ -22,6 +24,7 @@ export interface RunStroopOptions {
 }
 
 interface Checkpoint {
+  stage_events?: StageEvent[]
   participant_id: string
   receipt_id: string
   seed: number
@@ -41,6 +44,55 @@ function escapeHtml(text: string): string {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;')
+}
+
+type CustomStage = {
+  id: string
+  kind: string
+  title: string
+  body?: string
+  button_text?: string
+  items?: { id: string; text: string; min: number; max: number }[]
+}
+
+function stagePage(
+  stage: CustomStage,
+  afterTrials: number,
+  target: HTMLElement,
+  progress: HTMLElement,
+  done: (event: StageEvent) => void,
+) {
+  const items = stage.items || []
+  const inputs = items.map((item) => {
+    const options = Array.from({ length: item.max - item.min + 1 }, (_, i) =>
+      '<option>' + (item.min + i) + '</option>',
+    ).join('')
+    return '<label>' + escapeHtml(item.text) +
+      '<select required><option value="">请选择</option>' + options + '</select></label>'
+  }).join('')
+  const answers: Record<string, number> = Object.create(null)
+  return {
+    type: jsPsychHtmlButtonResponse,
+    stimulus: '<section class="psy-break-card psy-custom-page"><h2>' + escapeHtml(stage.title) +
+      '</h2><p>' + escapeHtml(stage.body || '') + '</p>' + inputs + '</section>',
+    choices: [escapeHtml(stage.button_text || '继续')],
+    on_load: () => {
+      progress.textContent = stage.title
+      const button = target.querySelector<HTMLButtonElement>('.jspsych-btn')!
+      const selects = Array.from(target.querySelectorAll<HTMLSelectElement>('.psy-custom-page select'))
+      button.disabled = items.length > 0
+      selects.forEach((field, i) => {
+        field.onchange = () => {
+          if (field.value === '') delete answers[items[i].id]
+          else answers[items[i].id] = Number(field.value)
+          button.disabled = Object.keys(answers).length !== items.length
+        }
+      })
+    },
+    on_finish: (data: { response?: number }) => {
+      if (data.response === 0) done({ stage_id: stage.id, kind: stage.kind, after_trials: afterTrials, answers })
+    },
+  }
 }
 
 function randomId(): string {
@@ -114,7 +166,7 @@ function allowedKeysFor(design: StroopDesignConfig): string[] {
           }
         }
       }
-      return keys.size ? [...keys] : ['f', 'j']
+      return [...keys]
     }
     default:
       return ['f', 'j']
@@ -146,6 +198,7 @@ function keyLegendHtmlFor(design: StroopDesignConfig): string {
     return `<div class="psy-key-legend"><span class="psy-key-chip"><kbd>${escapeHtml((design.old_key || 'f').toUpperCase())}</kbd>旧词（学过）</span><span class="psy-key-chip"><kbd>${escapeHtml((design.new_key || 'j').toUpperCase())}</kbd>新词（未学过）</span></div>`
   }
   const keys = allowedKeysFor(design)
+  if (keys.length === 0) return '<div class="psy-key-legend"><span class="psy-key-chip">不按键</span></div>'
   return `<div class="psy-key-legend">${keys.map((k) => `<span class="psy-key-chip"><kbd>${escapeHtml(k.toUpperCase())}</kbd></span>`).join('')}</div>`
 }
 
@@ -155,6 +208,7 @@ export function mountStroopRunner(options: RunStroopOptions): () => void {
     projectId,
     studyId,
     design,
+    pilot = false,
     quickPilot = false,
     presetParticipantId,
     skipIntro = false,
@@ -169,19 +223,32 @@ export function mountStroopRunner(options: RunStroopOptions): () => void {
   let visHiddenCount = 0
   let estimatedFps: number | null = null
   let activeJsPsych: ReturnType<typeof initJsPsych> | null = null
-  let finalized = false
+  let pausedAnonymousId: string | undefined
 
-  const readCheckpoint = (): Checkpoint | null => {
-    if (!enableCheckpoint || quickPilot) return null
+  // Explicit codes can resume across tabs. Unlabelled sessions stay in this tab only.
+  const checkpointStore = (pid: string) => (pid ? localStorage : sessionStorage)
+  const checkpointKey = (pid: string) => (pid ? storageKey + ':' + pid : storageKey)
+  const readCheckpoint = (pid: string): Checkpoint | null => {
+    if (!enableCheckpoint || quickPilot || (pid && !/^[A-Za-z0-9_-]{2,40}$/.test(pid))) return null
     try {
-      const raw = JSON.parse(localStorage.getItem(storageKey) || 'null')
+      const reloaded = (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming)?.type === 'reload'
+      if (!pid && !reloaded && !pausedAnonymousId) {
+        return null
+      }
+      // Read a pre-upgrade checkpoint only after the participant enters its exact code.
+      const saved = checkpointStore(pid).getItem(checkpointKey(pid)) ?? (pid ? localStorage.getItem(storageKey) : null)
+      const raw = JSON.parse(saved || 'null')
       if (
         raw &&
+        (pid || reloaded || raw.receipt_id === pausedAnonymousId) &&
+        typeof raw.participant_id === 'string' &&
+        (pid ? raw.participant_id === pid : /^P_[a-f0-9]{12}$/.test(raw.participant_id)) &&
         !raw.finished &&
         typeof raw.seed === 'number' &&
         typeof raw.receipt_id === 'string' &&
         Array.isArray(raw.trials) &&
-        raw.trials.length > 0
+        (design.paradigm !== 'custom_blocks' || Array.isArray(raw.stage_events)) &&
+        (raw.trials.length > 0 || raw.stage_events?.length > 0)
       ) {
         return raw as Checkpoint
       }
@@ -190,20 +257,27 @@ export function mountStroopRunner(options: RunStroopOptions): () => void {
     }
     return null
   }
-  const saveCheckpoint = (ckpt: Checkpoint) => {
-    if (!enableCheckpoint || quickPilot) return
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(ckpt))
-    } catch {
-      /* ignore */
+  const clearLegacy = (pid: string) => {
+    if (pid && JSON.parse(localStorage.getItem(storageKey) || 'null')?.participant_id === pid) {
+      localStorage.removeItem(storageKey)
     }
   }
-  const clearCheckpoint = () => {
-    if (!enableCheckpoint) return
+  const saveCheckpoint = (pid: string, ckpt: Checkpoint) => {
+    if (!enableCheckpoint || quickPilot) return
     try {
-      localStorage.removeItem(storageKey)
+      checkpointStore(pid).setItem(checkpointKey(pid), JSON.stringify(ckpt))
+      clearLegacy(pid)
     } catch {
-      /* ignore */
+      /* storage unavailable */
+    }
+  }
+  const clearCheckpoint = (pid: string) => {
+    if (!enableCheckpoint || quickPilot) return
+    try {
+      checkpointStore(pid).removeItem(checkpointKey(pid))
+      clearLegacy(pid)
+    } catch {
+      /* storage unavailable */
     }
   }
 
@@ -230,44 +304,35 @@ export function mountStroopRunner(options: RunStroopOptions): () => void {
   }
 
   const keyLegendHtml = keyLegendHtmlFor(design)
-  const existingCkpt = readCheckpoint()
   const presetPid = presetParticipantId || (design.allow_custom_pid ? readUrlPid() : '')
 
   container.innerHTML = `
     <div class="psy-exp-shell ${themeClass}">
       <div class="psy-exp-card" id="psy-exp-intro">
-        <div class="psy-exp-badge">${quickPilot ? '快速试跑模式 · 仅少量试次' : '本地离线行为实验 · jsPsych 8'}</div>
+        <div class="psy-exp-badge">${quickPilot ? '快速试跑模式 · 仅少量试次' : pilot ? '完整试跑 · 不计入正式样本' : '本地离线行为实验 · jsPsych 8'}</div>
         <h1>${escapeHtml(design.title)}</h1>
         <p class="psy-exp-instructions">${escapeHtml(design.instructions)}</p>
         <div class="psy-exp-box">
           <strong>按键说明</strong>
+          ${design.paradigm === 'n_back' ? '<p>每个区组重新开始记忆，前 ' + (design.n_level ?? 2) + ' 个字符按非目标处理。</p>' : ''}
           ${keyLegendHtml}
           <p class="psy-exp-muted">最长反应时限 ${design.timeout_ms ?? 2000} ms</p>
         </div>
         ${
-          existingCkpt
-            ? `<div class="psy-exp-box" id="psy-resume-box">
-                <strong>发现未完成的本机断点记录</strong>
-                <p class="psy-exp-muted">编号 ${escapeHtml(existingCkpt.participant_id)} · 已完成 ${existingCkpt.trials.length} 个试次。可无缝续答，也可清除后重新开始。</p>
-                <div class="psy-exp-actions">
-                  <button type="button" id="psy-resume-btn" class="psy-btn-primary">从第 ${existingCkpt.trials.length + 1} 试次继续作答</button>
-                  <button type="button" id="psy-forget-btn" class="psy-btn-ghost">清除草稿重新开始</button>
-                </div>
-              </div>`
-            : ''
-        }
-        ${
           design.allow_custom_pid && !presetParticipantId
             ? `<label class="psy-exp-pid">
                 <span>匿名研究编号（可选，留空自动生成）</span>
-                <input id="psy-pid-input" type="text" maxlength="40" placeholder="例如 S001（请勿填写姓名、学号或手机号）" value="${escapeHtml(presetPid)}" />
+                <input id="psy-pid-input" type="text" maxlength="40" placeholder="例如 S001" value="${escapeHtml(presetPid)}" />
+                <small>请勿填写姓名、学号或手机号。</small>
               </label>`
             : ''
         }
+        <div id="psy-resume-slot"></div>
         <label class="psy-exp-consent">
           <input id="psy-consent-check" type="checkbox" ${skipIntro ? 'checked' : ''} />
-          <span>我已阅读上述研究说明，了解可随时中断并保存记录，同意参加本次任务。</span>
+          <span>我已阅读上述研究说明，了解可随时退出，完成至少一个试次后可保存中断记录，同意参加本次任务。</span>
         </label>
+        <p id="psy-stop-notice" role="status" tabindex="-1" hidden></p>
         <p id="psy-intro-error" class="psy-exp-error" role="alert"></p>
         <div class="psy-exp-actions">
           <button type="button" id="psy-start-btn" class="psy-btn-primary">开始实验</button>
@@ -294,30 +359,49 @@ export function mountStroopRunner(options: RunStroopOptions): () => void {
     }
   }
 
+  const pidInput = container.querySelector<HTMLInputElement>('#psy-pid-input')
+  const consentEl = container.querySelector<HTMLInputElement>('#psy-consent-check')!
+  const errEl = container.querySelector<HTMLElement>('#psy-intro-error')!
+  const stopNotice = container.querySelector<HTMLElement>('#psy-stop-notice')!
+  const currentPid = () => pidInput?.value.trim() ?? presetPid
+
   const startSession = (resumeCkpt: Checkpoint | null) => {
-    const errEl = container.querySelector('#psy-intro-error') as HTMLElement
-    const consentEl = container.querySelector('#psy-consent-check') as HTMLInputElement
-    const pidInput = container.querySelector('#psy-pid-input') as HTMLInputElement | null
+    let finalized = false
     errEl.textContent = ''
-    if (!resumeCkpt && !skipIntro && !consentEl.checked) {
+    const pid = currentPid()
+    if (!skipIntro && !consentEl.checked) {
       errEl.textContent = '请先勾选确认知情同意后再开始实验。'
       return
     }
-    let participantId = resumeCkpt?.participant_id || presetParticipantId || 'P_' + randomId().slice(0, 12)
-    if (!resumeCkpt && pidInput && pidInput.value.trim()) {
-      const candidate = pidInput.value.trim()
-      if (!/^[A-Za-z0-9_-]{2,40}$/.test(candidate)) {
-        errEl.textContent = '匿名编号仅支持 2–40 位英文字母、数字、下划线或短横线，请勿填写姓名。'
-        return
-      }
-      participantId = candidate
+    if (pid && !/^[A-Za-z0-9_-]{2,40}$/.test(pid)) {
+      errEl.textContent = '匿名编号仅支持 2–40 位英文字母、数字、下划线或短横线，请勿填写姓名。'
+      return
     }
+    if (resumeCkpt && pid && resumeCkpt.participant_id !== pid) return
+    const participantId = resumeCkpt?.participant_id || pid || 'P_' + randomId().slice(0, 12)
+    if (!resumeCkpt) clearCheckpoint(pid)
 
     const receiptId = resumeCkpt?.receipt_id || 'R_' + randomId().slice(0, 16)
-    const seed = resumeCkpt?.seed || randomSeed()
+    const seed = resumeCkpt?.seed ?? randomSeed()
     const recordRevision = (resumeCkpt?.record_revision || 0) + 1
     const schedule = generateExperimentSchedule(design, seed, quickPilot)
     const records: StroopTrialRecord[] = resumeCkpt ? resumeCkpt.trials.slice() : []
+    const custom = design.paradigm === 'custom_blocks'
+    const events = resumeCkpt?.stage_events?.slice() || []
+    const pages = new Map<number, CustomStage[]>()
+    let pageCount = 0
+    if (custom) {
+      let position = 0
+      for (const stage of (design.stages || []) as CustomStage[]) {
+        if (stage.kind === 'trial_block') {
+          while (position < schedule.length && schedule[position].stage_id === stage.id) position++
+        } else if (pageCount++ >= events.length) {
+          const group = pages.get(position) || []
+          group.push(stage)
+          pages.set(position, group)
+        }
+      }
+    }
     const baseElapsed = resumeCkpt?.elapsed_ms || 0
     blurCount = resumeCkpt?.blur_count || 0
     visHiddenCount = resumeCkpt?.visibility_hidden_count || 0
@@ -331,17 +415,19 @@ export function mountStroopRunner(options: RunStroopOptions): () => void {
     const abortBtn = container.querySelector('#psy-abort-btn') as HTMLButtonElement
 
     introEl.hidden = true
+    stopNotice.hidden = true
     stageWrap.hidden = false
     window.addEventListener('blur', onBlur)
     document.addEventListener('visibilitychange', onVisChange)
 
     const persistState = (finished: boolean) => {
-      saveCheckpoint({
+      saveCheckpoint(pid, {
         participant_id: participantId,
         receipt_id: receiptId,
         seed,
         record_revision: recordRevision,
         trials: records,
+        ...(custom ? { stage_events: events } : {}),
         blur_count: blurCount,
         visibility_hidden_count: visHiddenCount,
         elapsed_ms: baseElapsed + Math.max(0, Math.round(performance.now() - startWall)),
@@ -355,7 +441,7 @@ export function mountStroopRunner(options: RunStroopOptions): () => void {
       finalized = true
       window.removeEventListener('blur', onBlur)
       document.removeEventListener('visibilitychange', onVisChange)
-      if (status === 'completed') clearCheckpoint()
+      if (status === 'completed') clearCheckpoint(pid)
       else persistState(false)
       const receipt: StroopReceiptV2 = {
         schema: 'psy-local-v2',
@@ -371,7 +457,7 @@ export function mountStroopRunner(options: RunStroopOptions): () => void {
         status,
         seed,
         duration_ms: baseElapsed + Math.max(0, Math.round(performance.now() - startWall)),
-        ...(quickPilot ? { quick_pilot: true } : {}),
+        ...(pilot || quickPilot ? { pilot: true, quick_pilot: quickPilot } : {}),
         runtime_meta: {
           jspsych_version: '8.5.0',
           blur_count: blurCount,
@@ -381,12 +467,13 @@ export function mountStroopRunner(options: RunStroopOptions): () => void {
         started_at: startedAt,
         exported_at: new Date().toISOString(),
         trials: records,
+        ...(custom ? { stage_events: events } : {}),
       }
       onFinish(receipt)
     }
 
     const remaining = schedule.slice(records.length)
-    if (remaining.length === 0) {
+    if (remaining.length === 0 && events.length === pageCount) {
       finalize('completed')
       return
     }
@@ -395,7 +482,7 @@ export function mountStroopRunner(options: RunStroopOptions): () => void {
       display_element: targetEl,
       on_finish: () => {
         if (!finalized) {
-          finalize(records.length === schedule.length ? 'completed' : 'interrupted')
+          finalize(records.length === schedule.length && events.length === pageCount ? 'completed' : 'interrupted')
         }
       },
     })
@@ -406,30 +493,59 @@ export function mountStroopRunner(options: RunStroopOptions): () => void {
         if (onExit) {
           cleanup()
           onExit()
+          return
         }
+        // Stop this run without creating a zero-trial receipt. Keep the bundle's
+        // completed questionnaire in its parent and any saved pre-trial pages.
+        finalized = true
+        window.removeEventListener('blur', onBlur)
+        document.removeEventListener('visibilitychange', onVisChange)
+        jsPsych.abortExperiment()
+        activeJsPsych = null
+        targetEl.replaceWith(targetEl.cloneNode(false))
+        stageWrap.hidden = true
+        introEl.hidden = false
+        consentEl.checked = false
+        pausedAnonymousId = !pid && events.length ? receiptId : undefined
+        showResume()
+        stopNotice.textContent = '实验已停止。尚未完成首个试次，未生成结果文件。' +
+          (readCheckpoint(pid) ? '已保留本机进度，重新确认同意后可续答。' : '重新开始前请再次确认同意。')
+        stopNotice.hidden = false
+        stopNotice.focus()
         return
       }
+      finalize('interrupted')
       try {
         jsPsych.abortExperiment()
       } catch {
         /* ignore */
       }
-      finalize('interrupted')
     }
 
     const allowedKeys = allowedKeysFor(design)
+    const singleKey = design.paradigm === 'go_nogo' || (design.paradigm === 'n_back' && !design.nontarget_key)
     const timeline: Record<string, unknown>[] = []
     let lastBlock: number | null = records.length ? records[records.length - 1].block : null
-    let lastPhase: string | null = null
+    let lastPhase = schedule[records.length - 1]?.phase ?? null
 
+    const appendPages = (position: number) => {
+      for (const stage of pages.get(position) || []) {
+        timeline.push(stagePage(stage, position, targetEl, progressEl, (event) => {
+          if (finalized || destroyed) return
+          events.push(event)
+          persistState(false)
+        }))
+      }
+    }
     for (const trial of remaining) {
+      appendPages(trial.trial_index)
       if (lastPhase === 'study' && trial.phase === 'test') {
         timeline.push({
           type: jsPsychHtmlButtonResponse,
           stimulus: `<div class="psy-break-card"><h2>学习阶段结束</h2><p>接下来进入再认测验阶段，请判断每个词是刚才学过的旧词，还是未出现过的新词。</p>${keyLegendHtml}</div>`,
           choices: ['开始再认测验'],
         })
-      } else if (lastBlock !== null && trial.block !== lastBlock) {
+      } else if (!custom && lastBlock !== null && trial.block !== lastBlock) {
         if (lastBlock === 0 && !trial.practice) {
           timeline.push({
             type: jsPsychHtmlButtonResponse,
@@ -472,6 +588,7 @@ export function mountStroopRunner(options: RunStroopOptions): () => void {
           choices: 'NO_KEYS',
           trial_duration: studyMs,
           on_finish: () => {
+            if (finalized || destroyed) return
             records.push({
               trial_id: trial.trial_id,
               trial_index: trial.trial_index,
@@ -486,19 +603,27 @@ export function mountStroopRunner(options: RunStroopOptions): () => void {
         })
       } else {
         const timeoutMs = trial.timeout_ms ?? design.timeout_ms ?? 2000
+        const captureAnyKey = singleKey || (custom && trial.correct_response === null)
         const showHints =
           design.show_key_hints === 'always' ||
           (design.show_key_hints === 'practice_only' && trial.practice)
         timeline.push({
           type: jsPsychHtmlKeyboardResponse,
           stimulus: `<div class="psy-stroop-stage"><div class="psy-stroop-word" style="color:${escapeHtml(trial.color_hex)}">${escapeHtml(textToShow)}</div>${showHints ? keyLegendHtml : ''}</div>`,
-          choices: allowedKeys,
+          // Inhibition means no key at all. Do not store the identity of unrelated keys.
+          choices: captureAnyKey ? 'ALL_KEYS' : allowedKeys,
+          // Hide only the stimulus. The keyboard remains active until the response deadline.
+          ...(design.paradigm === 'n_back'
+            ? { stimulus_duration: Math.min(design.stimulus_ms ?? 500, timeoutMs) }
+            : {}),
           trial_duration: timeoutMs,
           on_finish: (data: { response?: string | null; rt?: number | null }) => {
-            const resp = typeof data.response === 'string' ? data.response.toLowerCase() : null
+            if (finalized || destroyed) return
+            const pressed = typeof data.response === 'string' ? data.response.toLowerCase() : null
+            const resp = captureAnyKey && pressed !== null && !allowedKeys.includes(pressed) ? 'other' : pressed
             const rtMs =
               resp === null
-                ? timeoutMs
+                ? null
                 : Math.min(timeoutMs, Math.max(0, Math.round((data.rt ?? 0) * 1000) / 1000))
             records.push({
               trial_id: trial.trial_id,
@@ -546,26 +671,57 @@ export function mountStroopRunner(options: RunStroopOptions): () => void {
       }
     }
 
+    appendPages(schedule.length)
     void jsPsych.run(timeline as Parameters<typeof jsPsych.run>[0])
   }
 
-  const startBtn = container.querySelector('#psy-start-btn') as HTMLButtonElement
-  startBtn.onclick = () => {
-    clearCheckpoint()
-    startSession(null)
-  }
-
-  const resumeBtn = container.querySelector('#psy-resume-btn') as HTMLButtonElement | null
-  if (resumeBtn && existingCkpt) {
-    resumeBtn.onclick = () => startSession(existingCkpt)
-  }
-  const forgetBtn = container.querySelector('#psy-forget-btn') as HTMLButtonElement | null
-  if (forgetBtn) {
-    forgetBtn.onclick = () => {
-      clearCheckpoint()
-      const box = container.querySelector('#psy-resume-box') as HTMLElement | null
-      if (box) box.remove()
+  const startBtn = container.querySelector<HTMLButtonElement>('#psy-start-btn')!
+  const slot = container.querySelector<HTMLElement>('#psy-resume-slot')!
+  const showResume = () => {
+    const pid = currentPid()
+    const checkpoint = readCheckpoint(pid)
+    slot.replaceChildren()
+    startBtn.hidden = Boolean(pid && checkpoint)
+    startBtn.textContent = checkpoint ? '开始新作答' : '开始实验'
+    if (!checkpoint) return
+    slot.innerHTML = `
+      <div class="psy-exp-box" id="psy-resume-box">
+        <strong>${pid ? '此编号有未完成的作答' : '本标签页有未完成的匿名作答'}</strong>
+        <p class="psy-exp-muted">已完成 ${checkpoint.trials.length} 个试次。仅限本人续答。${pid ? '换人请更换编号或留空开始新作答。' : '换人请选择开始新作答。'}</p>
+        <div class="psy-exp-actions">
+          <button type="button" id="psy-resume-btn" class="psy-btn-primary">从上次进度继续作答</button>
+          <button type="button" id="psy-forget-btn" class="psy-btn-ghost">清除这份进度</button>
+        </div>
+      </div>`
+    slot.querySelector<HTMLButtonElement>('#psy-resume-btn')!.onclick = () => {
+      const saved = readCheckpoint(currentPid())
+      if (currentPid() !== pid || saved?.receipt_id !== checkpoint.receipt_id) {
+        showResume()
+        return
+      }
+      startSession(saved)
     }
+    slot.querySelector<HTMLButtonElement>('#psy-forget-btn')!.onclick = () => {
+      if (currentPid() === pid && readCheckpoint(pid)?.receipt_id === checkpoint.receipt_id) clearCheckpoint(pid)
+      showResume()
+    }
+  }
+  if (enableCheckpoint && !quickPilot) {
+    showResume()
+    pidInput?.addEventListener('input', () => {
+      stopNotice.hidden = true
+      consentEl.checked = false
+      errEl.textContent = ''
+      showResume()
+    })
+  }
+  startBtn.onclick = () => {
+    if (currentPid() && readCheckpoint(currentPid())) {
+      showResume()
+      errEl.textContent = '此编号有未完成的记录，请确认是本人后续答，或更换编号。需要重做时请先清除这份进度。'
+      return
+    }
+    startSession(null)
   }
 
   if (skipIntro) {

@@ -1,6 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { atStudy, receiveProject, shouldPoll } from './shellState.ts'
+import { atStudy, isExternalBatch, receiveProject, shouldPoll } from './shellState.ts'
+
+test('external replacements do not inherit the experiment panel, including saved older branches', () => {
+  const raw = { id: 'raw', summary: { source: 'local_collection' } }
+  const wide = { id: 'wide', parent_id: 'raw', summary: { design_contract: {} } }
+  const csv = { id: 'csv', parent_id: 'wide', summary: { kind: 'import', design_contract: {} } }
+  const next = { id: 'new', parent_id: 'csv', summary: { design_contract: {} } }
+  const ds = { versions: [raw, wide, csv, next] }
+  assert.deepEqual(ds.versions.map((v) => isExternalBatch(ds, v)), [false, false, true, true])
+})
 
 function project(revision = 1) {
   return {

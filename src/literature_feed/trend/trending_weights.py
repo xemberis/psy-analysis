@@ -9,16 +9,21 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, Tuple
+
+from src.utils.atomic_files import atomic_write_bytes
+from src.utils.cache_manager import _is_link
 
 if TYPE_CHECKING:
     from ..storage.feed_store import FeedStore
     from .domain_weights import DomainWeights
 
 logger = logging.getLogger(__name__)
+_MAX_YAML_BYTES = 5 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -213,8 +218,8 @@ def write_trending_yaml(tw: TrendingWeights, path) -> None:
         raise RuntimeError("PyYAML required to write trending_weights.yaml") from exc
 
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".yaml.tmp")
+    if _is_link(path.parent) or _is_link(path):
+        raise ValueError("趋势权重文件路径不可为符号链接或目录联接。")
 
     payload = {
         "version": 1,
@@ -237,17 +242,12 @@ def write_trending_yaml(tw: TrendingWeights, path) -> None:
         ],
     }
 
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("# trending weights - auto-generated" + chr(10))
-        f.write("# generated: " + tw.generated_at + chr(10) + chr(10))
-        yaml.safe_dump(payload, f, allow_unicode=True, sort_keys=False)
-        f.flush()
-        try:
-            os.fsync(f.fileno())
-        except OSError:
-            pass
-
-    os.replace(tmp, path)
+    content = (
+        "# trending weights - auto-generated\n"
+        f"# generated: {tw.generated_at}\n\n"
+        + yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+    )
+    atomic_write_bytes(path, content.encode("utf-8"))
     logger.info("write_trending_yaml: wrote %d entries to %s", len(tw.entries), path)
 
 
@@ -260,13 +260,22 @@ def load_trending_weights(path) -> TrendingWeights:
         return TrendingWeights.empty()
 
     path = Path(path)
-    if not path.exists():
-        logger.debug("trending_weights.yaml not found at %s", path)
+    if _is_link(path.parent) or _is_link(path) or not path.exists():
+        logger.debug("trending_weights.yaml not found or linked at %s", path)
         return TrendingWeights.empty()
 
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+        with open(path, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return TrendingWeights.empty()
+            raw = f.read(_MAX_YAML_BYTES + 1)
+        if len(raw) > _MAX_YAML_BYTES:
+            logger.warning("trending_weights.yaml exceeds size limit: %s", path)
+            return TrendingWeights.empty()
+        data = yaml.safe_load(raw.decode("utf-8")) or {}
+        if not isinstance(data, dict):
+            logger.warning("trending_weights.yaml root is not a mapping: %s", path)
+            return TrendingWeights.empty()
     except Exception as exc:
         logger.warning("Failed to load trending_weights.yaml: %s", exc)
         return TrendingWeights.empty()

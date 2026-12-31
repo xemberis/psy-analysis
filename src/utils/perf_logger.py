@@ -6,13 +6,17 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import os
+import stat
 import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+
+from src.utils.cache_manager import _is_link
 
 
 PERF_LOG_PATH = Path("data/perf_log.jsonl")
@@ -57,8 +61,12 @@ def log_perf_event(
     entry.update(kwargs)
 
     try:
+        if _is_link(PERF_LOG_PATH.parent) or _is_link(PERF_LOG_PATH):
+            return
         PERF_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         with open(PERF_LOG_PATH, "a", encoding="utf-8") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception:
         pass
@@ -66,13 +74,23 @@ def log_perf_event(
 
 def read_perf_log(last_n: int = 100) -> list[dict]:
     """读取最近 N 条性能日志。"""
+    if last_n <= 0 or _is_link(PERF_LOG_PATH.parent) or _is_link(PERF_LOG_PATH):
+        return []
     if not PERF_LOG_PATH.exists():
         return []
-    lines = PERF_LOG_PATH.read_text(encoding="utf-8").strip().split("\n")
+    try:
+        with open(PERF_LOG_PATH, "r", encoding="utf-8") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return []
+            tail = deque((line for line in f if line.strip()), maxlen=last_n)
+    except OSError:
+        return []
     entries = []
-    for line in lines[-last_n:]:
+    for line in tail:
         try:
-            entries.append(json.loads(line))
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                entries.append(obj)
         except (json.JSONDecodeError, ValueError):
             continue
     return entries
@@ -80,11 +98,19 @@ def read_perf_log(last_n: int = 100) -> list[dict]:
 
 def clear_perf_log() -> int:
     """清除性能日志。返回删除的条目数。"""
+    if _is_link(PERF_LOG_PATH.parent) or _is_link(PERF_LOG_PATH):
+        return 0
     if not PERF_LOG_PATH.exists():
         return 0
-    count = len(PERF_LOG_PATH.read_text(encoding="utf-8").strip().split("\n"))
-    PERF_LOG_PATH.unlink()
-    return count
+    try:
+        with open(PERF_LOG_PATH, "r", encoding="utf-8") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return 0
+            count = sum(1 for line in f if line.strip())
+        PERF_LOG_PATH.unlink()
+        return count
+    except OSError:
+        return 0
 
 
 def perf_summary(last_n: int = 50) -> dict:

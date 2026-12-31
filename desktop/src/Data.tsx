@@ -19,6 +19,7 @@ import {
 import { api, download, form, json } from './api'
 import { FormatPicker, RowReview, type ExportFormat, type Review } from './DataReview'
 import type { Cell, Dataset, DeskProps, Meta, Project } from './types'
+import { isExternalBatch } from './shellState'
 import './data.css'
 
 const TrialMetricsPanel = lazy(() => import('./experiment/TrialMetricsPanel'))
@@ -28,6 +29,7 @@ interface Profile {
   name: string
   dtype: string
   kind: string
+  identifier?: boolean
   missing: number
   unique: number
   min?: Cell
@@ -64,14 +66,14 @@ const blank = {
   missing_cells: 0,
   profile: [],
 } as FramePreview
-const cell = (v: Cell | undefined) =>
+const cell = (v: Cell | undefined, identifier = false) =>
   v === null || v === undefined
     ? '—'
     : typeof v === 'boolean'
       ? v
         ? 'true'
         : 'false'
-      : typeof v === 'number'
+      : typeof v === 'number' && !identifier
         ? Number(v.toPrecision(8)).toString()
         : String(v)
 const split = (v: string) =>
@@ -942,9 +944,8 @@ export default function Data({ project, study, dataset, version, update, navigat
           ))}
           {dataset &&
             version &&
-            (Boolean((version.summary as Meta)?.design_contract) ||
-              Boolean(dataset.synthetic) ||
-              dataset.collection_engine === 'jspsych_v8') && (
+            !isExternalBatch(dataset, version) &&
+            (Boolean((version.summary as Meta)?.design_contract) || dataset.collection_engine === 'jspsych_v8') && (
               <Suspense fallback={null}>
                 <TrialMetricsPanel
                   project={project}
@@ -957,6 +958,9 @@ export default function Data({ project, study, dataset, version, update, navigat
                 />
               </Suspense>
             )}
+          {dataset?.synthetic && (!dataset.source_design_id || (version && isExternalBatch(dataset, version))) && (
+            <p className="panel" role="status">含合成演练数据，仅可用于流程验证，不能用于真实结论。</p>
+          )}
           {Object.keys(dictionary).length > 0 && (
             <div className="dt-dictionary-note">
               <span>
@@ -1982,8 +1986,8 @@ export default function Data({ project, study, dataset, version, update, navigat
                             <span className="muted"> / {c.missing}</span>
                           </td>
                           <td>{c.unique}</td>
-                          <td>
-                            {c.kind === 'number' ? `${cell(c.min)} — ${cell(c.max)}` : '—'}
+                          <td className={c.identifier ? 'dt-identifier-range' : undefined}>
+                            {c.kind === 'number' ? `${cell(c.min, c.identifier)} — ${cell(c.max, c.identifier)}` : '—'}
                             {dictionary[c.name]?.min !== undefined && (
                               <small>
                                 合法 {dictionary[c.name].min} — {dictionary[c.name].max}{' '}
@@ -2113,6 +2117,7 @@ function DataTable({
   columns: { c: string; i: number }[]
   small?: boolean
 }) {
+  const profiles = new Map(frame.profile?.map((profile) => [profile.name, profile]))
   return (
     <div className={`dt-table-wrap ${small ? 'dt-small-table' : ''}`}>
       <table className="dt-table">
@@ -2122,7 +2127,7 @@ function DataTable({
             {columns.map(({ c }) => (
               <th key={c}>
                 {c}
-                <span>{frame.profile?.find((p) => p.name === c)?.kind === 'number' ? '123' : 'Aa'}</span>
+                <span>{profiles.get(c)?.kind === 'number' ? '123' : 'Aa'}</span>
               </th>
             ))}
           </tr>
@@ -2131,11 +2136,14 @@ function DataTable({
           {frame.rows.map((row, i) => (
             <tr key={i}>
               <td className="dt-row-index">{(frame.offset || 0) + i + 1}</td>
-              {columns.map(({ c, i: col }) => (
-                <td key={c} className={row[col] === null ? 'dt-missing' : ''} title={cell(row[col])}>
-                  {cell(row[col])}
-                </td>
-              ))}
+              {columns.map(({ c, i: col }) => {
+                const text = cell(row[col], profiles.get(c)?.identifier)
+                return (
+                  <td key={c} className={row[col] === null ? 'dt-missing' : ''} title={text}>
+                    {text}
+                  </td>
+                )
+              })}
             </tr>
           ))}
         </tbody>
@@ -2180,11 +2188,14 @@ function ImportDialog({
   const [mappingName, setMappingName] = useState(''),
     [templateId, setTemplateId] = useState(''),
     [expectedColumns, setExpectedColumns] = useState<string[] | null>(null)
+  const [standardJsPsych, setStandardJsPsych] = useState(false)
+  const supportsJsPsych = !!file && /\.(csv|tsv|jsonl?)$/i.test(file.name)
+  const jsonTrials = standardJsPsych && !!file && /\.jsonl?$/i.test(file.name)
   const savedMappings = (project.studies.find((s) => s.id === studyId)?.import_mappings || []) as {
     id: string
     name: string
     source_columns: string[]
-    options: { rename?: Record<string, string>; text_columns?: string[]; sheet_name?: string }
+    options: { rename?: Record<string, string>; text_columns?: string[]; sheet_name?: string; jspsych_standard?: boolean }
   }[]
   const [ready, setReady] = useState(false),
     [sourceColumns, setSourceColumns] = useState<string[]>([])
@@ -2239,6 +2250,12 @@ function ImportDialog({
       prior?.focus()
     }
   }, [busy])
+  const importOptions = {
+    text_columns: jsonTrials ? [] : split(textCols),
+    ...(sheet ? { sheet_name: sheet } : {}),
+    ...(standardJsPsych ? { jspsych_standard: true } : {}),
+    rename: Object.fromEntries(Object.entries(mapping).filter(([a, b]) => a !== b)),
+  }
   const payload = () => {
     const f = new FormData()
     if (file) f.set('file', file)
@@ -2248,10 +2265,8 @@ function ImportDialog({
     f.set(
       'options',
       JSON.stringify({
-        text_columns: split(textCols),
-        ...(sheet ? { sheet_name: sheet } : {}),
+        ...importOptions,
         ...(expectedColumns ? { expected_columns: expectedColumns } : {}),
-        rename: Object.fromEntries(Object.entries(mapping).filter(([a, b]) => a !== b)),
       }),
     )
     return f
@@ -2278,7 +2293,7 @@ function ImportDialog({
       )
       setReady(true)
     } catch (e) {
-      setError((e as Error).message)
+      if (token === generation.current) setError((e as Error).message)
     } finally {
       setBusy(false)
     }
@@ -2311,11 +2326,7 @@ function ImportDialog({
           revision: project.revision,
           name: mappingName.trim(),
           source_columns: sourceColumns,
-          options: {
-            text_columns: split(textCols),
-            ...(sheet ? { sheet_name: sheet } : {}),
-            rename: Object.fromEntries(Object.entries(mapping).filter(([a, b]) => a !== b)),
-          },
+          options: importOptions,
         }),
       )
       update(next)
@@ -2361,6 +2372,8 @@ function ImportDialog({
                   setTemplateId(id)
                   const m = savedMappings.find((x) => x.id === id)
                   setMapping(m?.options.rename || {})
+                  setStandardJsPsych(m?.options.jspsych_standard === true)
+                  setError('')
                   setTextCols(m?.options.text_columns?.join(', ') || '')
                   setSheet(m?.options.sheet_name || '')
                   setExpectedColumns(m?.source_columns || null)
@@ -2391,6 +2404,8 @@ function ImportDialog({
                 setFile(f || null)
                 setName(f?.name.replace(/\.[^.]+$/, '') || '')
                 const selected = savedMappings.find((m) => m.id === templateId)
+                setStandardJsPsych(selected?.options.jspsych_standard === true)
+                setError('')
                 setMapping(selected?.options.rename || {})
                 setSheet(selected?.options.sheet_name || '')
                 setSourceColumns([])
@@ -2399,6 +2414,36 @@ function ImportDialog({
               }}
             />
           </label>
+          {(supportsJsPsych || standardJsPsych) && (
+            <div className="dt-field">
+              <label className="dt-check-line">
+                <input
+                  type="checkbox"
+                  checked={standardJsPsych}
+                  disabled={busy}
+                  onChange={(e) => {
+                    setStandardJsPsych(e.target.checked)
+                    setTemplateId('')
+                    setExpectedColumns(null)
+                    setMapping({})
+                    setSheet('')
+                    setSourceColumns([])
+                    setCandidate(null)
+                    setError('')
+                    invalidate()
+                  }}
+                />
+                标准 jsPsych 7/8 格式
+              </label>
+              {standardJsPsych && (
+                <small>
+                  {file && !supportsJsPsych
+                    ? '请改选 CSV、TSV、JSON 或 JSONL，或取消标准格式。'
+                    : '外部试次表会统一编号和反应时列名，保留未作答行。本机离线结果请到“问卷与实验 → 数据回收”核验。'}
+                </small>
+              )}
+            </div>
+          )}
           <label className="dt-field">
             导入方式
             <select
@@ -2415,7 +2460,7 @@ function ImportDialog({
                 </option>
               ))}
             </select>
-            {target && <small>保留这个数据集的历史版本。已保存的分析规则可用于新一批数据。</small>}
+            {target && <small>保留历史版本。新文件作为独立来源，不沿用原实验说明。已保存的分析规则可用于新一批数据。</small>}
           </label>
           <div className="dt-fields-2">
             <label className="dt-field">
@@ -2433,6 +2478,7 @@ function ImportDialog({
             <label className="dt-field">
               按文本保留的编号列
               <input
+                disabled={jsonTrials}
                 value={textCols}
                 onChange={(e) => {
                   setTextCols(e.target.value)
@@ -2440,7 +2486,9 @@ function ImportDialog({
                 }}
                 placeholder="编号, participant_id"
               />
-              <small>避免 001 被转换为 1，多个列名用逗号分隔。</small>
+              <small>{jsonTrials ? 'JSON 中的编号按原文件类型导入。' : standardJsPsych
+                ? '常用被试编号自动按文本保留。其他列请填原始列名。'
+                : '避免 001 被转换为 1，多个列名用逗号分隔。'}</small>
             </label>
           </div>
           {sheets.length > 1 && (
@@ -2475,6 +2523,12 @@ function ImportDialog({
                   {candidate.preview.total} 行 · {candidate.preview.columns.length} 列
                 </span>
               </div>
+              {standardJsPsych && !!(candidate.meta.rt_quality as Meta | undefined)?.missing && (
+                <p>原始反应时为空 {String((candidate.meta.rt_quality as Meta).missing)} 行，未自动填入时长。</p>
+              )}
+              {standardJsPsych && Array.isArray(candidate.meta.warnings) && candidate.meta.warnings.map((warning, i) => (
+                <p key={i} className="dt-warning" role="alert">{String(warning)}</p>
+              ))}
               <div className="dt-save-mapping">
                 <label className="dt-field">
                   保存为本研究的导入映射
@@ -2515,6 +2569,9 @@ function ImportDialog({
                   ))}
                 </div>
               </details>
+              {standardJsPsych && candidate.preview.columns.length > 3 && (
+                <small className="dt-preview-swipe muted">左右滑动表格可查看其余字段。</small>
+              )}
               <DataTable
                 frame={candidate.preview}
                 columns={candidate.preview.columns.map((c, i) => ({ c, i }))}
@@ -2530,7 +2587,7 @@ function ImportDialog({
               : '预览后核对字段和编号，再添加到当前研究。'}
           </p>
           <div>
-            <button className="btn" disabled={!file || busy} onClick={() => void previewImport()}>
+            <button className="btn" disabled={!file || busy || (standardJsPsych && !supportsJsPsych)} onClick={() => void previewImport()}>
               {busy ? <RefreshCw size={15} className="dt-spin" /> : <Search size={15} />}预览文件
             </button>
             <button

@@ -447,3 +447,39 @@ def test_read_owner_pid_single_entry_unchanged(tmp_path):
     lf.write_bytes(b"x\npid=42 acquired_at=2026-09-30T09:00:00+00:00\n")
     mgr = LockManager(lf)
     assert mgr._read_owner_pid() == 42
+
+
+def test_read_owner_pid_tail_bounded_and_rejects_symlink(tmp_path, monkeypatch):
+    """超大锁文件走尾部 8 KiB 有界读取（跳过 byte 0），符号链接返回 None。"""
+    lf = _lock_file(tmp_path)
+    # 1-byte lock sentinel only -> None
+    lf.write_bytes(b"x")
+    mgr = LockManager(lf)
+    assert mgr._read_owner_pid() is None
+
+    # > 16 KiB lock file -> reads latest pid from tail
+    padding = b"\npid=11111 acquired_at=2026-01-01T00:00:00+00:00\n" * 400
+    lf.write_bytes(b"x" + padding + b"\npid=987654 acquired_at=2026-12-29T00:00:00+00:00\n")
+    assert lf.stat().st_size > 16384
+    assert mgr._read_owner_pid() == 987654
+
+    # Symlinked lock file -> None
+    monkeypatch.setattr(lmk, "_is_link", lambda p: p == lf)
+    assert mgr._read_owner_pid() is None
+
+
+def test_wave43_lock_manager_rejects_symlinks_in_break_stale_and_acquire(tmp_path, monkeypatch):
+    """符号链接锁文件：break_stale 拒绝删除返回 False，acquire 拒绝打开抛 LockBusyError。"""
+    lf = _lock_file(tmp_path)
+    lf.write_text("x\npid=99999\n", encoding="utf-8")
+    old = time.time() - 3600
+    os.utime(lf, (old, old))
+    mgr = LockManager(lf, ttl_seconds=60)
+
+    monkeypatch.setattr(lmk, "_is_link", lambda p: p == lf)
+    assert mgr.break_stale() is False
+    assert lf.exists()
+
+    with pytest.raises(LockBusyError, match="符号链接"):
+        with mgr.acquire():
+            pass

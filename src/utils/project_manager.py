@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.utils.app_paths import PROJECTS_DIR
+from src.utils.cache_manager import _is_link
 from src.utils.instance_lock import ProjectLockedError, project_lock
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,8 @@ logger = logging.getLogger(__name__)
 
 INDEX_FILE = PROJECTS_DIR / "index.json"
 _IO_LOCK = threading.RLock()
+_MAX_INDEX_BYTES = 5 * 1024 * 1024
+_MAX_WORKSPACE_BYTES = 200 * 1024 * 1024
 
 
 def _project_path(identifier: str) -> Path:
@@ -168,6 +171,9 @@ def _new_id() -> str:
 
 def _atomic_write_json(path: Path, payload: Any, *, indent: int | None = None, before_replace=None) -> None:
     """在目标目录写临时文件后原子替换，避免中断写盘损坏原项目。"""
+    path = Path(path)
+    if _is_link(path.parent) or _is_link(path):
+        raise OSError("目标路径不可为符号链接或目录联接。")
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path: Path | None = None
     try:
@@ -185,6 +191,8 @@ def _atomic_write_json(path: Path, payload: Any, *, indent: int | None = None, b
             os.fsync(temp_file.fileno())
         if before_replace is not None:
             before_replace()
+        if _is_link(path.parent) or _is_link(path):
+            raise OSError("目标路径不可为符号链接或目录联接。")
         os.replace(temp_path, path)
     except Exception:
         if temp_path is not None:
@@ -224,6 +232,8 @@ def _recover_index_from_workspaces() -> List[Project]:
 
 def _read_index() -> List[Project]:
     with _IO_LOCK:
+        if _is_link(PROJECTS_DIR) or _is_link(INDEX_FILE):
+            raise OSError("工作区或索引必须为独立的普通文件。")
         if not _regular_file(INDEX_FILE):
             # 索引单独丢失时，仅从本程序生成的编号恢复，不能把任意 JSON 当项目打开。
             recovered = [p for p in _recover_index_from_workspaces() if re.fullmatch("[0-9a-f]{12}", p.id)]
@@ -232,8 +242,13 @@ def _read_index() -> List[Project]:
             return recovered
         valid = {}
         try:
-            with open(INDEX_FILE, encoding="utf-8") as f:
-                data = json.load(f)
+            with open(INDEX_FILE, "rb") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    raise OSError("工作区或索引必须为独立的普通文件。")
+                raw = f.read(_MAX_INDEX_BYTES + 1)
+            if len(raw) > _MAX_INDEX_BYTES:
+                raise ValueError("项目索引超过大小上限")
+            data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, list):
                 raise ValueError("项目索引根节点不是列表")
             for row in data:
@@ -452,10 +467,16 @@ def load_workspace(project_id: str) -> Optional[Dict[str, Any]]:
     if proj is None:
         return None
     try:
-        if not _regular_file(proj.file_path):
+        if _is_link(PROJECTS_DIR) or _is_link(proj.file_path) or not _regular_file(proj.file_path):
             return None
-        with open(proj.file_path, encoding="utf-8") as f:
-            return json.load(f)
+        with open(proj.file_path, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            raw = f.read(_MAX_WORKSPACE_BYTES + 1)
+        if len(raw) > _MAX_WORKSPACE_BYTES:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
     except Exception:
         logger.debug("project_manager: 操作失败", exc_info=True)
         return None
@@ -472,12 +493,19 @@ def migrate_legacy_autosave() -> Optional[Project]:
     幂等：迁移成功后删除旧文件；旧文件不存在时返回 None。
     """
     # 跟随 PROJECTS_DIR，便于测试/便携部署把全部持久化重定向到隔离目录。
-    legacy_file = PROJECTS_DIR.parent / "autosave.json"
-    if not legacy_file.exists():
+    if _is_link(PROJECTS_DIR.parent):
         return None
+    legacy_file = PROJECTS_DIR.parent / "autosave.json"
     try:
-        with open(legacy_file, encoding="utf-8") as f:
-            ws = json.load(f)
+        if _is_link(legacy_file) or not _regular_file(legacy_file):
+            return None
+        with open(legacy_file, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            raw = f.read(_MAX_WORKSPACE_BYTES + 1)
+        if len(raw) > _MAX_WORKSPACE_BYTES:
+            return None
+        ws = json.loads(raw.decode("utf-8"))
     except Exception:
         logger.debug("project_manager: 操作失败", exc_info=True)
         return None
@@ -488,9 +516,10 @@ def migrate_legacy_autosave() -> Optional[Project]:
 
     # 清理旧文件
     try:
-        legacy_file.unlink()
+        if not _is_link(legacy_file) and _regular_file(legacy_file):
+            legacy_file.unlink()
         legacy_meta = PROJECTS_DIR.parent / "autosave_meta.json"
-        if legacy_meta.exists():
+        if not _is_link(legacy_meta) and _regular_file(legacy_meta):
             legacy_meta.unlink()
     except Exception:
         pass

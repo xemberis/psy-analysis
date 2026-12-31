@@ -14,12 +14,17 @@ import contextlib
 import hashlib
 import json
 import os
+import re
+import stat
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
+from src.utils.cache_manager import _is_link
 from ..paths import JSONL_RAW_DIR, ensure_dirs
+
+_SAFE_DAY_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
 _LOCK = threading.Lock()
@@ -41,13 +46,31 @@ class JsonlArchive:
         ensure_dirs()
         self.root.mkdir(parents=True, exist_ok=True)
 
-    def _file_for(self, source_id: str, date: Optional[str] = None) -> Path:
-        day = date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    def _file_for(
+        self,
+        source_id: str,
+        date: Optional[str] = None,
+        *,
+        create_dir: bool = False,
+    ) -> Path:
+        day = date if date is not None else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if not isinstance(day, str) or not _SAFE_DAY_RE.fullmatch(day):
+            raise ValueError("日期格式无效，不能包含路径分隔符或特殊字符。")
+        if _is_link(self.root):
+            raise ValueError("归档根目录不可为符号链接或目录联接。")
         day_dir = self.root / day
-        day_dir.mkdir(parents=True, exist_ok=True)
+        if _is_link(day_dir):
+            raise ValueError("归档日期目录不可为符号链接或目录联接。")
+        if day_dir.resolve().parent != self.root.resolve():
+            raise ValueError("归档路径超出根目录范围。")
+        if create_dir:
+            day_dir.mkdir(parents=True, exist_ok=True)
         # 避免路径注入：只允许字母数字下划线连字符
         safe = "".join(c for c in source_id if c.isalnum() or c in "-_") or "unknown"
-        return day_dir / f"{safe}.jsonl"
+        target = day_dir / f"{safe}.jsonl"
+        if _is_link(target):
+            raise ValueError("归档文件不可为符号链接。")
+        return target
 
     def append(
         self,
@@ -57,10 +80,12 @@ class JsonlArchive:
         date: Optional[str] = None,
     ) -> Path:
         """追加一条记录。返回被写入的文件路径。"""
-        path = self._file_for(source_id, date=date)
+        path = self._file_for(source_id, date=date, create_dir=True)
         line = json.dumps(record, ensure_ascii=False) + "\n"
         with _LOCK:
             with path.open("a", encoding="utf-8", newline="\n") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    raise ValueError("归档目标必须为常规文件。")
                 f.write(line)
         return path
 
@@ -71,20 +96,24 @@ class JsonlArchive:
         *,
         date: Optional[str] = None,
     ) -> Path:
-        path = self._file_for(source_id, date=date)
+        path = self._file_for(source_id, date=date, create_dir=bool(records))
         if not records:
             return path
         lines = [json.dumps(r, ensure_ascii=False) + "\n" for r in records]
         with _LOCK:
             with path.open("a", encoding="utf-8", newline="\n") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    raise ValueError("归档目标必须为常规文件。")
                 f.writelines(lines)
         return path
 
     def iter_day(self, source_id: str, date: str) -> Iterator[Dict[str, Any]]:
-        path = self._file_for(source_id, date=date)
+        path = self._file_for(source_id, date=date, create_dir=False)
         if not path.exists():
             return
         with path.open("r", encoding="utf-8") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return
             for line in f:
                 line = line.strip()
                 if not line:
@@ -93,6 +122,20 @@ class JsonlArchive:
                     yield json.loads(line)
 
     def list_dates(self) -> list:
-        if not self.root.exists():
+        if _is_link(self.root) or not self.root.is_dir():
             return []
-        return sorted(p.name for p in self.root.iterdir() if p.is_dir())
+        dates = []
+        try:
+            with os.scandir(self.root) as it:
+                for entry in it:
+                    p = Path(entry.path)
+                    try:
+                        if entry.is_symlink() or _is_link(p):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            dates.append(entry.name)
+                    except OSError:
+                        continue
+        except OSError:
+            return []
+        return sorted(dates)

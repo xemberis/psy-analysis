@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
+import stat
 from threading import Lock
 from typing import Literal
 
@@ -17,6 +19,9 @@ from .experiment import routes as experiment_routes
 from .http_guard import LocalGuard
 from .service import DeskService, find
 from .store import ConflictError
+from .table_download import attachment, safe_filename
+from src.utils.atomic_files import atomic_write_bytes
+from src.utils.cache_manager import _is_link
 from src.utils.instance_lock import project_lock
 
 DIST = Path(__file__).resolve().parents[2] / "desktop" / "dist"
@@ -27,7 +32,7 @@ _guard = Lock()
 
 class Edit(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    revision: int = Field(ge=0)
+    revision: int = Field(ge=0, strict=True)
 
 
 class Name(BaseModel):
@@ -132,9 +137,14 @@ def create_app(root: Path, *, origin: str, ticket: str, dist: Path = DIST) -> Fa
     def projects():
         result = {"projects": app.state.service.store.list_projects()}
         try:
-            result["location"] = Location.model_validate_json(
-                cursor.read_bytes()
-            ).model_dump()
+            if not _is_link(cursor.parent) and not _is_link(cursor):
+                with open(cursor, "rb") as f:
+                    if stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                        raw = f.read(4097)
+                        if len(raw) <= 4096:
+                            result["location"] = Location.model_validate_json(
+                                raw
+                            ).model_dump()
         except (OSError, ValueError):
             pass
         return result
@@ -142,9 +152,9 @@ def create_app(root: Path, *, origin: str, ticket: str, dist: Path = DIST) -> Fa
     @router.post("/location")
     def location(body: Location):
         with location_lock:
-            temp = cursor.with_suffix(".tmp")
-            temp.write_text(body.model_dump_json(), encoding="utf-8")
-            temp.replace(cursor)
+            if _is_link(cursor.parent) or _is_link(cursor):
+                raise OSError("位置记录文件不可为符号链接或目录联接。")
+            atomic_write_bytes(cursor, body.model_dump_json().encode("utf-8"))
         return {"ok": True}
 
     @router.post("/projects")
@@ -196,7 +206,8 @@ def create_app(root: Path, *, origin: str, ticket: str, dist: Path = DIST) -> Fa
             app.state.service.store.backup(pid),
             media_type="application/zip",
             headers={
-                "Content-Disposition": 'attachment; filename="research-backup.zip"'
+                "Content-Disposition": 'attachment; filename="research-backup.zip"',
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
@@ -209,7 +220,8 @@ def create_app(root: Path, *, origin: str, ticket: str, dist: Path = DIST) -> Fa
             data,
             media_type="application/zip" if compressed else "application/json",
             headers={
-                "Content-Disposition": f'attachment; filename="legacy-original.{suffix}"'
+                "Content-Disposition": f'attachment; filename="legacy-original.{suffix}"',
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
@@ -222,12 +234,16 @@ def create_app(root: Path, *, origin: str, ticket: str, dist: Path = DIST) -> Fa
         return Response(
             app.state.service.store.backup(pid, sid),
             media_type="application/zip",
-            headers={"Content-Disposition": 'attachment; filename="study-backup.zip"'},
+            headers={
+                "Content-Disposition": 'attachment; filename="study-backup.zip"',
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
     @router.post("/legacy")
     def legacy(file: UploadFile, name: str = Form("")):
-        label = name.strip() or Path(file.filename or "旧版项目").stem + " · 副本"
+        safe_name = safe_filename(file.filename or "旧版项目", "旧版项目")
+        label = name.strip() or Path(safe_name).stem + " · 副本"
         return app.state.service.store.import_legacy(
             file.file.read(200 * 1024**2 + 1), label
         )
@@ -295,11 +311,7 @@ def create_app(root: Path, *, origin: str, ticket: str, dist: Path = DIST) -> Fa
         engine.generate_run_code(run, "r")
         _, _, ver = selection(project, sid, run["dataset_id"], run["version_id"])
         payload = export_csv(svc.store.frame(pid, ver["asset"]), run["plan"])
-        return Response(
-            payload,
-            media_type="text/csv",
-            headers={"Content-Disposition": 'attachment; filename="data.csv"'},
-        )
+        return attachment(payload, "data.csv", "text/csv")
 
     @router.post(STUDY + "/recipes")
     def recipe(pid: str, sid: str, body: Recipe):

@@ -1,4 +1,17 @@
-import type { Project } from './types'
+import type { Dataset, Project, Version } from './types'
+
+/** An external upload starts a new source even in an older collection dataset. */
+export function isExternalBatch(dataset: Dataset, version: Version): boolean {
+  const seen = new Set<string>()
+  let cursor: Version | undefined = version
+  while (cursor && !seen.has(cursor.id)) {
+    if (cursor.summary?.kind === 'import') return true
+    seen.add(cursor.id)
+    const parent: string | undefined = cursor.parent_id
+    cursor = parent ? dataset.versions.find((v) => v.id === parent) : undefined
+  }
+  return false
+}
 
 /** The current study belongs to this window. Browsing does not edit research data. */
 export function atStudy(project: Project, id: string | null | undefined): Project {

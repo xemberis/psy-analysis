@@ -15,16 +15,19 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Dict
 
 from src.utils.app_paths import APP_HOME, PREFS_FILE
+from src.utils.cache_manager import _is_link
 
 
 PREFS_DIR = APP_HOME
 _PREFS_LOCK = threading.RLock()
+_MAX_PREFS_BYTES = 5 * 1024 * 1024
 
 
 # 这些字段从 session_state 持久化到文件
@@ -54,19 +57,30 @@ def _ensure_dir() -> None:
 
 
 def load_prefs() -> Dict[str, Any]:
-    """读取本地偏好；不存在或损坏返回空 dict。"""
+    """读取本地偏好；不存在、为链接或损坏返回空 dict。"""
     with _PREFS_LOCK:
-        if not PREFS_FILE.exists():
+        if _is_link(PREFS_DIR) or _is_link(PREFS_FILE) or not PREFS_FILE.exists():
             return {}
         try:
-            return json.loads(PREFS_FILE.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+            with open(PREFS_FILE, "rb") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    return {}
+                raw = f.read(_MAX_PREFS_BYTES + 1)
+            if len(raw) > _MAX_PREFS_BYTES:
+                return {}
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError):
             return {}
 
 
 def save_prefs(prefs: Dict[str, Any]) -> bool:
     """原子写入本地偏好文件，失败时保留上一份有效内容。"""
+    if not isinstance(prefs, dict):
+        return False
     with _PREFS_LOCK:
+        if _is_link(PREFS_DIR) or _is_link(PREFS_FILE):
+            return False
         temp_path: Path | None = None
         try:
             _ensure_dir()
@@ -82,6 +96,9 @@ def save_prefs(prefs: Dict[str, Any]) -> bool:
                 json.dump(prefs, temp_file, ensure_ascii=False, indent=2)
                 temp_file.flush()
                 os.fsync(temp_file.fileno())
+            if _is_link(PREFS_FILE):
+                temp_path.unlink(missing_ok=True)
+                return False
             os.replace(temp_path, PREFS_FILE)
             return True
         except (OSError, TypeError, ValueError):
@@ -148,6 +165,8 @@ def update_runtime_models(provider: str, models: list) -> bool:
 def reset_prefs() -> bool:
     """清空本地偏好（用户手动重置时调用）。"""
     with _PREFS_LOCK:
+        if _is_link(PREFS_DIR) or _is_link(PREFS_FILE):
+            return False
         try:
             if PREFS_FILE.exists():
                 PREFS_FILE.unlink()

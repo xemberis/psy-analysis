@@ -62,6 +62,20 @@ def test_never_serves_an_incomplete_build(desktop, fault):
         verify_bundle(dist)
 
 
+@pytest.mark.parametrize("target", ["dist", "release", "asset"])
+def test_verify_bundle_rejects_symlinks_or_junctions(desktop, monkeypatch, target):
+    from src.desk import bundle as desk_bundle
+
+    dist = desktop / "dist"
+    release_file = dist / "release.json"
+    script = next((dist / "assets").glob("*.js"))
+    flagged = {"dist": dist, "release": release_file, "asset": script}[target]
+
+    monkeypatch.setattr(desk_bundle, "_is_link", lambda p: Path(p) == flagged)
+    with pytest.raises(ValueError, match="安装不完整"):
+        verify_bundle(dist)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows desktop shortcuts")
 def test_both_windows_commands_forward_arguments_to_the_same_application(tmp_path):
     def launch(filename):

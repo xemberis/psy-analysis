@@ -1,7 +1,10 @@
 from inspect import getsource
 
 from src.analysis import mixed_design, mixed_sample
+from src.analysis.group_sample import welch_pair
 from src.analysis.within_subject import _row_generator, spherical_residuals
+
+from .t_reference import WELCH_PAIR_R
 
 MIXED_ENTRY = r'''def fitted_mixed(data, measures, between, within=None, subject=None, level=.95,
                  repeats=0, seed=42, policy="listwise", bounds=None, sizes=None):
@@ -15,11 +18,14 @@ MIXED_ENTRY = r'''def fitted_mixed(data, measures, between, within=None, subject
 
 MIXED_PYTHON = "\n\n".join((
     getsource(mixed_sample), getsource(_row_generator), getsource(spherical_residuals),
-    getsource(mixed_design).replace("from .within_subject import _row_generator, spherical_residuals", ""),
+    getsource(welch_pair),
+    getsource(mixed_design)
+    .replace("from .group_sample import welch_pair", "")
+    .replace("from .within_subject import _row_generator, spherical_residuals", ""),
     MIXED_ENTRY,
 ))
 
-MIXED_R = r'''# Fixed one-between, one-within design. The order of the retained labels defines contrast direction.
+MIXED_R = WELCH_PAIR_R + r'''# Fixed one-between, one-within design. The order of the retained labels defines contrast direction.
 mixed_input <- function(data,measures,between,within=NULL,subject=NULL,
                         policy="listwise",bounds=list()) {
   long <- !is.null(within)
@@ -208,15 +214,14 @@ mixed_model <- function(data,measures,between,within=NULL,subject=NULL,level=.95
   if(stat$report_p[3]<.05) {
     records <- list()
     for(j in seq_len(k)) for(pair in combn(g,2,simplify=FALSE)) {
-      v <- x[grp==pair[1],j]
-      z <- x[grp==pair[2],j]
-      if(min(length(v),length(z))<2 || var(v)+var(z)<=0) next
-      test <- t.test(v,z)
-      delta <- mean(v)-mean(z)
-      sd_pooled <- sqrt(((length(v)-1)*var(v)+(length(z)-1)*var(z))/(length(v)+length(z)-2))
-      records[[length(records)+1]] <- data.frame(wave=j,first=pair[1],second=pair[2],diff=delta,
-                           t=unname(test$statistic),df=unname(test$parameter),p=test$p.value,
-                           bonf=NA_real_,d=delta/sd_pooled)
+      v <- m$matrix[grp==pair[1],j]
+      z <- m$matrix[grp==pair[2],j]
+      test <- welch_pair(v,z)
+      if(is.null(test)) next
+      sd_pooled <- sqrt(((length(v)-1)*test$vx+(length(z)-1)*test$vy)/(length(v)+length(z)-2))
+      records[[length(records)+1]] <- data.frame(wave=j,first=pair[1],second=pair[2],diff=test$diff,
+                           t=test$t,df=test$df,p=test$p,
+                           bonf=NA_real_,d=test$diff/sd_pooled)
     }
     if(length(records)) {
       comparisons <- do.call(rbind,records)

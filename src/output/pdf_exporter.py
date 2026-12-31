@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 import subprocess
@@ -19,6 +20,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+
+from src.data.tabular import _check_ooxml_zip
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +85,7 @@ def _libreoffice_available() -> bool:
             capture_output=True, timeout=5,
         )
         return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
@@ -95,9 +98,23 @@ def _get_libreoffice_paths() -> list[str]:
     return ["/usr/bin/soffice", "/usr/local/bin/soffice", "/opt/libreoffice/program/soffice"]
 
 
+def _validate_docx_bytes(docx_bytes: bytes) -> Optional[str]:
+    """在写入临时文件前校验 .docx OOXML 压缩包结构与解压上限。"""
+    if not isinstance(docx_bytes, (bytes, bytearray)) or not docx_bytes[:2] == b"PK":
+        return "输入不是有效的 .docx 文件"
+    try:
+        _check_ooxml_zip(io.BytesIO(docx_bytes), label="Word")
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def _try_word_com(docx_bytes: bytes) -> PDFResult:
     if os.name != "nt":
         return PDFResult(success=False, method="word_com", error="非 Windows 环境")
+    invalid = _validate_docx_bytes(docx_bytes)
+    if invalid:
+        return PDFResult(success=False, method="word_com", error=invalid)
     try:
         import win32com.client
     except ImportError:
@@ -133,6 +150,9 @@ def _try_word_com(docx_bytes: bytes) -> PDFResult:
 
 
 def _try_libreoffice(docx_bytes: bytes) -> PDFResult:
+    invalid = _validate_docx_bytes(docx_bytes)
+    if invalid:
+        return PDFResult(success=False, method="libreoffice", error=invalid)
     soffice = None
     for p in _get_libreoffice_paths():
         if Path(p).exists():
@@ -142,7 +162,7 @@ def _try_libreoffice(docx_bytes: bytes) -> PDFResult:
         try:
             subprocess.run(["soffice", "--version"], capture_output=True, timeout=5)
             soffice = "soffice"
-        except (FileNotFoundError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired):
             return PDFResult(success=False, method="libreoffice", error="LibreOffice 未安装")
 
     tmp_dir = tempfile.mkdtemp(prefix="psy_pdf_")

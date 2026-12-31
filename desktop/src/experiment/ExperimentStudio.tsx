@@ -1,8 +1,10 @@
+import type { PowerPreset } from '../Power'
 import { useEffect, useState } from 'react'
 import { ArrowLeft, Calculator, Check, Play, Plus, Save, Trash2, Upload } from 'lucide-react'
 import { api, form, json } from '../api'
 import type { Project, Study } from '../types'
 import type { CustomStimulusItem, StroopColor, StroopDesignConfig } from './runtime/prng'
+import CustomStageEditor, { newStagePage } from './CustomStageEditor'
 import './experiment.css'
 
 const DEFAULT_COLORS: StroopColor[] = [
@@ -52,7 +54,7 @@ const PARADIGM_META: { id: StroopDesignConfig['paradigm']; label: string; title:
 ]
 
 const DEFAULT_CUSTOM_STAGES = [
-  { id: 'st_1', kind: 'instructions', title: '实验指导语', body: '欢迎参加本实验，请尽量又快又准地按键作答。', button_text: '进入练习' },
+  newStagePage('instructions', 'st_1'),
   {
     id: 'st_2',
     kind: 'trial_block',
@@ -68,11 +70,12 @@ const DEFAULT_CUSTOM_STAGES = [
       { id: 'cb_2', stimulus: '消极词', condition: '消极', correct_key: 'j' },
     ],
   },
-  { id: 'st_3', kind: 'ending', title: '实验结束', body: '感谢参与！', button_text: '完成' },
+  newStagePage('ending', 'st_3'),
 ]
 
 interface CheckResult {
   total_trials: number
+  condition_counts?: Record<string, number>
   practice_trials: number
   formal_trials: number
   estimated_minutes: number
@@ -100,7 +103,7 @@ export interface ExperimentStudioProps {
   notify: (message: string, kind?: 'ok' | 'error') => void
   onClose: () => void
   onSavedAndPilot?: (design: StroopDesignConfig) => void
-  onOpenPower?: () => void
+  onOpenPower?: (preset: PowerPreset) => void
 }
 
 export default function ExperimentStudio({
@@ -146,10 +149,11 @@ export default function ExperimentStudio({
   const [nogoStimulus, setNogoStimulus] = useState(initial?.nogo_stimulus || '▲')
   const [goKey, setGoKey] = useState(initial?.go_key || 'j')
   const [goRatio, setGoRatio] = useState(initial?.go_ratio ?? 0.75)
+  const [stimulusMs, setStimulusMs] = useState(initial?.stimulus_ms ?? Math.min(500, timeoutMs))
   const [nLevel, setNLevel] = useState(initial?.n_level ?? 2)
   const [targetRatio, setTargetRatio] = useState(initial?.target_ratio ?? 0.3)
   const [targetKey, setTargetKey] = useState(initial?.target_key || 'j')
-  const [nontargetKey, setNontargetKey] = useState(initial?.nontarget_key ?? 'f')
+  const [nontargetKey, setNontargetKey] = useState(initial?.nontarget_key === null ? '' : initial?.nontarget_key ?? 'f')
   const [oldKey, setOldKey] = useState(initial?.old_key || 'f')
   const [newKey, setNewKey] = useState(initial?.new_key || 'j')
   const [studyDurationMs, setStudyDurationMs] = useState(initial?.study_duration_ms ?? 1200)
@@ -166,8 +170,9 @@ export default function ExperimentStudio({
   const switchParadigm = (nextP: StroopDesignConfig['paradigm']) => {
     setParadigm(nextP)
     const meta = PARADIGM_META.find((m) => m.id === nextP)
-    if (meta && !initial?.id) {
-      setTitle(meta.title)
+    if (nextP === paradigm) return
+    if (meta) {
+      setTitle(nextP === 'n_back' ? String(nLevel) + '-back 工作记忆刷新实验' : meta.title)
       setInstructions(meta.instr)
     }
     setCustomStimuli([])
@@ -237,6 +242,8 @@ export default function ExperimentStudio({
           : paradigm === 'n_back'
             ? {
                 n_level: nLevel,
+                stimulus_ms: stimulusMs,
+                letters: initial?.letters,
                 target_ratio: targetRatio,
                 target_key: targetKey,
                 nontarget_key: nontargetKey || null,
@@ -256,19 +263,26 @@ export default function ExperimentStudio({
                 }),
   }
 
+  // Only offer a preset for the exact draft that passed the debounced design check.
+  const draftKey = JSON.stringify(payload)
+  const [recommendation, setRecommendation] = useState<{ key: string; preset: PowerPreset } | null>(null)
+  const preset = recommendation?.key === draftKey ? recommendation.preset : null
+  const customPending = paradigm === 'custom_blocks' && recommendation?.key !== draftKey
   useEffect(() => {
     let alive = true
     const timer = window.setTimeout(() => {
-      api<{ check: CheckResult }>(`${base}/experiments/check`, json({ design: payload }))
+      api<{ check: CheckResult; design: { design_contract: { recommended_power: PowerPreset } } }>(`${base}/experiments/check`, json({ design: payload }))
         .then((res) => {
           if (alive) {
             setCheck(res.check)
+            setRecommendation({ key: draftKey, preset: res.design.design_contract.recommended_power })
             setCheckError('')
           }
         })
         .catch((err) => {
           if (alive) {
             setCheck(null)
+            setRecommendation(null)
             setCheckError(err instanceof Error ? err.message : '参数检查未通过')
           }
         })
@@ -277,7 +291,7 @@ export default function ExperimentStudio({
       alive = false
       clearTimeout(timer)
     }
-  }, [JSON.stringify(payload), base])
+  }, [draftKey, base])
 
   const uploadStimuli = async (file?: File) => {
     if (!file) return
@@ -326,7 +340,7 @@ export default function ExperimentStudio({
 
   return (
     <div className="exp-studio-backdrop" role="dialog" aria-modal="true" aria-label="行为实验工作室">
-      <header className="exp-studio-bar">
+      <header className={paradigm === 'custom_blocks' ? 'exp-studio-bar exp-custom-bar' : 'exp-studio-bar'}>
         <div className="row">
           <button type="button" className="btn ghost" onClick={onClose}>
             <ArrowLeft size={16} />
@@ -334,23 +348,23 @@ export default function ExperimentStudio({
           </button>
           <div>
             <strong>行为实验工作室 · jsPsych 8</strong>
-            <small className="muted" style={{ display: 'block' }}>
+            <small className="muted exp-studio-caption">
               支持 5 大经典范式与自定义刺激词表导入，保存后自动衔接试跑、多指标汇总、SDT 与论文草稿
             </small>
           </div>
         </div>
         <div className="row">
           {onOpenPower && (
-            <button type="button" className="btn ghost" onClick={onOpenPower}>
+            <button type="button" className="btn ghost" disabled={busy || !preset} onClick={() => preset && onOpenPower(preset)}>
               <Calculator size={15} />
               顺手算样本量
             </button>
           )}
-          <button type="button" className="btn" disabled={busy || !!checkError} onClick={() => void saveDesign(true)}>
+          <button type="button" className="btn" disabled={busy || !!checkError || customPending} onClick={() => void saveDesign(true)}>
             <Play size={15} />
             保存并试跑
           </button>
-          <button type="button" className="btn primary" disabled={busy || !!checkError} onClick={() => void saveDesign(false)}>
+          <button type="button" className="btn primary" disabled={busy || !!checkError || customPending} onClick={() => void saveDesign(false)}>
             <Save size={15} />
             {busy ? '正在保存…' : '保存实验版本'}
           </button>
@@ -394,7 +408,7 @@ export default function ExperimentStudio({
               </label>
             )}
             <label className="field">
-              参与者指导语
+              参与者指导语{paradigm === 'custom_blocks' ? '（开始实验前显示，阶段内文字在下方编辑）' : ''}
               <textarea rows={3} value={instructions} maxLength={5000} onChange={(e) => setInstructions(e.target.value)} />
             </label>
           </div>
@@ -443,6 +457,12 @@ export default function ExperimentStudio({
                   </button>
                 </div>
               )}
+              {!customStimuli.length && (
+                <label className="field">一致条件比例
+                  <input type="number" step={0.05} min={0.2} max={0.8} value={congruentRatio}
+                    onChange={(e) => setCongruentRatio(Number(e.target.value))} />
+                </label>
+              )}
               {colors.map((c, idx) => {
                 const info = check?.contrast.find((item) => item.id === c.id)
                 return (
@@ -470,7 +490,7 @@ export default function ExperimentStudio({
               <div className="exp-grid-3">
                 <label className="field">向左按键<input maxLength={1} value={leftKey} onChange={(e) => setLeftKey(e.target.value.toLowerCase())} /></label>
                 <label className="field">向右按键<input maxLength={1} value={rightKey} onChange={(e) => setRightKey(e.target.value.toLowerCase())} /></label>
-                <label className="field">一致条件比例<input type="number" step={0.05} min={0.2} max={0.8} value={congruentRatio} onChange={(e) => setCongruentRatio(Number(e.target.value))} /></label>
+                <label className="field">{includeNeutral ? '非中性试次中的一致比例' : '一致条件比例'}<input type="number" step={0.05} min={0.2} max={0.8} value={congruentRatio} onChange={(e) => setCongruentRatio(Number(e.target.value))} /></label>
               </div>
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 14 }}>
                 <input type="checkbox" checked={includeNeutral} onChange={(e) => setIncludeNeutral(e.target.checked)} />
@@ -499,7 +519,13 @@ export default function ExperimentStudio({
               <div className="exp-grid-2">
                 <label className="field">
                   负荷阶数 N
-                  <select value={nLevel} onChange={(e) => setNLevel(Number(e.target.value))}>
+                  <select value={nLevel} onChange={(e) => {
+                    const next = Number(e.target.value)
+                    if (title === String(nLevel) + '-back 工作记忆刷新实验') {
+                      setTitle(String(next) + '-back 工作记忆刷新实验')
+                    }
+                    setNLevel(next)
+                  }}>
                     <option value={1}>1-back</option>
                     <option value={2}>2-back</option>
                     <option value={3}>3-back</option>
@@ -509,6 +535,9 @@ export default function ExperimentStudio({
               </div>
               <div className="exp-grid-2">
                 <label className="field">目标按键<input maxLength={1} value={targetKey} onChange={(e) => setTargetKey(e.target.value.toLowerCase())} /></label>
+                <label className="field">刺激呈现时长（ms）<input type="number" min={200} max={Math.min(3000, timeoutMs)} value={stimulusMs} onChange={(e) => setStimulusMs(Number(e.target.value))} />
+                  <small>刺激消失后仍可按键，直至最长反应时限。</small>
+                </label>
                 <label className="field">非目标按键（留空表示不按键抑制）<input maxLength={1} value={nontargetKey || ''} onChange={(e) => setNontargetKey(e.target.value.toLowerCase())} /></label>
               </div>
             </div>
@@ -532,6 +561,7 @@ export default function ExperimentStudio({
                   />
                 </label>
               </div>
+              <small className="muted">词表需包含 word 和 item_type 列。旧词标 old，新词标 new，同一词仅出现一次。</small>
               {customStimuli.length > 0 && (
                 <div className="row" style={{ justifyContent: 'space-between' }}>
                   <span className="exp-badge-ok">已载入 {customStimuli.length} 条自定义新旧词</span>
@@ -547,111 +577,11 @@ export default function ExperimentStudio({
           )}
 
           {paradigm === 'custom_blocks' && (
-            <div className="panel stack">
-              <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
-                <h3>轻量积木式阶段编排（{customStages.length} 个阶段）</h3>
-                <div className="row">
-                  <button
-                    type="button"
-                    className="btn ghost small"
-                    onClick={() =>
-                      setCustomStages((old) => [
-                        ...old,
-                        {
-                          id: `st_${Date.now()}`,
-                          kind: 'trial_block',
-                          title: `区组 ${old.length + 1}`,
-                          practice: false,
-                          randomize: true,
-                          repetitions: 1,
-                          fixation_ms: 500,
-                          timeout_ms: 2000,
-                          iti_ms: 500,
-                          trials: [
-                            { id: `t_${Date.now()}_1`, stimulus: '刺激A', condition: '条件A', correct_key: 'f' },
-                            { id: `t_${Date.now()}_2`, stimulus: '刺激B', condition: '条件B', correct_key: 'j' },
-                          ],
-                        },
-                      ])
-                    }
-                  >
-                    <Plus size={14} /> 添加试次区组
-                  </button>
-                  <button
-                    type="button"
-                    className="btn ghost small"
-                    onClick={() =>
-                      setCustomStages((old) => [
-                        ...old,
-                        { id: `st_${Date.now()}`, kind: 'rest', title: '区组休息', body: '请稍作休息，准备好后继续。', button_text: '继续' },
-                      ])
-                    }
-                  >
-                    <Plus size={14} /> 添加休息页
-                  </button>
-                </div>
-              </div>
-              {customStages.map((st, idx) => (
-                <div key={String(st.id || idx)} className="design-version">
-                  <div className="row" style={{ justifyContent: 'space-between' }}>
-                    <strong>
-                      {idx + 1}. [{String(st.kind)}] {String(st.title || '')}
-                    </strong>
-                    <div className="row">
-                      {idx > 0 && (
-                        <button
-                          type="button"
-                          className="btn ghost small"
-                          onClick={() =>
-                            setCustomStages((old) => {
-                              const arr = old.slice()
-                              ;[arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]]
-                              return arr
-                            })
-                          }
-                        >
-                          上移
-                        </button>
-                      )}
-                      {idx < customStages.length - 1 && (
-                        <button
-                          type="button"
-                          className="btn ghost small"
-                          onClick={() =>
-                            setCustomStages((old) => {
-                              const arr = old.slice()
-                              ;[arr[idx + 1], arr[idx]] = [arr[idx], arr[idx + 1]]
-                              return arr
-                            })
-                          }
-                        >
-                          下移
-                        </button>
-                      )}
-                      {customStages.length > 1 && (
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          onClick={() => setCustomStages((old) => old.filter((_, i) => i !== idx))}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {st.kind === 'trial_block' && (
-                    <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
-                      {(st.trials as unknown[])?.length || 0} 条刺激 × {Number(st.repetitions || 1)} 轮 ·{' '}
-                      {st.practice ? '练习' : '正式'} · {st.randomize !== false ? '随机呈现' : '顺序呈现'}
-                    </p>
-                  )}
-                </div>
-              ))}
-            </div>
+            <CustomStageEditor stages={customStages} onChange={setCustomStages} />
           )}
 
           <div className="panel stack">
-            <h3>试次结构与时间控制</h3>
+            <h3>{paradigm === 'custom_blocks' ? '按键提示与反馈' : '试次结构与时间控制'}</h3>
             {paradigm !== 'recognition' && paradigm !== 'custom_blocks' && (
               <div className="exp-grid-3">
                 <label className="field">练习试次数<input type="number" min={0} max={80} value={practiceTrials} onChange={(e) => setPracticeTrials(Number(e.target.value))} /></label>
@@ -660,8 +590,12 @@ export default function ExperimentStudio({
               </div>
             )}
             <div className="exp-grid-3">
-              <label className="field">注视点（ms）<input type="number" min={100} max={3000} step={50} value={fixationMs} onChange={(e) => setFixationMs(Number(e.target.value))} /></label>
-              <label className="field">最长反应时（ms）<input type="number" min={300} max={10000} step={100} value={timeoutMs} onChange={(e) => setTimeoutMs(Number(e.target.value))} /></label>
+              {paradigm !== 'custom_blocks' && (
+                <>
+                  <label className="field">注视点（ms）<input type="number" min={100} max={3000} step={50} value={fixationMs} onChange={(e) => setFixationMs(Number(e.target.value))} /></label>
+                  <label className="field">最长反应时（ms）<input type="number" min={300} max={10000} step={100} value={timeoutMs} onChange={(e) => setTimeoutMs(Number(e.target.value))} /></label>
+                </>
+              )}
               <label className="field">
                 按键提示
                 <select value={showKeyHints} onChange={(e) => setShowKeyHints(e.target.value as 'always' | 'practice_only' | 'none')}>
@@ -671,13 +605,17 @@ export default function ExperimentStudio({
                 </select>
               </label>
             </div>
-            <div className="exp-grid-2">
-              <label className="field">试次间隔下限（ms）<input type="number" min={0} max={5000} step={50} value={itiMinMs} onChange={(e) => setItiMinMs(Number(e.target.value))} /></label>
-              <label className="field">试次间隔上限（ms）<input type="number" min={0} max={5000} step={50} value={itiMaxMs} onChange={(e) => setItiMaxMs(Number(e.target.value))} /></label>
-            </div>
+            {paradigm !== 'custom_blocks' && (
+              <div className="exp-grid-2">
+                <label className="field">试次间隔下限（ms）<input type="number" min={0} max={5000} step={50} value={itiMinMs} onChange={(e) => setItiMinMs(Number(e.target.value))} /></label>
+                <label className="field">试次间隔上限（ms）<input type="number" min={0} max={5000} step={50} value={itiMaxMs} onChange={(e) => setItiMaxMs(Number(e.target.value))} /></label>
+              </div>
+            )}
             <div className="exp-check-grid">
-              <label><input type="checkbox" checked={practiceFeedback} onChange={(e) => setPracticeFeedback(e.target.checked)} />练习阶段显示正误反馈</label>
-              {paradigm === 'stroop' && (
+              {paradigm !== 'recognition' && (
+                <label><input type="checkbox" checked={practiceFeedback} onChange={(e) => setPracticeFeedback(e.target.checked)} />练习阶段显示正误反馈</label>
+              )}
+              {paradigm === 'stroop' && !customStimuli.length && (
                 <label><input type="checkbox" checked={noImmediateRepeat} onChange={(e) => setNoImmediateRepeat(e.target.checked)} />防相邻重复</label>
               )}
               <label><input type="checkbox" checked={allowCustomPid} onChange={(e) => setAllowCustomPid(e.target.checked)} />允许自定义匿名研究编号</label>
@@ -685,11 +623,13 @@ export default function ExperimentStudio({
           </div>
         </section>
 
-        <aside className="stack">
+        <aside className={paradigm === 'custom_blocks' ? 'stack exp-stage-preview' : 'stack'}>
           <div className="panel stack">
             <h3>设计检查与预期序列</h3>
             {checkError ? (
               <p className="design-draft-warning" role="alert">{checkError}</p>
+            ) : customPending ? (
+              <p className="muted">正在核对当前阶段与刺激…</p>
             ) : check ? (
               <>
                 <div className="exp-stat-strip">
@@ -697,6 +637,10 @@ export default function ExperimentStudio({
                   <span>练习/学习 vs 正式<strong>{check.practice_trials} / {check.formal_trials}</strong></span>
                   <span>预计时长<strong>约 {check.estimated_minutes} 分钟</strong></span>
                 </div>
+                {check.condition_counts && (
+                  <p className="muted">正式试次分布（样例序列）　{Object.entries(check.condition_counts)
+                    .map(([label, count]) => label + ' ' + count + ' 次').join(' · ')}</p>
+                )}
                 {check.warnings.map((w, i) => (
                   <p key={i} className="muted" style={{ margin: 0, fontSize: 13 }}>· {w}</p>
                 ))}

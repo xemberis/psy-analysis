@@ -128,7 +128,7 @@ def _interpret_ttest(r: TTestResult, test_type: str) -> str:
         else:
             lines.append(f"\n❌ **结论：未发现显著变化**")
             lines.append(
-                f"前后测之间未发现显著差异，"
+                f"两项配对测量之间未发现显著差异，"
                 f"t({r.df})={r.t_statistic:.3f}, {group_p_text(r.p_value, 4)}。"
             )
 

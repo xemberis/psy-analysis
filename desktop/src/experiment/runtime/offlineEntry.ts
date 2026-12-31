@@ -67,6 +67,8 @@ function runBundle(root: HTMLElement, config: OfflineConfig) {
             : ''
         }
         <form id="psy-bundle-survey" class="psy-bundle-survey">
+          <h2>${escapeHtml(survey.title)}</h2>
+          <p class="psy-exp-instructions">${escapeHtml(survey.instructions || '')}</p>
           ${survey.items
             .map((item, idx) => {
               const opts = []
@@ -102,7 +104,7 @@ function runBundle(root: HTMLElement, config: OfflineConfig) {
         errEl.textContent = '匿名编号仅支持 2–40 位英文字母、数字、下划线或短横线。'
         return
       }
-      participantId = cand.length >= 8 ? cand : `PID_${cand.padStart(4, '0')}`
+      participantId = cand
     }
 
     const answers: Record<string, number> = {}
@@ -146,6 +148,7 @@ function runBundle(root: HTMLElement, config: OfflineConfig) {
           project_id: config.project_id,
           study_id: config.study_id,
           bundle_id: bundle.id,
+          bundle_version: bundle.version,
           participant_id: participantId,
           exported_at: new Date().toISOString(),
           survey_receipt: surveyReceipt,
@@ -153,14 +156,14 @@ function runBundle(root: HTMLElement, config: OfflineConfig) {
         }
         const filename = `bundle_${participantId}_${bundle.id.slice(0, 8)}.json`
         triggerDownload(bundleReceipt, filename)
+        const completed = expReceipt.status === 'completed'
         root.innerHTML = `
           <div class="psy-exp-shell ${themeClass}">
             <div class="psy-exp-card">
-              <div class="psy-exp-badge">连测全部完成</div>
-              <h1>感谢参与本次研究</h1>
-              <p class="psy-exp-instructions">
-                问卷与行为实验已使用同一匿名编号（${escapeHtml(participantId)}）打包写入结果文件并自动下载，请交回研究者统一导入。
-              </p>
+              <div class="psy-exp-badge">${completed ? '连测全部完成' : '已生成连测中断记录'}</div>
+              <h1>问卷已完成，实验${completed ? '已完成' : '已中断'}</h1>
+              <p class="psy-exp-instructions">已记录 ${expReceipt.trials.length} 个试次。问卷和实验记录已打包下载（匿名编号 ${escapeHtml(participantId)}），请将 JSON 文件交回研究者。</p>
+              ${completed ? '' : '<p class="psy-exp-instructions">本次连测未全部完成。请保留中断文件，如需重新作答，请先联系研究者。开始新作答不会接续本次进度。</p>'}
               <div class="psy-exp-actions">
                 <button type="button" id="psy-redownload" class="psy-btn-primary">再次下载连测结果 JSON</button>
                 <button type="button" id="psy-restart" class="psy-btn-ghost">开始新的匿名作答</button>

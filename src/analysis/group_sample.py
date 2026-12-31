@@ -67,6 +67,30 @@ def grouped_sample(df, dv, iv):
     return clean, order[order.isin(clean[iv])], int(missing.sum())
 
 
+def welch_pair(left, right):
+    """Two-sided comparison of groups with a positive, finite standard error."""
+    import numpy as np
+    from scipy import stats
+
+    n, m = len(left), len(right)
+    if min(n, m) < 2:
+        return None
+    # Center each group separately before estimating small within-group differences.
+    left_dev = left - left[0]
+    right_dev = right - right[0]
+    vx, vy = left_dev.var(ddof=1), right_dev.var(ddof=1)
+    u, v = vx / n, vy / m
+    se2 = u + v
+    if not np.isfinite(se2) or se2 <= 0:
+        return None
+    # Normalized weights avoid squaring absolute variances at extreme unit scales.
+    df = 1 / ((u / se2)**2 / (n - 1) + (v / se2)**2 / (m - 1))
+    difference = (left[0] - right[0]) + (left_dev.mean() - right_dev.mean())
+    statistic = difference / np.sqrt(se2)
+    p = float(2 * stats.t.sf(abs(statistic), df))
+    return difference, statistic, df, p, vx, vy
+
+
 def levene_result(groups):
     """组内绝对离差恒定时，Levene 无法判断方差齐性。"""
     with np.errstate(invalid="ignore", divide="ignore"):

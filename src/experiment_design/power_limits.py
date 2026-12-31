@@ -66,7 +66,8 @@ def solve(kind, effect, k, target, alpha, *, rho=0.5, df1=1):
     elif kind == "regression":
         df1 = k
         scale = effect
-        start, upper = k + 3, 5000
+        # Match fixed-N power: the residual degrees of freedom must be positive.
+        start, upper = k + 2, 5000
     else:
         raise ValueError("unsupported design")
 

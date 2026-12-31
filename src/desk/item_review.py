@@ -40,7 +40,7 @@ class ExternalReview(BaseModel):
 
 
 class SaveReview(RequestSpec):
-    revision: int = Field(ge=0)
+    revision: int = Field(ge=0, strict=True)
     fingerprint: str
     ratings: ExternalReview | None = None
     source: str = Field(default="", max_length=120)

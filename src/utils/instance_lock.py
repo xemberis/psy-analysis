@@ -12,12 +12,15 @@
 - 同进程重入：按 pid+depth 计数放行（配合同进程内保留的线程锁分层），仅最外层释放时删文件。
 """
 import os
+import stat
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 import logging
+
+from src.utils.cache_manager import _is_link
 
 LOCK_FILENAME = ".psy_project.lock"
 DEFAULT_STALE_SECONDS = 600.0  # 10 分钟——标定域=单进程段最坏时长；与 feed 锁 ttl 6h 的 36:1 属任务体差异非漂移（s1007-18 对照行 #1，标定注释补齐 s1007-35）
@@ -100,9 +103,17 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _read_lock(path: Path):
-    """返回 (pid, since_str)；解析失败返回 (None, "")。"""
+    """返回 (pid, since_str)；链接、非普通文件、超长或解析失败返回 (None, "")。"""
+    if _is_link(path):
+        return None, ""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        with open(path, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None, ""
+            raw = f.read(4097)
+        if len(raw) > 4096:
+            return None, ""
+        text = raw.decode("utf-8", errors="replace").strip()
         pid_str, _, since = text.partition(" ")
         return int(pid_str.strip()), since.strip()
     except Exception:
@@ -117,8 +128,12 @@ def project_lock(lock_dir, *, stale_seconds: float = DEFAULT_STALE_SECONDS):
     线程互斥仍由调用方的 threading 锁承担（本锁只管跨进程）。
     """
     lock_dir = Path(lock_dir)
+    if _is_link(lock_dir):
+        raise ValueError("锁目录不可为符号链接或目录联接。")
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_path = lock_dir / LOCK_FILENAME
+    if _is_link(lock_path):
+        raise ValueError("锁文件不可为符号链接。")
     key = str(lock_path)
 
     depth = _depth_by_path.get(key, 0)
@@ -169,7 +184,8 @@ def project_lock(lock_dir, *, stale_seconds: float = DEFAULT_STALE_SECONDS):
         if depth <= 0:
             _depth_by_path.pop(key, None)
             try:
-                lock_path.unlink()
+                if not _is_link(lock_path):
+                    lock_path.unlink()
             except OSError:
                 pass
         else:

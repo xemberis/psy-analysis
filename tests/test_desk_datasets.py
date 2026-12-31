@@ -197,7 +197,16 @@ def test_excel_preview_selects_sheet(desk):
 
 
 @pytest.mark.parametrize(
-    "options", ["[]", "{", '{"columns":"Q1"}', '{"sheet_name":[]}', '{"unknown":true}']
+    "options",
+    [
+        "[]",
+        "{",
+        '{"columns":"Q1"}',
+        '{"sheet_name":[]}',
+        '{"sheet_name":true}',
+        '{"sheet_name":false}',
+        '{"unknown":true}',
+    ],
 )
 def test_bad_settings_preserve_project(desk, options):
     client, svc, project, prefix = desk
@@ -269,6 +278,7 @@ def test_review_row_numbers_are_from_source_and_only_in_preview(desk):
     assert "duplicate_rows" not in preview["summary"]
     download = client.post(prefix + "/exclusions.csv", json=body)
     rows = list(csv.reader(download.content.decode("utf-8-sig").splitlines()))
+    assert rows[0] == ["处理前输入版本数据行号", "首次排除原因"]
     assert [r[0] for r in rows[1:]] == ["1", "3", "4"]
     assert all(len(r) == 2 for r in rows) and "001" not in download.text
     assert svc.get(project["id"]) == project
@@ -284,6 +294,122 @@ def test_review_row_numbers_are_from_source_and_only_in_preview(desk):
         == 422
     )
     assert svc.get(project["id"]) == saved
+
+
+@pytest.mark.parametrize(
+    "policy,maximum,forced_text,kept,missing,duplicates",
+    [
+        ("review", None, False, [1, 2, 3, 4, 5, 6, 8, 9], [], []),
+        ("first", 0, False, [3, 4, 5, 6], [1, 2, 9], [8]),
+        ("last", 0, True, [4, 5, 6, 8], [1, 2, 9], [3]),
+        ("review", 0, True, [3, 4, 5, 6, 8], [1, 2, 9], []),
+    ],
+)
+def test_questionnaire_whitespace_missing_and_duplicate_order_through_saved_exclusions(
+    desk, policy, maximum, forced_text, kept, missing, duplicates
+):
+    import csv
+
+    client, svc, empty, prefix = desk
+    data = (
+        b'id,q1,q2,done,source_position\n001," \t ",5,1,1\n001,99,4,1,2\n'
+        b'" 001 ",3,4,1,3\n1,2,4,1,4\n,2,4,1,5\n" ",2,4,1,6\n'
+        b'001,4,4,0,7\n001,5,1,1,8\n001,,4,1,9\n'
+    )
+    response = upload(client, prefix, empty, data=data,
+                      options={"text_columns": ["id", "q1"] if forced_text else ["id"]})
+    assert response.status_code == 200, response.text
+    p = response.json()
+    ds = p["studies"][0]["datasets"][0]
+    source = ds["versions"][0]
+    questionnaire = {
+        "items": ["q1", "q2"],
+        "completed_only": True,
+        "completed_column": "done",
+        "completed_value": 1,
+        "id_column": "id",
+        "duplicate_policy": policy,
+    }
+    if maximum is not None:
+        questionnaire["max_missing"] = maximum
+    body = dict(revision=p["revision"], dataset_id=ds["id"], version_id=source["id"],
+                rules={"missing_values": {"q1": ["99"]}, "questionnaire": questionnaire})
+    endpoint = prefix + "/preview-transform"
+    response = client.post(endpoint, json=body)
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    assert [row[-1] for row in preview["preview"]["rows"]] == kept
+    assert "1" in [row[0] for row in preview["preview"]["rows"]]
+    assert [step["rows"] for step in preview["exclusions"]] == (
+        [[7]] + ([missing] if missing else []) + ([duplicates] if duplicates else [])
+    )
+    assert preview["duplicate_rows"] == ([1, 2, 3, 8, 9] if maximum is None else [3, 8])
+    assert preview["summary"]["id_check"]["blank"] == 2
+    if maximum is None:
+        assert preview["preview"]["rows"][0][1] == " \t "
+        assert preview["preview"]["rows"][1][1] is None
+    download = client.post(prefix + "/exclusions.csv", json=body)
+    assert download.status_code == 200
+    rows = list(csv.reader(download.content.decode("utf-8-sig").splitlines()))
+    assert [int(row[0]) for row in rows[1:]] == sorted([7] + missing + duplicates)
+    assert all(len(row) == 2 for row in rows) and "001" not in download.text
+    result = client.post(prefix + "/transform", json=body)
+    assert result.status_code == 200, result.text
+    saved = result.json()["studies"][0]["datasets"][0]["versions"][-1]
+    assert saved["summary"] == preview["summary"]
+    assert saved["rules"]["questionnaire"].get("blank_answers_as_missing") is (
+        True if maximum is not None else None
+    )
+    base = f"{prefix}/datasets/{ds['id']}/versions/{saved['id']}"
+    assert client.get(base + "/exclusions.csv").content == download.content
+    assert svc.store.frame(p["id"], source["asset"])["q1"].iloc[0] == " \t "
+
+
+def test_whitespace_limit_replays_according_to_the_reviewed_version_rules(desk):
+    from src.desk.automation import lineage, replay, source_signature
+
+    client, svc, empty, prefix = desk
+    data = 'q,source_position\n" \t ",1\n"　",2\n" 99 ",3\nanswer,4\n99,5\n'.encode()
+    p = upload(client, prefix, empty, data=data).json()
+    study = p["studies"][0]
+    ds = study["datasets"][0]
+    source = ds["versions"][0]
+    frame = svc.store.frame(p["id"], source["asset"])
+    rules = {"missing_values": {"q": ["99"]},
+             "questionnaire": {"items": ["q"], "max_missing": 0}}
+
+    old, summary = tables.transform(frame, rules)
+    assert old["source_position"].tolist() == [1, 2, 3, 4]
+    previously_saved = svc.change_table(
+        p["id"], p["revision"], study["id"], ds["id"], source["id"], old, rules, summary
+    )
+    historical = previously_saved["studies"][0]["datasets"][0]
+    old_version = historical["versions"][-1]
+    base = f"{prefix}/datasets/{ds['id']}/versions"
+    report = client.get(f"{base}/{old_version['id']}/exclusions.csv")
+    assert report.status_code == 200, report.text
+    assert [row[0] for row in report.content.decode("utf-8-sig").splitlines()[1:]] == ["5"]
+
+    active = svc.select(p["id"], previously_saved["revision"], study["id"], ds["id"], source["id"])
+    body = {"revision": active["revision"], "dataset_id": ds["id"],
+            "version_id": source["id"], "rules": rules}
+    permitted = {**rules, "questionnaire": {"items": ["q"], "max_missing": 1}}
+    preview = client.post(prefix + "/preview-transform", json={**body, "rules": permitted})
+    assert preview.status_code == 200 and preview.json()["summary"]["retained_n"] == 5
+
+    result = client.post(prefix + "/transform", json=body)
+    assert result.status_code == 200, result.text
+    current = result.json()["studies"][0]["datasets"][0]
+    new_version = current["versions"][-1]
+    assert svc.store.frame(p["id"], new_version["asset"])["q"].tolist() == [" 99 ", "answer"]
+    assert client.get(f"{base}/{old_version['id']}/exclusions.csv").content == report.content
+
+    for dataset, version, expected in [(historical, old_version, [1, 2, 3, 4]),
+                                       (current, new_version, [3, 4])]:
+        parent, steps = lineage(dataset, version)
+        recipe = {"steps": steps, "source_signature": source_signature(parent, frame)}
+        (restored, _rules, _summary), = replay(frame, parent, [recipe])
+        assert restored["source_position"].tolist() == expected
 
 
 @pytest.mark.parametrize(
@@ -445,3 +571,193 @@ def test_trial_exclusions_keep_original_positions_across_multiple_filters():
     assert [rows.tolist() for _, rows in excluded] == [[4], [2], [3]]
     assert summary["excluded_n"] == 3
     assert "exclusions" not in summary
+
+
+def test_pivot_first_keeps_missing_first_trial_in_saved_paired_data(desk):
+    from src.desk.engine import analyze
+
+    client, svc, empty, prefix = desk
+    data = (
+        b"id,condition,rt\n001,A,\n001,A,410\n001,B,430\n"
+        b"002,A,380\n002,B,440\n003,A,420\n003,B,410\n004,A,460\n004,B,450\n"
+    )
+    project = upload(
+        client, prefix, empty, data=data, options={"text_columns": ["id"]}
+    ).json()
+    ds = project["studies"][0]["datasets"][0]
+    body = dict(
+        revision=project["revision"],
+        dataset_id=ds["id"],
+        version_id=ds["active_version_id"],
+        rules={
+            "pivot": {
+                "subject": "id", "condition": "condition", "value": "rt",
+                "aggregation": "first",
+            }
+        },
+    )
+
+    preview = client.post(prefix + "/preview-transform", json=body)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["preview"]["rows"][0] == ["001", None, 430]
+    assert preview.json()["summary"]["steps"][-1]["incomplete_subjects"] == 1
+    saved = client.post(prefix + "/transform", json=body)
+    assert saved.status_code == 200, saved.text
+    version = saved.json()["studies"][0]["datasets"][0]["versions"][-1]
+    assert version["summary"] == preview.json()["summary"]
+    frame = svc.store.frame(project["id"], version["asset"])
+    assert pd.isna(frame.loc[0, "A"])
+    fit = analyze(frame, {"method": "paired_ttest", "variables": ["A", "B"]})
+    assert fit["n"] == 3 and "p = 0.6254" in fit["summary"]
+
+
+@pytest.mark.parametrize("method,expected", [("mean", 500), ("median", 200)])
+def test_pivot_aggregates_repeats_and_keeps_only_observed_keys(method, expected):
+    frame = pd.DataFrame(
+        {
+            "id": pd.Categorical(["002", "002", "002", "001"], ["001", "002", "unused"]),
+            "condition": pd.Categorical(["B", "B", "B", "A"], ["A", "B", "unused"]),
+            "rt": [100, 200, 1200, None],
+        }
+    )
+    result, _ = tables.transform(
+        frame,
+        {"pivot": {"subject": "id", "condition": "condition", "value": "rt",
+                   "aggregation": method}},
+    )
+    assert result.columns.tolist() == ["id", "B", "A"]
+    assert result["id"].tolist() == ["002", "001"]
+    assert result.loc[0, "B"] == expected and result["A"].isna().all()
+    assert pd.isna(result.loc[1, "B"])
+
+
+@pytest.mark.parametrize("column,blank", [("id", " "), ("condition", "")])
+def test_pivot_rejects_blank_subject_or_condition(column, blank):
+    frame = pd.DataFrame({"id": ["001"], "condition": ["A"], "rt": [410]})
+    frame.loc[0, column] = blank
+    with pytest.raises(ValueError, match="非缺失的被试编号与条件"):
+        tables.transform(
+            frame, {"pivot": {"subject": "id", "condition": "condition", "value": "rt"}}
+        )
+
+
+@pytest.mark.parametrize("filename", ["task.json", "task.jsonl"])
+@pytest.mark.parametrize("nested", [False, True], ids=["top", "nested"])
+def test_standard_jspsych_preserves_numeric_ids_through_join(desk, filename, nested):
+    client, svc, empty, prefix = desk
+    ids = [1, 9007199254740992, 9007199254740993]
+    survey = "id,score\n" + "".join(f"{code},9\n" for code in ids)
+    first = upload(
+        client, prefix, empty, data=survey.encode(), options={"text_columns": ["id"]}
+    )
+    assert first.status_code == 200, first.text
+    trials = []
+    for index, code in enumerate([*ids, None]):
+        row = {"trial_index": index, "rt": 400 + index, "score_task": index / 2}
+        if code is not None:
+            if nested:
+                row["data"] = {"subject_id": code}
+            else:
+                row[" subject_id "] = code
+        trials.append(row)
+    payload = (
+        "\n".join(map(json.dumps, trials)) if filename.endswith(".jsonl")
+        else json.dumps(trials)
+    )
+    second = upload(
+        client, prefix, first.json(), filename=filename, data=payload.encode(),
+        options={"jspsych_standard": True},
+    )
+    assert second.status_code == 200, second.text
+    project = second.json()
+    left, right = project["studies"][0]["datasets"]
+    frame = svc.store.frame(project["id"], right["versions"][0]["asset"])
+    assert frame["participant_id"].iloc[:3].tolist() == list(map(str, ids))
+    assert pd.isna(frame["participant_id"].iloc[3])
+    assert frame["rt_ms"].tolist() == [400, 401, 402, 403]
+    assert frame["score_task"].tolist() == [0, .5, 1, 1.5]
+    merged = client.post(
+        prefix + "/datasets/merge-preview",
+        json={
+            "revision": project["revision"], "left_dataset_id": left["id"],
+            "right_dataset_id": right["id"], "left_key": "id",
+            "right_key": "participant_id", "how": "outer",
+        },
+    )
+    assert merged.status_code == 200, merged.text
+    stats = merged.json()["stats"]
+    assert (stats["matched_n"], stats["right_missing_n"], stats["output_rows"]) == (3, 1, 4)
+
+
+@pytest.mark.parametrize("filename", ["task.json", "task.jsonl"])
+@pytest.mark.parametrize("standard", [False, True], ids=["general", "standard"])
+def test_jspsych_keeps_both_identifiers_when_nested_column_conflicts(filename, standard):
+    ids = [9007199254740993, 9007199254740995]
+    rows = [
+        {"participant_id": ids[0], "worker_id": 2.5, "rt": 37.5, "score": 4.5,
+         "data": {"participant_id": ids[1]}},
+        {"rt": 0, "score": 1},
+    ]
+    payload = (
+        "\n".join(map(json.dumps, rows)) if filename.endswith(".jsonl")
+        else json.dumps(rows)
+    )
+    frame, _ = tables.parse_upload(
+        payload.encode(), filename, {"jspsych_standard": standard}
+    )
+    for column, expected in zip(["participant_id", "data_participant_id"], ids):
+        assert pd.isna(frame[column].iloc[1])
+        if standard:
+            assert frame[column].iloc[0] == str(expected)
+        else:
+            assert pd.api.types.is_integer_dtype(frame[column])
+            assert int(frame[column].iloc[0]) == expected
+    assert frame["worker_id"].iloc[0] == 2.5
+    assert frame["rt_ms" if standard else "反应时_ms"].tolist() == [37.5, 0]
+    assert frame["score"].tolist() == [4.5, 1]
+
+
+def test_json_preview_sends_unsafe_integer_ids_exactly_without_changing_saved_values(desk):
+    client, svc, empty, prefix = desk
+    large = 9007199254740993
+    source = json.dumps(
+        [
+            {"participant_id": large, "data": {"participant_id": large + 2},
+             "worker_id": -large, "subject": 9007199254740991, "rt": 37.5,
+             "score": large},
+            {"rt": 0, "score": 1},
+        ]
+    ).encode()
+    preview = upload(
+        client, prefix, empty, endpoint="import-preview", filename="trial.json", data=source
+    )
+    assert preview.status_code == 200, preview.text
+    summary = preview.json()["preview"]
+    displayed = dict(zip(summary["columns"], summary["rows"][0], strict=True))
+    assert displayed["participant_id"] == str(large)
+    assert displayed["data_participant_id"] == str(large + 2)
+    assert displayed["worker_id"] == str(-large)
+    assert displayed["subject"] == 9007199254740991
+    assert displayed["反应时_ms"] == 37.5 and displayed["score"] == large
+    profile = {col["name"]: col for col in summary["profile"]}
+    for name in ("participant_id", "data_participant_id", "worker_id"):
+        assert profile[name]["kind"] == "number" and profile[name]["dtype"] == "Int64"
+        assert profile[name]["identifier"] is True
+        assert profile[name]["min"] == profile[name]["max"] == displayed[name]
+        assert profile[name]["unique"] == profile[name]["missing"] == 1
+    assert profile["subject"]["min"] == 9007199254740991
+    assert profile["subject"]["identifier"] is True
+    assert profile["score"]["max"] == large
+    assert "identifier" not in profile["score"]
+
+    saved = upload(client, prefix, empty, filename="trial.json", data=source)
+    assert saved.status_code == 200, saved.text
+    ds = saved.json()["studies"][0]["datasets"][0]
+    version = ds["versions"][0]
+    frame = svc.store.frame(empty["id"], version["asset"])
+    assert int(frame["participant_id"].iloc[0]) == large
+    assert int(frame["data_participant_id"].iloc[0]) == large + 2
+    assert int(frame["worker_id"].iloc[0]) == -large and frame["反应时_ms"].iloc[0] == 37.5
+    saved_preview = client.get(f"{prefix}/datasets/{ds['id']}/versions/{version['id']}")
+    assert saved_preview.status_code == 200, saved_preview.text
+    assert saved_preview.json() == summary

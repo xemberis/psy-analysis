@@ -22,6 +22,12 @@ from src.desk.publication_lineage import (
     run_lineage,
     section_label,
 )
+from src.desk.publication_refs import (
+    CITATION_MARKER,
+    apa_year_labels,
+    citation_index,
+    citation_markers,
+)
 from src.utils.privacy_ethics import export_pre_check
 
 SECTION_LABELS = {
@@ -138,9 +144,57 @@ def fingerprint(project):
         "literature": project.get("literature", []),
         "style": paper.get("reference_style", "apa7"),
     }
+    # Require a fresh review of previously acknowledged drafts that could
+    # have attributed a replacement upload to the dataset's original design.
+    linked = {
+        (s["id"], ds["id"])
+        for s in project.get("studies", [])
+        for ds in s.get("datasets", [])
+        if ds.get("collection_design_id") or ds.get("source_design_id")
+    }
+    for ref in refs:
+        run = ref.get("run")
+        if run and (run.get("study_id"), run.get("dataset_id")) in linked:
+            chain = run_lineage(project, run)["chain"]
+            if chain and chain[0].get("external_import"):
+                ref["external_source"] = chain[0]["version_id"]
     return hashlib.sha256(
         json.dumps(content, ensure_ascii=False, sort_keys=True, default=str).encode()
     ).hexdigest()
+
+
+SYNTHETIC_LABEL = "【含合成演练数据，仅供流程验证】"
+
+
+def _contradictory_rm(run):
+    """Pre-fix zero-error fits could save a missing F alongside p=0."""
+    from .publication_figures import _finite
+
+    if (run.get("plan") or {}).get("method") != "two_way_rm_anova":
+        return False
+    for table in (run.get("result") or {}).get("tables", []):
+        if table.get("title") != "双因素重复测量方差分析表":
+            continue
+        for row in table["rows"]:
+            values = dict(zip(table["columns"], row))
+            if _finite(values.get("F")) is None and (
+                values.get("原始 p") is not None or values.get("GG 校正 p") is not None
+            ):
+                return True
+    return False
+
+
+def analysis_reference_issue(run, *, stale):
+    """Use the same analysis eligibility rules when adopting and exporting a reference."""
+    if run.get("status") != "success":
+        return "分析尚未成功，不能用于正式交付。"
+    if not run.get("result"):
+        return "分析记录缺少结果，不能用于正式交付。"
+    if _contradictory_rm(run):
+        return "历史重复测量记录中 F 缺失但仍有 p 值，请重新分析后引用。"
+    if stale:
+        return "数据或计分版本已变化，请重新分析并核对。"
+    return None
 
 
 def paper_status(project):
@@ -160,32 +214,37 @@ def paper_status(project):
                 "provenance": run_lineage(project, run),
             }
         )
-        if run.get("status") != "success" or not run.get("result"):
-            issues.append({"id": rid, "reason": "分析尚未成功，不能用于正式交付。"})
-        elif stale:
-            issues.append(
-                {"id": rid, "reason": "数据或计分版本已变化，请重新分析并核对。"}
-            )
+        if issue := analysis_reference_issue(run, stale=stale):
+            issues.append({"id": rid, "reason": issue})
     sections = paper.get("sections", {})
     drafted = any(str(v).strip() for v in sections.values())
     expected = fingerprint(project)
     changed = bool(drafted and paper.get("review_fingerprint") != expected)
-    citations = set(
-        re.findall(r"\[@([^\]\s]+)\]", "\n".join(map(str, sections.values())))
+    has_synthetic = any(r["provenance"]["synthetic"] for r in selected) or any(
+        SYNTHETIC_LABEL in str(value) for value in sections.values()
     )
-    entries = literature_entries(project)
-    keys = {str(e["id"]) for e in entries} | {
-        str(e["key"]) for e in entries if e.get("key")
-    }
-    missing = sorted(citations - keys)
+    # The bundled demonstration project can still demonstrate document export,
+    # with a permanent notice. Real projects can rehearse only up to the draft.
+    block_synthetic = has_synthetic and not project.get("synthetic")
+    citations = citation_markers(sections)
+    index = citation_index(literature_entries(project))
+    missing = sorted(citations - index.keys())
+    ambiguous = sorted(marker for marker in citations & index.keys() if len(index[marker]) > 1)
+    citation_issues = [
+        {"id": f"citation:{marker}", "reason": f"正文标记 [@{marker}] 对应多条文献，请核对文献库。"}
+        for marker in ambiguous
+    ]
     return {
         "refs": selected,
-        "issues": issues,
+        "issues": issues + citation_issues,
+        "analysis_issues": issues,
         "review_required": changed,
         "fingerprint": expected,
         "missing_citations": missing,
+        "ambiguous_citations": ambiguous,
         "drafted": drafted,
-        "can_export": drafted and not issues and not missing and not changed,
+        "synthetic_blocked": block_synthetic,
+        "can_export": drafted and not issues and not missing and not ambiguous and not changed and not block_synthetic,
         "available_runs": [
             {**r, "stale": stale_run(project, r)} for r in runs.values()
         ],
@@ -207,7 +266,10 @@ def paper_status(project):
 
 
 def clean_entry(raw):
-    if not isinstance(raw, dict) or not str(raw.get("title", "")).strip():
+    if not isinstance(raw, dict):
+        raise ValueError("请填写文献标题。")
+    title = raw.get("title")
+    if title is None or not str(title).strip():
         raise ValueError("请填写文献标题。")
     authors = raw.get("authors", [])
     if isinstance(authors, str):
@@ -215,7 +277,7 @@ def clean_entry(raw):
     if not isinstance(authors, list) or not all(isinstance(a, str) for a in authors):
         raise ValueError("文献作者应为姓名列表。")
     result = {
-        k: str(raw.get(k, "")).strip()
+        k: "" if (value := raw.get(k)) is None else str(value).strip()
         for k in [
             "title",
             "year",
@@ -486,6 +548,8 @@ def _experiment_method_note(project, run):
         return ""
     provenance = run.get("provenance") or run_lineage(project, run)
     chain = provenance.get("chain") or []
+    if not chain or chain[0].get("external_import"):
+        return ""
     design_id = (
         ds.get("collection_design_id")
         or ds.get("source_design_id")
@@ -508,26 +572,83 @@ def _experiment_method_note(project, run):
     return build_experiment_method_text(design, chain, run)
 
 
+def _draft_summary(plan, result):
+    """Refresh generated wording on read without rewriting saved analyses or manuscripts."""
+    summary = result.get("summary", "请根据结果表撰写并核对统计说明。")
+    if plan.get("method") == "paired_ttest":
+        variables = plan.get("variables", [])
+        contrast = " − ".join(variables) if len(variables) == 2 else "两项配对测量"
+        return summary.replace("配对样本t检验结果显示，前后测之间存在", f"配对样本t检验结果显示，{contrast}存在").replace(
+            "difference between pre- and post-test,", f"difference for {contrast},"
+        )
+    if plan.get("method") == "two_way_rm_anova":
+        from .classical_methods import two_way_rm_summary
+
+        for table in result.get("tables", []):
+            if table.get("title") == "双因素重复测量方差分析表":
+                try:
+                    return two_way_rm_summary(result["n"], table)
+                except (KeyError, ValueError, TypeError):
+                    break
+        return "该记录缺少可核对的自由度或校正结果，请重新运行双因素重复测量方差分析。"
+    return summary
+
+
+def _statistical_method_note(plan, result):
+    method = plan.get("method")
+    if method == "one_sample_ttest":
+        null = (plan.get("options") or {}).get("test_value", 0)
+        return f"采用双侧检验，检验值为 {null}。"
+    if method == "paired_ttest" and len(plan.get("variables", [])) == 2:
+        left, right = plan["variables"]
+        return f"以 {left} − {right} 计算配对差值，采用双侧检验。"
+    if method != "two_way_rm_anova":
+        return ""
+
+    settings = result.get("settings") or plan.get("options") or {}
+    a, b = settings.get("factor_a_name", "因素A"), settings.get("factor_b_name", "因素B")
+    la, lb = settings.get("factor_a_levels"), settings.get("factor_b_levels")
+    notes = []
+    if la and lb:
+        notes.append(f"两个因素均为被试内因素，{a}（{'、'.join(map(str, la))}）× "
+                     f"{b}（{'、'.join(map(str, lb))}），仅纳入各条件均有有效测量的被试。")
+        if max(len(la), len(lb)) > 2:
+            notes.append("分子自由度大于 1 的效应按 Greenhouse–Geisser（GG）校正自由度和 p 值。")
+    removed = (result.get("preprocessing") or {}).get("excluded")
+    if removed:
+        notes.append(f"排除不完整观测 {removed} 人。")
+    for table in result.get("tables", []):
+        if table.get("title", "").startswith("交互作用简单效应配对比较"):
+            notes.append(f"交互作用达到显著水平（α = .05），在{b}各水平内对{a}进行双侧配对比较，"
+                         f"对全部 {len(table['rows'])} 对统一采用 Bonferroni 校正。")
+            if any("同时CI" in col for col in table["columns"]):
+                notes.append(f"给出均值差的 {100 * settings['confidence']:.10g}% 同时置信区间。")
+    return "".join(notes)
+
+
 def draft_sections(project):
     status = paper_status(project)
-    if status["issues"] or not status["refs"]:
+    if status["analysis_issues"] or not status["refs"]:
         raise ValueError("请至少选择一项成功且有效的分析。")
     methods, results, by_study = [], [], {}
-    described_designs: set[tuple[str, str]] = set()
+    described_designs: set[tuple[str, str, str]] = set()
     for run in status["refs"]:
         plan, result = run.get("plan", {}), run.get("result", {})
         variables = "、".join(plan.get("variables", []))
         role = ROLE_LABELS[run.get("citation_role", "supplementary")]
         method_text = f"{run['study_name']}：对{variables}采用{result.get('title', plan.get('method', '统计分析'))}，实际使用 {sample_description(result)}。数据版本 {run.get('version_id', '')}。研究设计、招募、伦理说明及缺失处理理由需由研究者补充。"
-        exp_key = (run.get("study_id", ""), run.get("dataset_id", ""))
+        method_text += _statistical_method_note(plan, result)
+        exp_key = (run.get("study_id", ""), run.get("dataset_id", ""), run.get("version_id", ""))
         if exp_key not in described_designs:
             exp_note = _experiment_method_note(project, run)
             if exp_note:
                 described_designs.add(exp_key)
                 method_text = exp_note + "\n" + method_text
+        if run["provenance"]["synthetic"]:
+            role = SYNTHETIC_LABEL + role
         methods.append(role + " · " + method_text)
         detailed = correlation_result_text(result, plan)
-        summary = result.get("summary", "请根据结果表撰写并核对统计说明。")
+        summary = _draft_summary(plan, result)
         result_text = (
             f"{run['study_name']} · {role} · {result.get('title', '分析结果')}\n{summary}"
             + (f"\n{detailed}" if detailed and detailed != summary else "")
@@ -569,9 +690,22 @@ def _scan_record(record):
             return format(value, ".16e")
         return value
 
+    def mixed_effect_view(value):
+        if not isinstance(value, dict):
+            return scalar(value)
+        fractions = {"p", "p_raw", "p_gg", "partial_eta_squared", "eps_gg"}
+        normalized = {
+            key: scalar(item) if key in fractions else item for key, item in value.items()
+        }
+        if isinstance(value.get("eta_interval"), (list, tuple)):
+            normalized["eta_interval"] = [scalar(item) for item in value["eta_interval"]]
+        return normalized
+
     result = record["result"].copy()
     if isinstance(result.get("statistics"), dict):
-        result["statistics"] = {k: scalar(v) for k, v in result["statistics"].items()}
+        is_mixed = (record.get("plan") or {}).get("method") == "mixed_anova"
+        scan_value = mixed_effect_view if is_mixed else scalar
+        result["statistics"] = {k: scan_value(v) for k, v in result["statistics"].items()}
     if isinstance(result.get("tables"), list):
         result["tables"] = [
             {**t, "rows": [[scalar(v) for v in row] for row in t["rows"]]}
@@ -583,8 +717,12 @@ def _scan_record(record):
 
 def export_parts(project):
     status = paper_status(project)
+    if status["synthetic_blocked"]:
+        raise ValueError("引用或手稿含合成演练数据，请移除演练结果并用真实数据重新核对后导出。")
     if not status["drafted"]:
         raise ValueError("请先撰写或生成论文草稿。")
+    if status["ambiguous_citations"]:
+        raise ValueError("正文含文献引用标记冲突，请核对文献库和正文。")
     if status["issues"]:
         raise ValueError("论文引用含失效结果，重算并核对后再导出。")
     if status["missing_citations"]:
@@ -593,14 +731,18 @@ def export_parts(project):
         raise ValueError("分析引用或文献已变更，请核对手稿后确认。")
     paper = project.get("paper", {})
     entries = literature_entries(project)
-    refs = [reference(e, paper.get("reference_style", "apa7")) for e in entries]
+    style = paper.get("reference_style", "apa7")
+    years = apa_year_labels(entries) if style == "apa7" else {}
+    refs = [reference({**entry, "year": years.get(i, entry["year"])}, style)
+            for i, entry in enumerate(entries, 1)]
     title = paper.get("title") or project["name"]
-    by_key = {str(e.get("key") or e["id"]): (i, e) for i, e in enumerate(entries, 1)}
-    by_key.update({str(e["id"]): (i, e) for i, e in enumerate(entries, 1)})
+    if project.get("synthetic"):
+        title = SYNTHETIC_LABEL + title
+    index = citation_index(entries)
 
     def cite(match):
-        i, entry = by_key[match.group(1)]
-        if paper.get("reference_style", "apa7") == "gbt7714":
+        (i, entry), = index[match.group(1)]
+        if style == "gbt7714":
             return f"[{i}]"
         authors = entry.get("authors", [])
 
@@ -616,10 +758,11 @@ def export_parts(project):
             author += ("与" if chinese else " & ") + names[1]
         elif len(names) > 2:
             author += " 等" if chinese else " et al."
-        return f"（{author}，{entry.get('year') or '年份待核对'}）"
+        year = years.get(i, entry["year"]) or "年份待核对"
+        return f"（{author}，{year}）"
 
     sections = {
-        k: re.sub(r"\[@([^\]\s]+)\]", cite, str(v))
+        k: CITATION_MARKER.sub(cite, str(v))
         for k, v in paper.get("sections", {}).items()
     }
     runs = []
@@ -662,6 +805,10 @@ def export_parts(project):
             ]
             if k in r["result"]
         }
+        # Keep a newly drafted result and its exported aggregate in agreement.
+        # No change to stored runs or the author's saved sections.
+        if (record.get("plan") or {}).get("method") in {"two_way_rm_anova", "paired_ttest"}:
+            record["result"]["summary"] = _draft_summary(record["plan"], record["result"])
         runs.append(record)
     evidence = [
         {
@@ -887,9 +1034,12 @@ def export_file(project, fmt):
         from src.desk.publication_figures import figures
 
         parts["figures"] = figures(parts)
-    markdown = as_markdown(parts)
     if fmt == "markdown":
-        return markdown.encode("utf-8"), "text/markdown; charset=utf-8", "manuscript.md"
+        return (
+            as_markdown(parts).encode("utf-8"),
+            "text/markdown; charset=utf-8",
+            "manuscript.md",
+        )
     if fmt == "html":
         body = "<pre>" + html.escape(as_markdown({**parts, "figures": []})) + "</pre>"
         for figure in parts.get("figures", []):
@@ -931,6 +1081,9 @@ def export_file(project, fmt):
         )
     if fmt != "zip":
         raise ValueError("不支持此导出格式。")
+    from src.desk.table_download import _csv_cell
+
+    markdown = as_markdown(parts)
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("manuscript.md", markdown)
@@ -992,23 +1145,19 @@ def export_file(project, fmt):
                 if f.get("data")
             ],
             "code": [],
+            "replay": {
+                "implementation": "workbench_at_export",
+                "verified_against_saved_results": False,
+                "input_version_field": "runs[].version_id",
+            },
         }
         for i, run in enumerate(parts["runs"], 1):
             for j, table in enumerate(run["result"].get("tables", []), 1):
                 data = io.StringIO()
                 writer = csv.writer(data)
-
-                def literal(v):
-                    return (
-                        "'" + v
-                        if isinstance(v, str)
-                        and v.lstrip().startswith(("=", "+", "-", "@"))
-                        else v
-                    )
-
-                writer.writerow([literal(c) for c in table.get("columns", [])])
+                writer.writerow([_csv_cell(c) for c in table.get("columns", [])])
                 writer.writerows(
-                    [[literal(v) for v in row] for row in table.get("rows", [])]
+                    [[_csv_cell(v) for v in row] for row in table.get("rows", [])]
                 )
                 z.writestr(
                     f"tables/analysis-{i}-table-{j}.csv", "\ufeff" + data.getvalue()
@@ -1042,8 +1191,22 @@ def export_file(project, fmt):
                         }
                     )
         z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+        replay_note = ""
+        if any(
+            run["plan"].get("method") in {"pearson", "spearman"}
+            and (run["plan"].get("options") or {}).get("missing_strategy", "listwise") == "listwise"
+            for run in parts["runs"]
+        ):
+            replay_note = (
+                "旧版的 Pearson 或 Spearman 完整观测若含有缺失的逻辑型测量，可能仍逐对计算。"
+                "即使旧配对人数相同，当前按共同完整行复算时，人数和系数也可能不同。\n"
+            )
         z.writestr(
             "README.txt",
-            "研究交付包\n不含原始答卷、逐人诊断或密钥。analysis-records.json 保留采用结果和参数。\n复现脚本需要研究者另行提供对应数据与依赖，尚需在目标环境运行核对。\n此包用于研究复核。完整项目恢复请使用项目备份功能。",
+            "研究交付包\n不含原始答卷、逐人诊断或密钥。analysis-records.json 和汇总表保留已采用的结果。\n"
+            "复现脚本由导出时的工作台生成，未验证与已保存结果相等。使用同一数据版本，复算也可能与已保存结果不同。\n"
+            "请按 manifest.json 中对应分析的 version_id 提供数据，并核对记录的运行依赖及复算结果。\n"
+            + replay_note
+            + "此包用于研究复核。完整项目恢复请使用项目备份功能。",
         )
     return out.getvalue(), "application/zip", "research-deliverable.zip"

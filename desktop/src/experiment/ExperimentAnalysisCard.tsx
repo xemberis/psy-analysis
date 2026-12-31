@@ -13,16 +13,14 @@ export interface RecommendedAnalysis {
 
 export default function ExperimentAnalysisCard({
   version,
+  items,
   onSelect,
 }: {
   version: Version
+  items: RecommendedAnalysis[]
   onSelect: (rec: RecommendedAnalysis) => void
 }) {
   const summary = (version.summary || {}) as Meta
-  const contract = summary.design_contract as { recommended_analyses?: RecommendedAnalysis[] } | undefined
-  const items = (contract?.recommended_analyses || []).filter((item) =>
-    item.variables.every((v) => version.columns.includes(v)),
-  )
   if (!items.length) return null
   return (
     <section

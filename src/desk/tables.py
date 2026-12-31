@@ -11,6 +11,12 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from src.data.trial_records import NESTED_PARTICIPANT_COLUMNS, PARTICIPANT_COLUMNS
+
+
+_PREVIEW_IDENTIFIER_COLUMNS = PARTICIPANT_COLUMNS | NESTED_PARTICIPANT_COLUMNS
+_JS_MAX_SAFE_INTEGER = 2**53 - 1
+
 
 def _names(frame, columns):
     if (
@@ -58,6 +64,13 @@ def _cell(value: Any):
     return str(value)
 
 
+def _preview_cell(value, identifier):
+    value = _cell(value)
+    if identifier and type(value) is int and abs(value) > _JS_MAX_SAFE_INTEGER:
+        return str(value)
+    return value
+
+
 def parse_upload(payload: bytes, filename: str, options: dict | None = None):
     from src.data.loader import load_data
 
@@ -81,17 +94,15 @@ def parse_upload(payload: bytes, filename: str, options: dict | None = None):
         raise ValueError(
             "请选择 CSV、Excel、SPSS、jsPsych、Word 或 Markdown 表格文件。"
         )
-    if options.get("jspsych_standard") is True and suffix in {".csv", ".tsv", ".json", ".jsonl"}:
-        from .experiment.external_import import parse_external_jspsych
-
-        df, meta = parse_external_jspsych(payload, filename)
-        if options.get("rename"):
-            df, change = transform(df, {"rename": options["rename"]})
-            meta["mapping"] = change["mapping"]
-        return df, meta
     source = io.BytesIO(payload)
     source.name = "upload" + suffix
-    if suffix == ".sav":
+    if options.get("jspsych_standard") is True:
+        from .experiment.external_import import parse_external_jspsych
+
+        df, meta = parse_external_jspsych(payload, filename, text_columns=options.get("text_columns"))
+        if options.get("columns"):
+            df = df[_names(df, options["columns"])].copy()
+    elif suffix == ".sav":
         if options.get("text_columns"):
             raise ValueError(
                 "SPSS 文件请在原软件中保留编号类型，按文本导入列仅支持 CSV 和 Excel。"
@@ -123,9 +134,11 @@ def parse_upload(payload: bytes, filename: str, options: dict | None = None):
         or set(expected) != set(df.columns)
     ):
         raise ValueError("文件字段与保存的导入映射不一致，请取消复用并重新核对列名。")
+    from .table_download import safe_filename
+
     meta = {
         **meta,
-        "filename": Path(filename.replace("\\", "/")).name,
+        "filename": safe_filename(filename, "data.csv"),
         "row_count": len(df),
         "col_count": len(df.columns),
         "source_columns": list(df.columns),
@@ -144,23 +157,48 @@ def parse_upload(payload: bytes, filename: str, options: dict | None = None):
 def preview(df: pd.DataFrame, *, offset: int = 0, limit: int = 50):
     offset, limit = max(0, int(offset)), max(1, min(200, int(limit)))
     profile = []
-    for c in df.columns:
+    identifiers = [str(c).strip() in _PREVIEW_IDENTIFIER_COLUMNS for c in df.columns]
+    missing_cells = 0
+    for c, identifier in zip(df.columns, identifiers, strict=True):
         s = df[c]
         numeric = pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s)
-        unique = (
-            s.nunique(dropna=True) if numeric else s.map(_cell).nunique(dropna=True)
+        fast_unique = (
+            numeric
+            or isinstance(s.dtype, pd.StringDtype)
+            or pd.api.types.is_bool_dtype(s)
+            or (
+                isinstance(s.dtype, pd.CategoricalDtype)
+                and (
+                    isinstance(s.cat.categories.dtype, pd.StringDtype)
+                    or pd.api.types.is_integer_dtype(s.cat.categories.dtype)
+                    or pd.api.types.is_bool_dtype(s.cat.categories.dtype)
+                )
+            )
         )
+        unique = (
+            s.nunique(dropna=True) if fast_unique else s.map(_cell).nunique(dropna=True)
+        )
+        missing = int(s.isna().sum())
+        missing_cells += missing
         row = {
             "name": str(c),
             "dtype": str(s.dtype),
             "kind": "number" if numeric else "text",
-            "missing": int(s.isna().sum()),
+            "missing": missing,
             "unique": int(unique),
         }
+        if identifier:
+            row["identifier"] = True
         if numeric:
-            vals = pd.to_numeric(s, errors="coerce").replace([np.inf, -np.inf], np.nan)
+            vals = (
+                s
+                if pd.api.types.is_integer_dtype(s)
+                else pd.to_numeric(s, errors="coerce").replace([np.inf, -np.inf], np.nan)
+            )
             row.update(
-                min=_cell(vals.min()), max=_cell(vals.max()), mean=_cell(vals.mean())
+                min=_preview_cell(vals.min(), identifier),
+                max=_preview_cell(vals.max(), identifier),
+                mean=_cell(vals.mean()),
             )
         profile.append(row)
     notices = []
@@ -173,7 +211,7 @@ def preview(df: pd.DataFrame, *, offset: int = 0, limit: int = 50):
     return {
         "columns": [str(c) for c in df.columns],
         "rows": [
-            [_cell(v) for v in row]
+            [_preview_cell(v, identifier) for v, identifier in zip(row, identifiers, strict=True)]
             for row in df.iloc[offset : offset + limit].itertuples(
                 index=False, name=None
             )
@@ -182,7 +220,7 @@ def preview(df: pd.DataFrame, *, offset: int = 0, limit: int = 50):
         "offset": offset,
         "limit": limit,
         "profile": profile,
-        "missing_cells": int(df.isna().sum().sum()),
+        "missing_cells": missing_cells,
         "warnings": notices,
     }
 
@@ -198,7 +236,22 @@ def _retain(work, mask, label, audit, exclusions):
     return kept
 
 
-def transform(df: pd.DataFrame, rules: dict | None, *, exclusions=None, review=None):
+def _scored_columns(rules):
+    columns = {
+        rule["column"] for rule in rules.get("reverse", [])
+        if isinstance(rule.get("column"), str)
+    }
+    for scale in rules.get("scales", []):
+        items = scale.get("items")
+        if isinstance(items, list):
+            columns.update(item for item in items if isinstance(item, str))
+    return columns
+
+
+def transform(
+    df: pd.DataFrame, rules: dict | None, *, exclusions=None, review=None,
+    scoring_missing_as_empty: bool = True,
+):
     if not isinstance(rules, dict):
         raise ValueError("处理规则应为对象。")  # noqa: TRY004 -- HTTP input errors use ValueError.
     unknown = set(rules) - {
@@ -284,6 +337,7 @@ def transform(df: pd.DataFrame, rules: dict | None, *, exclusions=None, review=N
         retain(mask, f"{c} · {op}")
 
     id_check = None
+    scored_missing = False
     questionnaire = rules.get("questionnaire") or {}
     if questionnaire:
         from src.questionnaire.import_cleaning import (
@@ -349,10 +403,19 @@ def transform(df: pd.DataFrame, rules: dict | None, *, exclusions=None, review=N
                 raise ValueError(
                     "请选题，并填写不超过所选题数的非负整数作为允许缺失题数。"
                 )
-            retain(
-                work[items].isna().sum(axis=1).le(maximum),
-                f"所选 {len(items)} 题中缺失 ≤ {maximum} 题",
-            )
+            missing = work[items].isna()
+            if questionnaire.get("blank_answers_as_missing") is True:
+                for column in items:
+                    values = work[column]
+                    if pd.api.types.infer_dtype(values, skipna=True) == "string":
+                        missing[column] |= values.str.strip().eq("").fillna(False)
+            if scoring_missing_as_empty:
+                scored = _scored_columns(rules).intersection(items)
+                scored_missing = bool(scored)
+                for column in scored:
+                    # Match scoring without changing raw answers or screening labels.
+                    missing[column] |= pd.to_numeric(work[column], errors="coerce").isna()
+            retain(missing.sum(axis=1).le(maximum), f"所选 {len(items)} 题中缺失 ≤ {maximum} 题")
         if questionnaire.get("max_longstring"):
             _names(work, items)
             raw_length = questionnaire["max_longstring"]
@@ -472,6 +535,8 @@ def transform(df: pd.DataFrame, rules: dict | None, *, exclusions=None, review=N
     }
     if id_check is not None:
         summary["id_check"] = id_check
+    if scored_missing:
+        summary["scoring_missing_as_empty"] = True
     if trial:
         summary["unit"] = trial.get("unit", "ms")
     if trial_metrics_summary is not None:
@@ -619,6 +684,8 @@ def _recode(work, spec, audit):
 
 
 def _pivot(work, spec, audit, warnings):
+    from src.analysis.response_times import observed_key
+
     if set(spec) - {"subject", "condition", "value", "aggregation"}:
         raise ValueError("长转宽只接受被试、条件、数值和汇总方式。")
     subject, condition, value = (
@@ -627,7 +694,7 @@ def _pivot(work, spec, audit, warnings):
         spec.get("value"),
     )
     _names(work, [subject, condition, value])
-    if not work[subject].notna().all() or not work[condition].notna().all():
+    if not observed_key(work[subject]).all() or not observed_key(work[condition]).all():
         raise ValueError("长转宽需要非缺失的被试编号与条件。")
     method = spec.get("aggregation", "mean")
     if not isinstance(method, str) or method not in {
@@ -642,18 +709,20 @@ def _pivot(work, spec, audit, warnings):
         series.notna() & ~np.isfinite(series)
     ).any():
         raise ValueError("长转宽的目标列包含非数值或无穷值，请先编码。")
-    duplicate = work.duplicated([subject, condition], keep=False)
-    if method == "error" and duplicate.any():
-        raise ValueError("同一被试与条件有多条记录，请选择明确的汇总方式。")
-    shaped = work.assign(**{value: series}).pivot_table(
-        index=subject,
-        columns=condition,
-        values=value,
-        aggfunc="first" if method == "error" else method,
-        sort=False,
-        dropna=False,
-        observed=True,
-    )
+    keys = [subject, condition]
+    source = work.assign(**{value: series})
+    if method == "first":
+        # 直接选首行，避免 pandas 的 first 聚合跳过首行空值。
+        source = source.drop_duplicates(keys, keep="first")
+    if method in {"first", "error"}:
+        if method == "error" and source.duplicated(keys).any():
+            raise ValueError("同一被试与条件有多条记录，请选择明确的汇总方式。")
+        shaped = source.pivot(index=subject, columns=condition, values=value)
+    else:
+        shaped = source.pivot_table(
+            index=subject, columns=condition, values=value, aggfunc=method,
+            sort=False, dropna=False, observed=True,
+        )
     levels = list(work[condition].drop_duplicates())
     shaped = shaped.reindex(index=list(work[subject].drop_duplicates()), columns=levels)
     labels = [str(c) for c in shaped.columns]
@@ -688,6 +757,13 @@ def _validate_dictionary(work, dictionary):
             )
             if low >= high:
                 raise ValueError(f"{c} 的字典范围无效。")
+
+
+def _observed_response(frame):
+    """Older local files used the deadline as RT even on correct inhibition."""
+    if "response" not in frame:
+        return None
+    return frame["response"].notna() & frame["response"].astype("string").str.strip().ne("")
 
 
 def _trials(work, trial, audit, warnings, exclusions=None):
@@ -773,6 +849,9 @@ def _trials(work, trial, audit, warnings, exclusions=None):
     )
     if lower >= upper:
         raise ValueError("反应时上限必须大于下限。")
+    observed = _observed_response(work)
+    if observed is not None:
+        retain(observed, "反应时仅纳入有实际反应的试次")
     work[rt] = finite_times(work[rt])
     retain(
         work[rt].between(lower, upper) & np.isfinite(work[rt]),
@@ -823,34 +902,67 @@ def _trial_metrics(work, spec, audit, warnings, exclusions=None):
     timeout_col = opt_col("timed_out", "timed_out")
     blur_col = opt_col("blur", "visibility_hidden_count")
 
-    collected_n = int(work[subject].dropna().nunique())
-    completed_n = collected_n
-    interrupted_n = 0
-    if status_col:
-        by_subj_status = work.groupby(subject, sort=False)[status_col].first()
-        completed_n = int(by_subj_status.eq(spec.get("completed_value", "completed")).sum())
-        interrupted_n = int(collected_n - completed_n)
+    # A receipt can span many trials and a person can have several receipts.
+    identified = work.loc[observed_key(work[subject])]
+    collected_n = int(identified[subject].nunique())
+    complete_value = spec.get("completed_value", "completed")
+    completed = identified[status_col].eq(complete_value) if status_col else None
+    completed_n = int(identified.loc[completed, subject].nunique()) if status_col else collected_n
+    receipt_counts = {}
+    has_receipts = "receipt_id" in work and subject != "receipt_id"
+    policy = spec.get("repeat_policy", "error")
+    if policy not in ("error", "exclude", "pool"):
+        raise ValueError("同号多份作答的处理方式无效。")
+    if has_receipts:
+        if not observed_key(identified["receipt_id"]).all():
+            raise ValueError("存在缺失的作答编号，请先核对原始记录。")
+        by_receipt = identified.groupby("receipt_id", sort=False)
+        if (by_receipt[subject].nunique().gt(1).any()
+                or (status_col and by_receipt[status_col].nunique(dropna=False).gt(1).any())):
+            raise ValueError("同一作答编号对应多个被试或状态，请核对原始记录。")
+        receipt_counts["collected_receipts"] = int(by_receipt.ngroups)
+        if status_col:
+            receipt_counts["interrupted_receipts"] = int(
+                identified.loc[identified[status_col].eq("interrupted"), "receipt_id"].nunique()
+            )
 
     def retain_global(mask, label):
         nonlocal work
         work = _retain(work, mask, label, audit, exclusions)
 
-    if spec.get("completed_only", True) and status_col:
+    completed_only = bool(spec.get("completed_only", True) and status_col)
+    exclude_practice = bool(spec.get("exclude_practice", True) and practice_col)
+    correct_only = bool(spec.get("require_correct_for_rt", True) and correct_col)
+    if completed_only:
         retain_global(
             work[status_col].eq(spec.get("completed_value", "completed")),
             "仅已完成作答",
         )
-    if spec.get("exclude_practice", True) and practice_col:
+    if exclude_practice:
         retain_global(
             trial_flags(work[practice_col]).astype("boolean").eq(False),
             "排除练习试次",
         )
-    if "phase" in work.columns and work["phase"].eq("study").any():
+    excluded_study = "phase" in work.columns and bool(work["phase"].eq("study").any())
+    if excluded_study:
         retain_global(work["phase"].ne("study"), "排除学习阶段试次")
     retain_global(observed_key(work[subject]), "被试编号不缺失")
     if condition:
         retain_global(observed_key(work[condition]), "实验条件不缺失")
 
+    repeated_n = 0
+    if has_receipts:
+        counts = work.groupby(subject, sort=False)["receipt_id"].nunique()
+        repeated = counts.index[counts.gt(1)]
+        repeated_n = len(repeated)
+        if repeated_n and policy == "error":
+            raise ValueError(
+                f"{repeated_n} 个编号有多份可纳入作答，请在“同号多份作答”中选择排除这些编号或合并试次。"
+            )
+        if repeated_n and policy == "exclude":
+            retain_global(~work[subject].isin(repeated), "排除同号多份作答的被试")
+        if repeated_n and policy == "pool":
+            warnings.append(f"{repeated_n} 个编号的多份作答已按试次合并，共用一个被试编号。")
     formal_work = work
     formal_total = len(formal_work)
     if formal_total == 0:
@@ -873,11 +985,16 @@ def _trial_metrics(work, spec, audit, warnings, exclusions=None):
             trial_flags(rt_work[timeout_col]).astype("boolean").eq(False),
             "RT分析排除超时试次",
         )
-    if spec.get("require_correct_for_rt", True) and correct_col:
+    if correct_only:
         rt_excluded_incorrect = retain_rt(
             trial_flags(rt_work[correct_col]).astype("boolean").eq(1),
             "RT分析排除错误试次",
         )
+
+    observed = _observed_response(rt_work)
+    rt_excluded_no_response = 0
+    if observed is not None:
+        rt_excluded_no_response = retain_rt(observed, "反应时仅纳入有实际反应的试次")
 
     lower = numeric_setting(spec.get("min_rt", 200), "反应时下限")
     upper = numeric_setting(spec.get("max_rt", 2000), "反应时上限")
@@ -966,17 +1083,22 @@ def _trial_metrics(work, spec, audit, warnings, exclusions=None):
             s = r_sub.groupby(subject, sort=False)[rt].count()
             out[f"{prefix}有效RT试次数"] = out[subject].map(s).fillna(0).astype(int)
 
+    computed_differences = []
     for diff in spec.get("differences") or []:
         if not isinstance(diff, dict):
-            continue
+            raise ValueError("条件差值需要名称和两个指标列。")
         name = str(diff.get("name", "")).strip()
         left = str(diff.get("left", "")).strip()
         right = str(diff.get("right", "")).strip()
-        if name and left in out.columns and right in out.columns and name not in out.columns:
-            out[name] = out[left] - out[right]
+        if (not name or name in out.columns or left == right or subject in (left, right)
+                or left not in out.columns or right not in out.columns):
+            warnings.append(f"未生成条件差值「{name}」，请核对名称与两列指标是否存在且不同。")
+            continue
+        out[name] = out[left] - out[right]
+        computed_differences.append({"name": name, "left": left, "right": right})
 
     if "valid_trials" in metric_set:
-        total_by_s = formal_work.groupby(subject, sort=False)[rt].count()
+        total_by_s = formal_work.groupby(subject, sort=False).size()
         out["总有效试次数"] = out[subject].map(total_by_s).fillna(0).astype(int)
     if "blur_count" in metric_set and blur_col:
         blur_by_s = (
@@ -987,32 +1109,56 @@ def _trial_metrics(work, spec, audit, warnings, exclusions=None):
         out["切屏次数"] = out[subject].map(blur_by_s).fillna(0).astype(int)
 
     outcome_col = opt_col("outcome", "outcome")
+    sdt_computed = False
     if "sdt" in metric_set and outcome_col:
         from scipy.stats import norm
 
         sdt_outcomes = {"hit", "miss", "false_alarm", "correct_rejection"}
         observed_outcomes = set(formal_work[outcome_col].dropna().astype(str).unique())
-        if observed_outcomes & sdt_outcomes:
+        paradigms = formal_work.get("paradigm")
+        known_sdt = paradigms is not None and paradigms.isin(["go_nogo", "n_back", "recognition"]).any()
+        if observed_outcomes & sdt_outcomes or known_sdt:
+            outcomes = formal_work[outcome_col].astype(str)
+            if known_sdt and timeout_col:
+                # Older two-key receipts labelled target timeouts as misses.
+                two_choice = paradigms.eq("recognition")
+                if {"condition", "correct_response"} <= set(formal_work):
+                    negative_key = (paradigms.eq("n_back") & formal_work["condition"].eq("非目标")
+                                    & observed_key(formal_work["correct_response"]))
+                    two_choice |= paradigms.eq("n_back") & negative_key.groupby(formal_work[subject]).transform("any")
+                outcomes = outcomes.mask(two_choice & trial_flags(formal_work[timeout_col]).eq(1), "timeout")
             hits, misses, fas, crs, hit_rates, fa_rates, d_primes, cs = [], [], [], [], [], [], [], []
+            unavailable = 0
+            observed_keys = _observed_response(formal_work) if known_sdt else None
             for subj in subjects:
-                sub_o = formal_work.loc[formal_work[subject].eq(subj), outcome_col].astype(str)
+                mask = formal_work[subject].eq(subj)
+                sub_o = outcomes.loc[mask]
                 h = int((sub_o == "hit").sum())
                 m = int((sub_o == "miss").sum())
                 fa = int((sub_o == "false_alarm").sum())
                 cr = int((sub_o == "correct_rejection").sum())
                 # Hautus (1995) log-linear correction: (count + 0.5) / (N + 1)
-                hr = (h + 0.5) / (h + m + 1.0)
-                far = (fa + 0.5) / (fa + cr + 1.0)
-                dp = float(norm.ppf(hr) - norm.ppf(far))
-                crit = float(-0.5 * (norm.ppf(hr) + norm.ppf(far)))
+                hr = (h + 0.5) / (h + m + 1.0) if h + m else np.nan
+                far = (fa + 0.5) / (fa + cr + 1.0) if fa + cr else np.nan
+                if not (h + m and fa + cr) or (observed_keys is not None and not observed_keys.loc[mask].any()):
+                    unavailable += 1
+                    dp = crit = np.nan
+                else:
+                    z_hit, z_fa = norm.ppf(hr), norm.ppf(far)
+                    dp = float(z_hit - z_fa)
+                    crit = float(-0.5 * (z_hit + z_fa))
                 hits.append(h)
                 misses.append(m)
                 fas.append(fa)
                 crs.append(cr)
-                hit_rates.append(round(hr, 6))
-                fa_rates.append(round(far, 6))
-                d_primes.append(round(dp, 6))
-                cs.append(round(crit, 6))
+                # Preserve full precision for downstream t tests and exports.
+                hit_rates.append(hr)
+                fa_rates.append(far)
+                d_primes.append(dp)
+                cs.append(crit)
+            if unavailable:
+                warnings.append(f"{unavailable} 名被试缺少目标或非目标有效判断，或全程未按键，d′ 与 c 留空。")
+            sdt_computed = True
             out["击中数"] = hits
             out["漏报数"] = misses
             out["虚报数"] = fas
@@ -1025,6 +1171,9 @@ def _trial_metrics(work, spec, audit, warnings, exclusions=None):
                 "逐被试信号检测指标（灵敏度 d' 与判断标准 c）已采用 Hautus (1995) 对数线性校正（+0.5/+1）以避免极端 0/1 比率。"
             )
 
+    if "sdt" in metric_set and not sdt_computed:
+        warnings.append("未生成信号检测指标，请核对结果列及击中、漏报、虚报和正确拒绝编码。")
+
     audit.append(
         {
             "step": "多指标试次汇总（RT 与正确率分规则）",
@@ -1033,11 +1182,30 @@ def _trial_metrics(work, spec, audit, warnings, exclusions=None):
         }
     )
     details = {
+        "applied": {
+            "completed_only": completed_only,
+            "status_recorded": bool(status_col),
+            "repeat_policy": policy,
+            "exclude_practice": exclude_practice,
+            "excluded_study": excluded_study,
+            "require_correct_for_rt": correct_only,
+            "exclude_timeouts": bool(timeout_col),
+            "observed_response": observed is not None,
+            "min_rt": lower, "max_rt": upper, "unit": unit,
+            "metrics": sorted(({"sdt"} if sdt_computed else set())
+                              | ({"accuracy"} if "accuracy" in metric_set and correct_col else set())
+                              | ({"omission_rate"} if "omission_rate" in metric_set and timeout_col else set())),
+            "differences": computed_differences,
+        },
         "collected_participants": collected_n,
         "completed_participants": completed_n,
-        "interrupted_participants": interrupted_n,
+        "interrupted_participants": collected_n - completed_n,
+        "included_participants": len(out),
+        "repeated_participants": repeated_n,
+        **receipt_counts,
         "formal_trials_total": formal_total,
         "rt_retained_trials": int(len(rt_work)),
+        "rt_excluded_no_response": int(rt_excluded_no_response),
         "rt_excluded_timeout": int(rt_excluded_timeout),
         "rt_excluded_incorrect": int(rt_excluded_incorrect),
         "rt_excluded_range": int(rt_excluded_range),

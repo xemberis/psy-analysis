@@ -112,6 +112,26 @@ def test_paired_complete_difference_and_dz(tmp_path):
     assert answer.measure == "dz"
 
 
+def test_paired_csv_replays_signed_text_measurements_without_allowing_formulas(tmp_path):
+    frame = pd.DataFrame({
+        "pre": ["-3", "-4", "-6", None, "-8"],
+        "post": ["-2", "-7", "-5", "8", "-6"],
+    })
+    spec = dict(method="paired_ttest", variables=["pre", "post"], groups=[],
+                options={"confidence": .95})
+    diff = np.array([-1, 3, -1, -2])
+    _compare(tmp_path, frame, spec, stats.ttest_1samp(diff, 0), "pre − post",
+             diff.mean(), diff.mean()/diff.std(ddof=1), False, 4)
+
+
+@pytest.mark.parametrize("value", ["-SUM(1,2)", "-2+1", "\t-3", "-3\n", "=3"])
+def test_paired_csv_rejects_formula_arithmetic_and_control_text(value):
+    frame = pd.DataFrame({"pre": [value, "-2"], "post": ["-1", "-3"]})
+    spec = dict(method="paired_ttest", variables=["pre", "post"], groups=[], options={})
+    with pytest.raises(ValueError, match="公式文本|控制字符"):
+        export_csv(frame, spec)
+
+
 def test_one_sample_interval_is_for_the_difference(tmp_path):
     x = np.array([4., 5, 6, 4, 3, 4])
     df = pd.DataFrame({"x": x})

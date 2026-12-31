@@ -140,6 +140,10 @@ def test_go_nogo_inhibition_ground_truth_and_exact_hautus_sdt():
     exp_dp = norm.ppf(exp_hr) - norm.ppf(exp_far)
     exp_c = -0.5 * (norm.ppf(exp_hr) + norm.ppf(exp_far))
     assert row["击中数"] == 12 and row["漏报数"] == 3 and row["虚报数"] == 1 and row["正确拒绝数"] == 4
+    assert row["No-Go_有效RT试次数"] == 0 and pd.isna(row["No-Go_平均RT"])
+    assert row["Go_有效RT试次数"] == 12 and row["Go_平均RT"] == 420
+    assert row["No-Go_正确率"] == pytest.approx(0.8)
+    assert row["Go_遗漏率"] == pytest.approx(0.2)
     assert row["灵敏度_d_prime"] == pytest.approx(exp_dp, abs=1e-5)
     assert row["判断标准_c"] == pytest.approx(exp_c, abs=1e-5)
 
@@ -274,6 +278,15 @@ def test_bundle_dual_import_and_dataset_merge_api(tmp_path):
                 }
             )
 
+        first = bundle_rcpts[0]
+        for bad in (
+            dict(first, pilot=True),
+            dict(first, experiment_receipt=dict(first["experiment_receipt"], quick_pilot=True)),
+        ):
+            for endpoint in ("receipts/preview", "receipts"):
+                blocked = client.post(f"{base}/{endpoint}", json={"revision": proj["revision"], "receipts": [bad]})
+                assert blocked.status_code == 422 and "试跑" in blocked.text
+        assert not client.get(f"/v1/projects/{pid}").json()["studies"][0]["datasets"]
         prev = client.post(f"{base}/receipts/preview", json={"receipts": bundle_rcpts})
         assert prev.status_code == 200 and prev.json()["bundle"] is True
 

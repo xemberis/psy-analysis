@@ -45,7 +45,7 @@ def catalog():
             1,
             80,
             0,
-            "原始题项模式选择被试×题项数据并填写因子映射；载荷模式依次选择因子名、题项名、标准化载荷三列。",
+            "原始题项模式选择被试×题项数据并填写因子映射。载荷模式依次选择因子名、题项名、标准化载荷三列，有缺项或无效值时停止计算。",
             [
                 _choice(
                     "input_mode",
@@ -383,7 +383,11 @@ def _package(
             "n_after": int(n),
             "excluded_n": int(excluded),
             "missing": options.get("missing", "listwise"),
-            "note": "非数值与非有限测量按缺失处理。",
+            "note": (
+                "空白评分和非有限数值按缺失处理。有效的文本类别保留。"
+                if spec["id"] in {"cohens_kappa", "fleiss_kappa"}
+                else "非数值与非有限测量按缺失处理。"
+            ),
         },
         "precision": {
             "legacy_table_rounding": "部分旧内核表及区间可能保留 2 至 4 位小数，具体见提示。"
@@ -391,7 +395,7 @@ def _package(
     }
 
 
-def _loadings(df, variables):
+def _loadings(df, variables, *, imported=False):
     import numpy as np
     import pandas as pd
 
@@ -404,11 +408,20 @@ def _loadings(df, variables):
         or any(not isinstance(x, str) or not x.strip() for x in data["因子"])
         or any(not isinstance(x, str) or not x.strip() for x in data["题目"])
     ):
-        raise ValueError("因子名、题项名与载荷必须完整。")
+        raise ValueError("因子名、题项名与载荷必须完整。因子名和题项名请按文本导入。")
+    if imported:
+        factor_names = data["因子"].drop_duplicates().str.strip()
+        if factor_names.duplicated().any():
+            raise ValueError("存在因子名仅首尾空白不同的情况，请核对后统一命名。")
+        data["因子"] = data["因子"].str.strip()
+        data["题目"] = data["题目"].str.strip()
     if data["题目"].duplicated().any():
         raise ValueError("载荷表中的题项不能重复或跨因子重复。")
-    values = pd.to_numeric(data["标准化载荷"], errors="coerce")
-    if not np.isfinite(values).all() or (values.abs() >= 1).any():
+    column = data["标准化载荷"]
+    values = pd.to_numeric(column, errors="coerce")
+    if pd.api.types.is_complex_dtype(values.dtype) or any(isinstance(x, (bool, np.bool_)) for x in column):
+        raise ValueError("标准化载荷须为实数，不能填布尔值或复数。")
+    if values.isna().any() or not np.isfinite(values).all() or (values.abs() >= 1).any():
         raise ValueError(
             "标准化载荷必须有限且绝对值小于 1；边界或 Heywood 解需先核对模型。"
         )
@@ -454,11 +467,15 @@ def analyze(df, plan):
     confidence = _number(options.get("confidence", 0.95), "置信水平", 0.8, 0.999)
     if method == "ave_cr":
         warnings = []
-        if options.get("input_mode", "items") == "loadings":
-            loads = _loadings(df, variables)
+        imported = options.get("input_mode", "items") == "loadings"
+        if imported:
+            loads = _loadings(df, variables, imported=True)
             n, excluded, unit = len(loads), 0, "题项载荷"
             warnings.append(
-                "输入为已估计标准化载荷，N 是载荷行数，不是原模型被试数。默认误差方差为 1−λ²，未计入误差协方差。"
+                "输入为已估计标准化载荷，N 是载荷行数，不是原模型被试数。每题仅属于一个因子，默认误差方差为 1−λ²，未计入误差协方差。"
+            )
+            warnings.append(
+                "本次只汇总已有载荷，未重新拟合模型。请结合原模型拟合及误差结构解释，不提供 AVE 或 CR 的置信区间。"
             )
         else:
             from src.analysis.cfa import confirmatory_factor_analysis
@@ -477,17 +494,27 @@ def analyze(df, plan):
                 "AVE/CR 需结合测量模型拟合、题项含义与误差结构解释；不提供其置信区间。"
             )
         detail = _ave_table(loads)
-        return _package(
+        summary = f"对 {len(detail)} 个因子计算 AVE 与 CR。"
+        if imported:
+            summary = f"用 {n} 条题项载荷计算 {len(detail)} 个因子的 AVE 与 CR。"
+        result = _package(
             spec,
             df,
             options,
             n,
             [("因子 AVE 与 CR", detail)],
-            f"对 {len(detail)} 个因子计算 AVE 与 CR。",
+            summary,
             warnings,
             unit,
             excluded=excluded,
         )
+        if imported:
+            result["settings"]["missing"] = "error"
+            result["preprocessing"].update(
+                missing="error",
+                note="载荷或名称缺失、载荷不合法时整表停止计算。所有计数均为题项载荷行数。",
+            )
+        return result
     if method == "cvi":
         from src.analysis.validity import content_validity_index
 

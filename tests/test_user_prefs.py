@@ -123,3 +123,24 @@ class TestIntegration:
         session_second = {"privacy_accepted": False}     # streamlit 默认值
         user_prefs.apply_to_session(session_second)
         assert session_second["privacy_accepted"] is True    # 已从文件恢复
+
+
+class TestUserPrefsSecurity:
+    def test_non_dict_json_returns_empty_dict_and_save_rejects_non_dict(self, tmp_prefs):
+        tmp_prefs.parent.mkdir(parents=True, exist_ok=True)
+        tmp_prefs.write_text('["not", "a", "dict"]', encoding="utf-8")
+        assert user_prefs.load_prefs() == {}
+        assert user_prefs.save_prefs(["bad"]) is False  # type: ignore[arg-type]
+
+    def test_linked_prefs_file_and_dir_are_rejected(self, tmp_prefs, monkeypatch):
+        user_prefs.save_prefs({"privacy_accepted": True})
+        monkeypatch.setattr(user_prefs, "_is_link", lambda p: p == tmp_prefs)
+        assert user_prefs.load_prefs() == {}
+        assert user_prefs.save_prefs({"privacy_accepted": False}) is False
+        assert user_prefs.reset_prefs() is False
+        assert tmp_prefs.exists()
+
+    def test_wave49_oversized_prefs_returns_empty_dict(self, tmp_prefs, monkeypatch):
+        user_prefs.save_prefs({"privacy_accepted": True, "language": "zh"})
+        monkeypatch.setattr(user_prefs, "_MAX_PREFS_BYTES", 8)
+        assert user_prefs.load_prefs() == {}

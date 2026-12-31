@@ -19,6 +19,9 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
+from src.utils.atomic_files import atomic_write_bytes
+from src.utils.cache_manager import _is_link
+
 
 @dataclass
 class SnapshotConfig:
@@ -99,10 +102,30 @@ def create_snapshot(
 
     if output_path:
         path = Path(output_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(zip_bytes)
+        if _is_link(path.parent) or _is_link(path):
+            raise ValueError("快照输出路径不可为符号链接或目录联接。")
+        atomic_write_bytes(path, zip_bytes)
 
     return zip_bytes
+
+
+_MAX_SNAPSHOT_BYTES = 200 * 1024 * 1024
+_MAX_CSV_BYTES = 100 * 1024 * 1024
+_MAX_TEXT_BYTES = 20 * 1024 * 1024
+
+
+def _read_bounded(zf: zipfile.ZipFile, name: str, limit: int) -> bytes:
+    """按上限读取快照压缩包成员，拒绝加密条目和解压膨胀。"""
+    info = zf.getinfo(name)
+    if info.flag_bits & 0x1:
+        raise ValueError(f"快照成员 {name} 已加密，暂不支持读取。")
+    if info.file_size > limit:
+        raise ValueError(f"快照成员 {name} 解压后超过大小上限。")
+    with zf.open(info, "r") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"快照成员 {name} 解压后超过大小上限。")
+    return data
 
 
 def load_snapshot(
@@ -121,29 +144,37 @@ def load_snapshot(
     """
     if isinstance(filepath_or_bytes, (str, Path)):
         with open(filepath_or_bytes, "rb") as f:
-            content = f.read()
+            content = f.read(_MAX_SNAPSHOT_BYTES + 1)
     else:
         content = filepath_or_bytes
+    if len(content) > _MAX_SNAPSHOT_BYTES:
+        raise ValueError("快照文件超过 200 MB 上限，无法加载。")
 
     buf = io.BytesIO(content)
     result = {}
 
     with zipfile.ZipFile(buf, "r") as zf:
-        if "data.csv" in zf.namelist():
+        names = set(zf.namelist())
+        if "data.csv" in names:
             result["data"] = pd.read_csv(
-                io.BytesIO(zf.read("data.csv")), encoding="utf-8-sig"
+                io.BytesIO(_read_bounded(zf, "data.csv", _MAX_CSV_BYTES)),
+                encoding="utf-8-sig",
             )
 
-        if "analysis_params.json" in zf.namelist():
+        if "analysis_params.json" in names:
             result["params"] = json.loads(
-                zf.read("analysis_params.json").decode("utf-8")
+                _read_bounded(zf, "analysis_params.json", _MAX_TEXT_BYTES).decode("utf-8")
             )
 
-        if "report.md" in zf.namelist():
-            result["report"] = zf.read("report.md").decode("utf-8")
+        if "report.md" in names:
+            result["report"] = _read_bounded(
+                zf, "report.md", _MAX_TEXT_BYTES
+            ).decode("utf-8")
 
-        if "README.txt" in zf.namelist():
-            result["readme"] = zf.read("README.txt").decode("utf-8")
+        if "README.txt" in names:
+            result["readme"] = _read_bounded(
+                zf, "README.txt", _MAX_TEXT_BYTES
+            ).decode("utf-8")
 
     return result
 

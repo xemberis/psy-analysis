@@ -15,11 +15,18 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import re
+import stat
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
+from src.data.tabular import _check_ooxml_zip
+from src.utils.cache_manager import _is_link
+
 logger = logging.getLogger(__name__)
+_MAX_ITEMS_BYTES = 10 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -97,33 +104,56 @@ def parse_items_file(file_obj, file_name: str) -> ItemsDoc:
 # ---------------------------------------------------------------------------
 
 
-def _read_text(file_obj) -> str:
-    """通用文本读取：路径 / bytes / BytesIO / UploadedFile 都接。"""
-    raw: Any
+def _read_bounded_bytes(file_obj, limit: Optional[int] = None) -> bytes:
+    """有界读取题目文件字节，拒绝符号链接、目录联接、非普通文件与超大输入。"""
+    cap = _MAX_ITEMS_BYTES if limit is None else limit
+    if isinstance(file_obj, (str, os.PathLike)):
+        p = Path(file_obj)
+        if _is_link(p):
+            raise ValueError("题目文件不可为符号链接或目录联接。")
+        with open(p, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("题目文件必须为常规文件。")
+            if st.st_size > cap:
+                raise ValueError(f"题目文件超过 {cap // (1024 * 1024)} MB 上限。")
+            raw = f.read(cap + 1)
+        if len(raw) > cap:
+            raise ValueError(f"题目文件超过 {cap // (1024 * 1024)} MB 上限。")
+        return raw
+    if isinstance(file_obj, (bytes, bytearray)):
+        if len(file_obj) > cap:
+            raise ValueError(f"题目文件超过 {cap // (1024 * 1024)} MB 上限。")
+        return bytes(file_obj)
     if hasattr(file_obj, "read"):
-        # 复位 cursor（streamlit 重复读时容易踩）
         try:
             file_obj.seek(0)
         except Exception as exc:
-            logger.debug("_read_text: 静默回退 %s", exc)
-        raw = file_obj.read()
-    elif isinstance(file_obj, (bytes, bytearray)):
-        raw = bytes(file_obj)
-    elif isinstance(file_obj, str):
-        with open(file_obj, "rb") as f:
-            raw = f.read()
-    else:
-        raise ValueError(f"不支持的文件对象类型：{type(file_obj)!r}")
+            logger.debug("_read_bounded_bytes: 静默回退 %s", exc)
+        try:
+            raw = file_obj.read(cap + 1)
+        except TypeError:
+            raw = file_obj.read()
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        if not isinstance(raw, (bytes, bytearray)):
+            raise ValueError(f"不支持的文件对象类型：{type(file_obj)!r}")
+        if len(raw) > cap:
+            raise ValueError(f"题目文件超过 {cap // (1024 * 1024)} MB 上限。")
+        return bytes(raw)
+    raise ValueError(f"不支持的文件对象类型：{type(file_obj)!r}")
 
-    if isinstance(raw, bytes):
-        # 尝试常见编码：UTF-8 BOM / UTF-8 / GB18030（中文 .txt 常见）
-        for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
-            try:
-                return raw.decode(enc)
-            except UnicodeDecodeError:
-                continue
-        return raw.decode("utf-8", errors="replace")
-    return str(raw)
+
+def _read_text(file_obj) -> str:
+    """通用文本读取：路径 / bytes / BytesIO / UploadedFile 都接。"""
+    raw = _read_bounded_bytes(file_obj)
+    # 尝试常见编码：UTF-8 BOM / UTF-8 / GB18030（中文 .txt 常见）
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
 
 
 def _extract_docx_text(file_obj) -> str:
@@ -133,15 +163,10 @@ def _extract_docx_text(file_obj) -> str:
     except ImportError as exc:
         raise ValueError("缺少 python-docx 依赖，无法解析 Word 文件。") from exc
 
-    if hasattr(file_obj, "seek"):
-        try:
-            file_obj.seek(0)
-        except Exception as exc:
-            logger.debug("_extract_docx_text: 静默回退 %s", exc)
-    if isinstance(file_obj, (bytes, bytearray)):
-        file_obj = io.BytesIO(bytes(file_obj))
-
-    doc = Document(file_obj)
+    raw = _read_bounded_bytes(file_obj)
+    buf = io.BytesIO(raw)
+    _check_ooxml_zip(buf, label="Word")
+    doc = Document(buf)
     parts: List[str] = []
     for para in doc.paragraphs:
         text = (para.text or "").rstrip()

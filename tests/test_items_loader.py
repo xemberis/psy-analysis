@@ -449,3 +449,34 @@ class TestItemsDocFromLines:
     def test_factory_clamps_reverse_indices(self):
         d = items_doc_from_lines(["a", "b"], reverse_indices=[0, 5, -1])
         assert d.reverse_indices == [0]
+
+
+class TestWave48ItemsLoaderSecurity:
+    def test_rejects_oversized_text_and_symlink_path(self, tmp_path, monkeypatch):
+        from src.questionnaire import items_loader as il
+
+        txt = tmp_path / "scale.txt"
+        txt.write_text("1. 题一\n2. 题二\n", encoding="utf-8")
+
+        monkeypatch.setattr(il, "_MAX_ITEMS_BYTES", 8)
+        with pytest.raises(ValueError, match="上限"):
+            parse_items_file(io.BytesIO(b"1. " + b"x" * 64), "scale.txt")
+        with pytest.raises(ValueError, match="上限"):
+            parse_items_file(str(txt), "scale.txt")
+
+        monkeypatch.setattr(il, "_MAX_ITEMS_BYTES", 10 * 1024 * 1024)
+        monkeypatch.setattr(il, "_is_link", lambda p: p == txt)
+        with pytest.raises(ValueError, match="符号链接"):
+            parse_items_file(str(txt), "scale.txt")
+
+    def test_rejects_docx_zip_bomb(self, monkeypatch):
+        import zipfile
+        from src.data import tabular
+
+        bomb = io.BytesIO()
+        with zipfile.ZipFile(bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("word/document.xml", b"0" * 10_000)
+        monkeypatch.setattr(tabular, "_MAX_XLSX_UNCOMPRESSED", 4096)
+
+        with pytest.raises(ValueError, match="200 MB"):
+            parse_items_file(io.BytesIO(bomb.getvalue()), "bomb.docx")

@@ -54,9 +54,13 @@ body {
   line-height: 1.35;
 }
 .psy-exp-instructions {
+  overflow-wrap: anywhere;
   line-height: 1.75;
   white-space: pre-wrap;
   margin: 0 0 18px;
+}
+.psy-bundle-survey {
+  overflow-wrap: anywhere;
 }
 .psy-exp-box {
   padding: 16px;
@@ -156,6 +160,10 @@ body {
   color: inherit;
   border-color: rgba(128, 150, 145, 0.45);
 }
+.psy-stage-wrap[hidden],
+.psy-exp-card[hidden] {
+  display: none;
+}
 .psy-stage-wrap {
   width: 100%;
   min-height: 92vh;
@@ -164,11 +172,21 @@ body {
 }
 .psy-stage-bar {
   display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   justify-content: space-between;
   align-items: center;
   padding: 8px 16px;
   border-bottom: 1px solid rgba(128, 150, 145, 0.25);
   font-size: 14px;
+}
+.psy-stage-actions {
+  flex-shrink: 0;
+}
+.psy-stage-bar #psy-stage-progress {
+  min-width: 0;
+  flex: 1 1 120px;
 }
 .psy-jspsych-target {
   flex: 1;
@@ -218,6 +236,9 @@ body {
   padding: 16px;
 }
 .psy-exp-shell .jspsych-btn {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
   font: inherit;
   padding: 10px 20px;
   border-radius: 9px;
@@ -225,4 +246,32 @@ body {
   background: #126e5c;
   color: #ffffff;
   cursor: pointer;
+}
+
+.psy-custom-page {
+  max-width: min(560px, calc(100vw - 56px));
+  max-height: 60vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.psy-custom-page p {
+  white-space: pre-wrap;
+}
+.psy-custom-page label {
+  display: grid;
+  gap: 6px;
+  text-align: left;
+  margin: 16px 0;
+}
+.psy-custom-page select {
+  min-width: 0;
+  width: 100%;
+  padding: 8px;
+  color: #173b38;
+  background: white;
+  font: inherit;
+}
+.psy-exp-shell .jspsych-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }

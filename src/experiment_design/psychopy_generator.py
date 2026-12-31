@@ -18,6 +18,9 @@ from typing import Dict, List, Optional
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from src.utils.atomic_files import atomic_write_bytes
+from src.utils.cache_manager import _is_link
+
 
 @dataclass
 class PsychoPyExperiment:
@@ -67,8 +70,9 @@ def generate_psychopy_script(
 
     if output_path:
         path = Path(output_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(script, encoding="utf-8")
+        if _is_link(path.parent) or _is_link(path):
+            raise ValueError("脚本输出路径不可为符号链接或目录联接。")
+        atomic_write_bytes(path, script.encode("utf-8"))
 
     return script
 

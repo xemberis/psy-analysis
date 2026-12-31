@@ -132,14 +132,24 @@ class ComputeQueue:
 
     def _end(self):
         self._ready = None
-        if self.process is not None and self.process.pid:
-            if self.process.is_alive():
-                self.process.terminate()
-            self.process.join(timeout=3)
-            self.process.close()
-        if self.pipe:
-            self.pipe.close()
+        proc, pipe = self.process, self.pipe
         self.process = self.pipe = None
+        try:
+            if proc is not None and proc.pid:
+                if proc.is_alive():
+                    proc.terminate()
+                proc.join(timeout=3)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=1)
+                if not proc.is_alive():
+                    proc.close()
+        finally:
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
     def _compute(self, job):
         if not self.process or not self.process.is_alive():

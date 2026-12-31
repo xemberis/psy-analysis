@@ -3,6 +3,9 @@
 心理学问卷数据处理的核心三件套，替代 SPSS 的 Compute / Recode / Select Cases。
 支持自然语言意图驱动（AI 解析后调用）和直接 API 调用两种方式。
 """
+import ast
+import math
+import operator
 import pandas as pd
 import numpy as np
 from dataclasses import dataclass, field
@@ -67,10 +70,75 @@ def compute_sum(df: pd.DataFrame, items: List[str], new_col: str) -> TransformRe
     return result
 
 
-def compute_formula(df: pd.DataFrame, new_col: str, formula: str) -> TransformResult:
-    """通过公式计算新变量。
+_FORMULA_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_FORMULA_UNARYOPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+_MAX_FORMULA_LEN = 500
+_MAX_FORMULA_NODES = 200
+_MAX_FORMULA_EXPONENT = 100
 
-    支持 pandas eval 语法，如：
+
+def _eval_formula_ast(df: pd.DataFrame, formula: str):
+    """严格白名单 AST 算术求值器，杜绝代码注入与指数 DoS。"""
+    if not isinstance(formula, str) or not formula.strip():
+        raise ValueError("公式不能为空")
+    if len(formula) > _MAX_FORMULA_LEN:
+        raise ValueError(f"公式长度超过 {_MAX_FORMULA_LEN} 字符上限")
+    tree = ast.parse(formula, mode="eval")
+    if sum(1 for _ in ast.walk(tree)) > _MAX_FORMULA_NODES:
+        raise ValueError("公式过于复杂，超出节点数上限")
+
+    def _eval(node):
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant):
+            val = node.value
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError("公式仅支持有限数字常量")
+            return val
+        if isinstance(node, ast.Name):
+            if node.id.startswith("_") or node.id not in df.columns:
+                raise ValueError(f"未知列或非法标识符: {node.id}")
+            return df[node.id]
+        if isinstance(node, ast.UnaryOp):
+            op = _FORMULA_UNARYOPS.get(type(node.op))
+            if op is None:
+                raise ValueError("公式包含不支持的一元运算符")
+            return op(_eval(node.operand))
+        if isinstance(node, ast.BinOp):
+            op = _FORMULA_BINOPS.get(type(node.op))
+            if op is None:
+                raise ValueError("公式包含不支持的二元运算符")
+            left = _eval(node.left)
+            right = _eval(node.right)
+            if isinstance(node.op, ast.Pow):
+                if isinstance(right, (int, float)):
+                    if abs(right) > _MAX_FORMULA_EXPONENT:
+                        raise ValueError(f"幂指数绝对值不能超过 {_MAX_FORMULA_EXPONENT}")
+                elif isinstance(right, pd.Series):
+                    numeric_r = pd.to_numeric(right, errors="coerce")
+                    if numeric_r.abs().max() > _MAX_FORMULA_EXPONENT:
+                        raise ValueError(f"幂指数绝对值不能超过 {_MAX_FORMULA_EXPONENT}")
+            return op(left, right)
+        raise ValueError(f"公式包含不支持的语法节点: {type(node).__name__}")
+
+    return _eval(tree)
+
+
+def compute_formula(df: pd.DataFrame, new_col: str, formula: str) -> TransformResult:
+    """通过公式计算新变量（仅允许列名与基础算术运算）。
+
+    支持示例：
     - "Q1 + Q2 + Q3"
     - "(Q1 + Q2) / 2"
     - "age * 12"
@@ -79,7 +147,7 @@ def compute_formula(df: pd.DataFrame, new_col: str, formula: str) -> TransformRe
     df = df.copy()
 
     try:
-        df[new_col] = df.eval(formula)
+        df[new_col] = _eval_formula_ast(df, formula)
         result.df = df
         result.rows_after = len(df)
         result.new_columns = [new_col]
@@ -251,21 +319,138 @@ def recode_map(
 # 筛选样本（Select Cases）
 # ===========================================================================
 
+_MAX_CONDITION_LEN = 1024
+_MAX_CONDITION_NODES = 128
+_COMPARE_OPS = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+}
+
+
+def _eval_condition_ast(df: pd.DataFrame, condition: str) -> pd.Series:
+    """严格白名单 AST 布尔筛选求值器，杜绝代码注入。"""
+    if not isinstance(condition, str) or not condition.strip():
+        raise ValueError("筛选条件不能为空")
+    if len(condition) > _MAX_CONDITION_LEN:
+        raise ValueError(f"筛选条件长度超过 {_MAX_CONDITION_LEN} 字符上限")
+    tree = ast.parse(condition, mode="eval")
+    if sum(1 for _ in ast.walk(tree)) > _MAX_CONDITION_NODES:
+        raise ValueError("筛选条件过于复杂，超出节点数上限")
+
+    def _to_bool_series(val) -> pd.Series:
+        if isinstance(val, pd.Series):
+            if not pd.api.types.is_bool_dtype(val):
+                raise ValueError("筛选条件必须计算为布尔表达式")
+            return val.fillna(False).astype(bool)
+        if isinstance(val, (bool, np.bool_)):
+            return pd.Series(bool(val), index=df.index, dtype=bool)
+        raise ValueError("筛选条件必须计算为布尔表达式")
+
+    def _eval(node):
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant):
+            val = node.value
+            if val is None or isinstance(val, (bool, str)):
+                return val
+            if isinstance(val, (int, float)) and math.isfinite(val):
+                return val
+            raise ValueError("筛选条件仅支持基本常量")
+        if isinstance(node, ast.Name):
+            if node.id.startswith("_") or node.id not in df.columns:
+                raise ValueError(f"未知列或非法标识符: {node.id}")
+            return df[node.id]
+        if isinstance(node, (ast.List, ast.Tuple)):
+            items = []
+            for elt in node.elts:
+                if not isinstance(elt, ast.Constant):
+                    raise ValueError("in / not in 列表仅支持常量值")
+                items.append(_eval(elt))
+            return items
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, (ast.Not, ast.Invert)):
+                return ~_to_bool_series(_eval(node.operand))
+            op = _FORMULA_UNARYOPS.get(type(node.op))
+            if op is None:
+                raise ValueError("筛选条件包含不支持的一元运算符")
+            return op(_eval(node.operand))
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And):
+                acc = _to_bool_series(_eval(node.values[0]))
+                for sub in node.values[1:]:
+                    acc = acc & _to_bool_series(_eval(sub))
+                return acc
+            if isinstance(node.op, ast.Or):
+                acc = _to_bool_series(_eval(node.values[0]))
+                for sub in node.values[1:]:
+                    acc = acc | _to_bool_series(_eval(sub))
+                return acc
+            raise ValueError("筛选条件包含不支持的布尔运算符")
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.BitAnd):
+                return _to_bool_series(_eval(node.left)) & _to_bool_series(_eval(node.right))
+            if isinstance(node.op, ast.BitOr):
+                return _to_bool_series(_eval(node.left)) | _to_bool_series(_eval(node.right))
+            op = _FORMULA_BINOPS.get(type(node.op))
+            if op is None:
+                raise ValueError("筛选条件包含不支持的二元运算符")
+            left = _eval(node.left)
+            right = _eval(node.right)
+            if isinstance(node.op, ast.Pow):
+                if isinstance(right, (int, float)) and not isinstance(right, bool):
+                    if abs(right) > _MAX_FORMULA_EXPONENT:
+                        raise ValueError(f"幂指数绝对值不能超过 {_MAX_FORMULA_EXPONENT}")
+                elif isinstance(right, pd.Series):
+                    numeric_r = pd.to_numeric(right, errors="coerce")
+                    if numeric_r.abs().max() > _MAX_FORMULA_EXPONENT:
+                        raise ValueError(f"幂指数绝对值不能超过 {_MAX_FORMULA_EXPONENT}")
+            return op(left, right)
+        if isinstance(node, ast.Compare):
+            left = _eval(node.left)
+            acc = None
+            for cmp_op, comparator in zip(node.ops, node.comparators):
+                right = _eval(comparator)
+                if isinstance(cmp_op, (ast.In, ast.NotIn)):
+                    if not isinstance(right, list):
+                        raise ValueError("in / not in 右侧必须为常量列表或元组")
+                    step = left.isin(right) if isinstance(left, pd.Series) else (left in right)
+                    if isinstance(cmp_op, ast.NotIn):
+                        step = ~step if isinstance(step, pd.Series) else (not step)
+                else:
+                    fn = _COMPARE_OPS.get(type(cmp_op))
+                    if fn is None:
+                        raise ValueError("筛选条件包含不支持的比较运算符")
+                    step = fn(left, right)
+                step_mask = _to_bool_series(step)
+                acc = step_mask if acc is None else (acc & step_mask)
+                left = right
+            return acc
+        raise ValueError(f"筛选条件包含不支持的语法节点: {type(node).__name__}")
+
+    return _to_bool_series(_eval(tree))
+
+
 def filter_by_condition(
     df: pd.DataFrame,
     condition: str,
 ) -> TransformResult:
-    """按条件筛选样本。
+    """按条件筛选样本（仅允许列名、基础比较与布尔/算术运算）。
 
-    支持 pandas query 语法：
+    支持示例：
     - "gender == '女'"
     - "age > 18 and age < 65"
+    - "18 < age < 65"
     - "score >= 60"
-    - "group == '实验组'"
+    - "group in ['实验组', '对照组']"
     """
     result = TransformResult(rows_before=len(df))
     try:
-        filtered = df.query(condition)
+        mask = _eval_condition_ast(df, condition)
+        filtered = df.loc[mask]
         result.df = filtered
         result.rows_after = len(filtered)
         result.description = f"筛选条件: {condition}（{result.rows_before} → {result.rows_after} 行）"

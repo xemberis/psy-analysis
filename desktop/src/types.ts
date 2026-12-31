@@ -1,3 +1,4 @@
+export type DesignTask = 'protocol' | 'survey' | 'experiment' | 'receipts'
 export type Page = 'home' | 'literature' | 'design' | 'data' | 'analysis' | 'paper'
 export type Mode = 'manual' | 'confirm' | 'auto'
 export type Cell = number | string | null | boolean
@@ -96,6 +97,7 @@ export interface DeskProps {
   version?: Version
   refresh: () => Promise<void>
   update: (next: Project) => void
-  navigate: (page: Page) => void
+  designTask?: DesignTask
+  navigate: (page: Page, task?: DesignTask) => void
   notify: (message: string, kind?: 'ok' | 'error') => void
 }

@@ -123,3 +123,36 @@ class TestDailyRunnerLoadsMethodWeights:
             assert runner.method_weights.method_multiplier == 3.0
         finally:
             runner.close()
+
+
+def test_wave42_feed_panel_yaml_saves_atomic_and_reject_links(tmp_path, monkeypatch):
+    from src.literature_feed.ui import feed_panel
+
+    dom_path = tmp_path / "cfg" / "domain_weights.yaml"
+    meth_path = tmp_path / "cfg" / "method_weights.yaml"
+    monkeypatch.setattr(feed_panel, "DOMAIN_WEIGHTS_PATH", dom_path)
+
+    feed_panel._save_domain_weights(
+        [{"domain": "IO", "canonical": "工作投入", "synonyms": "work engagement"}],
+        default_weight=1.0,
+        domain_multiplier=1.5,
+    )
+    assert dom_path.exists()
+    assert list(dom_path.parent.glob("*.tmp")) == []
+
+    feed_panel._save_method_weights(
+        [{"canonical": "纵向设计", "synonyms": "longitudinal"}],
+        default_weight=1.0,
+        method_multiplier=1.5,
+        target_path=meth_path,
+    )
+    assert meth_path.exists()
+    assert list(meth_path.parent.glob("*.tmp")) == []
+
+    monkeypatch.setattr(feed_panel, "_is_link", lambda p: p in {dom_path, meth_path})
+    with pytest.raises(ValueError, match="符号链接"):
+        feed_panel._save_domain_weights([], default_weight=1.0, domain_multiplier=1.5)
+    with pytest.raises(ValueError, match="符号链接"):
+        feed_panel._save_method_weights(
+            [], default_weight=1.0, method_multiplier=1.5, target_path=meth_path
+        )

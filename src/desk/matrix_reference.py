@@ -1,7 +1,17 @@
-"""R replay of a Pearson or Spearman matrix from selected, anonymous CSV fields."""
+"""Measurement coercion and R replay for workdesk Pearson and Spearman matrices."""
 
 from src.output.correlation_reference import CORRELATION_R
 from src.output.numeric_reference import DECIMAL_SCORE_R
+
+
+def correlation_measurement(column, *, errors):
+    """Preserve logical observations that a CSV import could only store as object."""
+    import pandas as pd
+
+    if column.dtype.kind == "O" and pd.api.types.infer_dtype(column, skipna=True) == "boolean":
+        return column.astype("boolean")
+    return pd.to_numeric(column, errors=errors)
+
 
 MATRIX_R = r'''desk_pairs <- function(raw,cols,kind,level=.95,policy="listwise",bounds=list()) {
   stopifnot(length(cols)>=2L,!anyDuplicated(cols),!anyDuplicated(names(raw)),
@@ -11,10 +21,11 @@ MATRIX_R = r'''desk_pairs <- function(raw,cols,kind,level=.95,policy="listwise",
   imputed <- excluded <- setNames(integer(length(cols)),cols)
   for(k in cols) {
     v <- d[[k]]
-    x <- decimal_score(v)
+    logical_column <- any(!is.na(v)) && all(is.na(v) | v %in% c("True","False"))
+    x <- if(logical_column) as.numeric(v=="True") else decimal_score(v)
     stopifnot(all(is.na(v) | !is.na(x)))
     x[!is.finite(x)] <- NA_real_
-    if(policy=="mean_imputation") {
+    if(policy=="mean_imputation" && !logical_column) {
       if(!is.null(bounds[[k]])) {
         b <- bounds[[k]]
         stopifnot(length(b)==2L,all(is.finite(b)),b[1]<b[2])
@@ -59,6 +70,7 @@ def reference_matrix(plan, lines, number, literal):
         "# p_used 与 mark 按所有可计算的不重复配对做 Holm 校正。",
         "# lower 和 upper 为逐对 Fisher z 近似区间，未做多重校正。",
         "# Spearman 先取配对有效记录，再取平均秩，采用渐近双侧检验。",
+        "# 下载中保留的 True/False 按 1/0 参与相关计算。逻辑列不作均值插补。",
         "# 均值插补可能低估标准误。题项范围仅在均值插补时用于拦截越界值。",
         DECIMAL_SCORE_R,
         CORRELATION_R,

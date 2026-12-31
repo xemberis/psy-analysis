@@ -10,6 +10,29 @@ import pandas as pd
 from src.data.tabular import DataImportError, _text_stream, rewind
 
 
+SUBJECT_COLUMN_ALIASES = ("subject", "subject_id", "PROLIFIC_PID", "worker_id", "participant")
+PARTICIPANT_COLUMNS = frozenset({"participant_id", *SUBJECT_COLUMN_ALIASES})
+NESTED_PARTICIPANT_COLUMNS = frozenset(f"data_{name}" for name in PARTICIPANT_COLUMNS)
+
+
+def _identifier_values(values, as_text):
+    types = {type(value) for value in values if value is not None}
+    if as_text and types not in ({float}, {bool}):
+        return pd.array(values, dtype="string")
+    if types == {int}:
+        # 先构造对象数组，避免 pandas 把整数和缺失混合推断为浮点。
+        exact = pd.array(values, dtype=object)
+        for dtype in ("Int64", "UInt64"):
+            try:
+                return pd.array(exact, dtype=dtype)
+            except OverflowError:
+                continue
+        return exact
+    if int in types and float in types:
+        return pd.array(values, dtype=object)
+    return values
+
+
 class RecordColumns:
     """按字段累计值，只在下次遇到同一字段或结束时补齐缺行。"""
 
@@ -27,10 +50,17 @@ class RecordColumns:
             col.append(value)
         self.count += 1
 
-    def frame(self, index=None):
+    def frame(self, index=None, *, identifier_columns=(), text_identifiers=False):
         for col in self.columns.values():
             col.extend(repeat(None, self.count - len(col)))
-        return pd.DataFrame(self.columns, index=range(self.count) if index is None else index)
+        columns = self.columns
+        if identifier_columns:
+            columns = {
+                name: _identifier_values(values, text_identifiers)
+                if name.strip() in identifier_columns else values
+                for name, values in columns.items()
+            }
+        return pd.DataFrame(columns, index=range(self.count) if index is None else index)
 
 
 def _unique_object(pairs):
@@ -62,7 +92,7 @@ def _lines(stream):
         raise DataImportError(f"jsPsych 文件在第 {offset + exc.start + 1} 字节附近解码失败，请检查导出编码。") from exc
 
 
-def _parse(stream):
+def _parse(stream, *, text_identifiers):
     lines = _lines(stream)
     first = next(((n, line) for n, line in lines if line.strip()), None)
     if first is None:
@@ -116,17 +146,18 @@ def _parse(stream):
         )
     if not data.count:
         raise DataImportError("未能从 jsPsych JSON 文件解析到任何试次数据。" + "".join(warnings))
-    return data.frame(), {
+    frame = data.frame(identifier_columns=PARTICIPANT_COLUMNS, text_identifiers=text_identifiers)
+    return frame, {
         "format": fmt, "n_trials": data.count, "skipped_rows": skipped,
         "skipped_row_examples": examples, "skipped_reasons": problems, "warnings": warnings,
     }
 
 
-def read_trial_frame(source, *, encoding="utf-8"):
+def read_trial_frame(source, *, encoding="utf-8", text_identifiers=False):
     if isinstance(source, (bytes, bytearray)):
         source = BytesIO(source)
     try:
         with _text_stream(source, encoding) as text:
-            return _parse(text)
+            return _parse(text, text_identifiers=text_identifiers)
     finally:
         rewind(source)

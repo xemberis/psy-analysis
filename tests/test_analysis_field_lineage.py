@@ -234,3 +234,47 @@ def test_archive_trace_reaches_row_through_params_json(tmp_path):
     assert probe.reached_raw_record is True, probe.detail
     assert probe.raw_row == {"组别": "对照", "焦虑得分": "2"}
     assert "t.csv" in probe.detail
+
+
+def test_wave47_field_lineage_guards_negative_row_traversal_symlinks_and_oversize(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    secret = tmp_path / "secret.csv"
+    secret.write_text("col\nsecret\n", encoding="utf-8")
+    csv_path = proj / "data.csv"
+    csv_path.write_text("a,b\n1,2\n3,4\n5,6\n", encoding="utf-8")
+
+    # 1. Valid O(1)-streamed lookup preserves exact detail and row
+    ok = fl.trace_project_dir(proj, "alpha", row=1)
+    assert ok.reached_raw_record is True
+    assert ok.raw_row == {"a": "3", "b": "4"}
+    assert "表头 2 列 × 3 行" in ok.detail
+
+    # 2. Negative / bool row rejected in both trace_project_dir and trace_archive_dir
+    for bad_row in (-1, True):
+        p1 = fl.trace_project_dir(proj, "alpha", row=bad_row)
+        assert p1.reached_raw_record is False and "行号" in p1.detail
+
+    # 3. Path traversal & absolute path rejected
+    for bad_file in ("../secret.csv", str(secret)):
+        p_trav = fl.trace_project_dir(proj, "alpha", data_file=bad_file, row=0)
+        assert p_trav.reached_raw_record is False and "不合法" in p_trav.detail
+
+    # 4. Symlinked project data file rejected
+    monkeypatch.setattr(fl, "_is_link", lambda p: Path(p) == csv_path)
+    p_link = fl.trace_project_dir(proj, "alpha", row=0)
+    assert p_link.reached_raw_record is False and "符号链接" in p_link.detail
+
+    # 5. Oversized params.json rejected in trace_archive_dir
+    monkeypatch.setattr(fl, "_is_link", lambda p: False)
+    arch = tmp_path / "arch"
+    arch.mkdir()
+    (arch / "params.json").write_text('{"file_name": "big.csv", "n_rows": 1}', encoding="utf-8")
+    (arch / "data.csv").write_text("a\n1\n", encoding="utf-8")
+    monkeypatch.setattr(fl, "_MAX_LINEAGE_JSON_BYTES", 8)
+    p_big = fl.trace_archive_dir(arch, "alpha", row=0)
+    assert p_big.reached_raw_record is False and "大小上限" in p_big.detail

@@ -3,6 +3,7 @@
 import codecs
 import csv
 import re
+import zipfile
 from contextlib import contextmanager
 from io import StringIO, TextIOBase, TextIOWrapper
 from itertools import islice
@@ -213,7 +214,39 @@ def read_csv(source, usecols=None, nrows=None, *, preferred_encoding=None, text_
     raise DataImportError("CSV 编码不符合文件标记，请将文件另存为 UTF-8 后重试。")
 
 
+_MAX_XLSX_ENTRIES = 1000
+_MAX_XLSX_UNCOMPRESSED = 200 * 1024 * 1024
+
+
+def _check_ooxml_zip(source, *, label: str = "Excel"):
+    """拦截超大解压体积、过多条目或加密的 OOXML（.xlsx/.docx）压缩包，防止内存耗尽。"""
+    head = _prefix(source, limit=4)
+    if not isinstance(head, (bytes, bytearray)) or not head.startswith(b"PK"):
+        return
+    rewind(source)
+    try:
+        with zipfile.ZipFile(source) as zf:
+            infos = zf.infolist()
+            if len(infos) > _MAX_XLSX_ENTRIES:
+                raise DataImportError(f"{label} 压缩包内文件数过多，请检查文件是否异常。")
+            total_size = 0
+            for info in infos:
+                if info.flag_bits & 0x1:
+                    raise DataImportError(f"暂不支持加密的 {label} 文件，请先取消密码保护后再导入。")
+                total_size += info.file_size
+                if total_size > _MAX_XLSX_UNCOMPRESSED:
+                    raise DataImportError(f"{label} 解压后体积超过 200 MB 上限，请拆分后导入。")
+    except zipfile.BadZipFile as exc:
+        raise DataImportError(f"{label} 文件结构损坏，无法读取，请重新另存后再试。") from exc
+    finally:
+        rewind(source)
+
+
+_check_xlsx_zip = _check_ooxml_zip
+
+
 def excel_sheets(source):
+    _check_xlsx_zip(source)
     rewind(source)
     try:
         with pd.ExcelFile(source) as book:
@@ -230,6 +263,7 @@ def _excel_text(value):
 
 
 def read_excel(source, sheet_name=None, usecols=None, nrows=None, *, text_columns=None):
+    _check_xlsx_zip(source)
     rewind(source)
     try:
         with pd.ExcelFile(source) as book:

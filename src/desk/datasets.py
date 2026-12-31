@@ -9,10 +9,11 @@ from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, File, Form, Query, Request, UploadFile
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .service import find, selection
+from .service import contains_synthetic, find, selection
 from .store import ConflictError
+from .table_download import safe_filename
 
 router = APIRouter()
 STUDY = "/projects/{pid}/studies/{sid}"
@@ -46,6 +47,16 @@ class TransformEdit(BaseModel):
     dataset_id: str = Field(min_length=1, max_length=96)
     version_id: str = Field(min_length=1, max_length=96)
     rules: dict[str, Any]
+
+    @field_validator("rules")
+    @classmethod
+    def record_missing_answer_policy(cls, rules):
+        questionnaire = rules.get("questionnaire")
+        if not isinstance(questionnaire, dict) or questionnaire.get("max_missing") is None:
+            return rules
+        # Store the policy in the rule itself so historical versions and recipes
+        # without it still replay as originally reviewed.
+        return {**rules, "questionnaire": {"blank_answers_as_missing": True, **questionnaire}}
 
 
 class MappingEdit(BaseModel):
@@ -123,6 +134,8 @@ def _json_object(value: str) -> dict:
     }
     if extra:
         raise ValueError("导入设置含不支持的字段。")
+    if "jspsych_standard" in options and not isinstance(options["jspsych_standard"], bool):
+        raise ValueError("请确认是否使用标准 jsPsych 格式。")
     for key in ("columns", "text_columns", "expected_columns"):
         if key in options and options[key] is not None:
             values = options[key]
@@ -130,8 +143,9 @@ def _json_object(value: str) -> dict:
                 not isinstance(c, str) for c in values
             ):
                 raise ValueError("导入列应为列名列表。")
-    if options.get("sheet_name") is not None and not isinstance(
-        options["sheet_name"], (str, int)
+    sheet_name = options.get("sheet_name")
+    if sheet_name is not None and (
+        isinstance(sheet_name, bool) or not isinstance(sheet_name, (str, int))
     ):
         raise ValueError("请选择一个工作表。")
     if "rename" in options and not isinstance(options["rename"], dict):
@@ -146,7 +160,7 @@ def _read(file: UploadFile, options: str):
     payload = file.file.read(MAX_UPLOAD + 1)
     if not payload or len(payload) > MAX_UPLOAD:
         raise ValueError("文件为空或超过 50 MB，请检查文件。")
-    filename = PurePosixPath((file.filename or "data.csv").replace("\\", "/")).name
+    filename = safe_filename(file.filename or "data.csv", "data.csv")
     from . import tables
 
     frame, meta = tables.parse_upload(payload, filename, settings)
@@ -157,6 +171,8 @@ def _persisted_meta(meta: dict) -> dict:
     # Parser previews and malformed-row examples belong only in the response.
     # They must never be copied into a project's metadata or audit summary.
     result = {key: value for key, value in meta.items() if key in _META_KEYS}
+    if quality := meta.get("rt_quality"):
+        result["rt_quality"] = {k: quality[k] for k in ("missing", "invalid")}
     json.dumps(result, ensure_ascii=False, allow_nan=False)
     return result
 
@@ -283,10 +299,13 @@ def saved_exclusions(pid: str, sid: str, did: str, vid: str, request: Request):
         raise ValueError("这份数据没有可复核的来源版本和处理规则。")
     parent = find(dataset["versions"], version["parent_id"])
     exclusions = []
+    saved_summary = version["summary"]
+    # Reproduce the missing-answer policy used when this version was saved.
     result, summary = tables.transform(
-        svc.store.frame(pid, parent["asset"]), version["rules"], exclusions=exclusions
+        svc.store.frame(pid, parent["asset"]), version["rules"], exclusions=exclusions,
+        scoring_missing_as_empty=saved_summary.get("scoring_missing_as_empty") is True,
     )
-    if summary["steps"] != version["summary"].get("steps") or not result.equals(
+    if summary["steps"] != saved_summary.get("steps") or not result.equals(
         svc.store.frame(pid, version["asset"])
     ):
         raise ValueError(
@@ -302,7 +321,7 @@ def _exclusion_file(exclusions):
         from heapq import merge
         from itertools import repeat
 
-        yield ("当前版本数据行号", "首次排除原因")
+        yield ("处理前输入版本数据行号", "首次排除原因")
         yield from merge(
             *(zip(indices, repeat(label)) for label, indices in exclusions)
         )
@@ -358,12 +377,18 @@ def version(
     limit: int = Query(50, ge=1, le=200),
 ):
     svc = request.app.state.service
-    _, _, selected = selection(svc.get(pid), sid, did, vid)
+    study, _, selected = selection(svc.get(pid), sid, did, vid)
     from . import tables
 
-    return tables.preview(
-        svc.store.frame(pid, selected["asset"]), offset=offset, limit=limit
-    )
+    frame = svc.store.frame(pid, selected["asset"])
+    result = tables.preview(frame, offset=offset, limit=limit)
+    summary = selected.get("summary") or {}
+    if summary.get("design_contract"):
+        from .experiment.recommendations import usable_analyses
+
+        design = next((d for d in study.get("designs", []) if d["id"] == summary.get("design_id")), {})
+        result["recommended_analyses"] = usable_analyses(frame, summary["design_contract"], design)
+    return result
 
 
 class MergeEdit(BaseModel):
@@ -398,42 +423,75 @@ def _compute_merge(svc, project, pid: str, sid: str, body: MergeEdit):
 
     left_keys = left_df[body.left_key].astype("string").str.strip()
     right_keys = right_df[body.right_key].astype("string").str.strip()
-    left_df["_merge_key_"] = left_keys
-    right_df["_merge_key_"] = right_keys
-    left_df = left_df.loc[left_df["_merge_key_"].notna() & left_df["_merge_key_"].ne("")].copy()
-    right_df = right_df.loc[right_df["_merge_key_"].notna() & right_df["_merge_key_"].ne("")].copy()
+    join_key = "_merge_key_"
+    while join_key in left_df.columns or join_key in right_df.columns:
+        join_key += "_"
+    # pandas would match nulls to nulls. Give each unkeyed row its own internal
+    # key, in a different namespace from every real (possibly user-made) ID.
+    def prepare(frame, keys, side):
+        missing = keys.isna() | keys.eq("")
+        positions = missing.to_numpy().nonzero()[0] + 1
+        internal = "v:" + keys
+        internal.loc[missing] = [f"{side}:{n}" for n in positions]
+        frame[join_key] = internal
+        return positions.tolist()
 
-    left_dups = int(left_df["_merge_key_"].duplicated(keep=False).sum())
-    right_dups = int(right_df["_merge_key_"].duplicated(keep=False).sum())
+    left_missing = prepare(left_df, left_keys, "l")
+    right_missing = prepare(right_df, right_keys, "r")
+
+    left_dups = int(left_df[join_key].duplicated(keep=False).sum())
+    right_dups = int(right_df[join_key].duplicated(keep=False).sum())
     if (left_dups or right_dups) and body.duplicate_policy == "error":
         raise ValueError(
             f"检测到重复编号（左表 {left_dups} 行，右表 {right_dups} 行）。请先汇总为每人一行，或选择保留首条/末条记录。"
         )
     if body.duplicate_policy in {"first", "last"}:
-        left_df = left_df.drop_duplicates(subset=["_merge_key_"], keep=body.duplicate_policy)
-        right_df = right_df.drop_duplicates(subset=["_merge_key_"], keep=body.duplicate_policy)
+        left_df = left_df.drop_duplicates(subset=[join_key], keep=body.duplicate_policy)
+        right_df = right_df.drop_duplicates(subset=[join_key], keep=body.duplicate_policy)
 
-    left_set = set(left_df["_merge_key_"])
-    right_set = set(right_df["_merge_key_"])
+    left_set = set(left_df[join_key])
+    right_set = set(right_df[join_key])
     matched_n = len(left_set & right_set)
-    left_only_n = len(left_set - right_set)
-    right_only_n = len(right_set - left_set)
+    left_only_n = len(left_set - right_set) - len(left_missing)
+    right_only_n = len(right_set - left_set) - len(right_missing)
 
     right_clean = right_df.drop(columns=[body.right_key]) if body.right_key == body.left_key else right_df
     merged = pd.merge(
         left_df,
         right_clean,
-        on="_merge_key_",
+        on=join_key,
         how=body.how,
         suffixes=("", "_右表"),
-    ).drop(columns=["_merge_key_"])
+        validate="one_to_one",
+    )
+    if body.left_key == body.right_key:
+        # The original right key was dropped to avoid a duplicate column.
+        # Use the canonical join key, including rows present only on the right.
+        merged[body.left_key] = merged[join_key].where(merged[join_key].str.startswith("v:")).str[2:]
+    merged = merged.drop(columns=[join_key])
     if merged.empty:
-        raise ValueError("按当前编号合并后没有匹配到任何记录，请核对编号格式或改用左连接/全外连接。")
+        raise ValueError(
+            f"按当前编号合并后没有匹配到任何记录。左表 {len(left_keys)} 行（空编号 {len(left_missing)} 行），"
+            f"右表 {len(right_keys)} 行（空编号 {len(right_missing)} 行），请核对编号格式或改用左连接/全外连接。"
+        )
 
     stats = {
         "left_dataset": left_ds["name"],
         "right_dataset": right_ds["name"],
+        "parents": [
+            {"dataset_id": ds["id"], "version_id": ver["id"], "synthetic": contains_synthetic(ds, ver)}
+            for ds, ver in ((left_ds, left_ver), (right_ds, right_ver))
+        ],
+        "synthetic": contains_synthetic(left_ds, left_ver) or contains_synthetic(right_ds, right_ver),
         "matched_n": matched_n,
+        "left_rows": len(left_keys),
+        "right_rows": len(right_keys),
+        "left_missing_n": len(left_missing),
+        "right_missing_n": len(right_missing),
+        "left_missing_rows": left_missing[:30],
+        "right_missing_rows": right_missing[:30],
+        "left_excluded": len(left_keys) - (matched_n if body.how == "inner" else len(left_df)),
+        "right_excluded": len(right_keys) - (len(right_df) if body.how == "outer" else matched_n),
         "left_only_n": left_only_n,
         "right_only_n": right_only_n,
         "left_duplicates": left_dups,
@@ -462,6 +520,13 @@ def merge_datasets(pid: str, sid: str, request: Request, body: MergeEdit):
     label = body.name.strip() or f"{left_ds['name']} + {right_ds['name']} · 联合表"
     meta = {
         "source_type": "dataset_merge",
+        "parents": stats["parents"],
+        "synthetic": stats["synthetic"],
+        "how": body.how,
+        "left_key": body.left_key,
+        "right_key": body.right_key,
+        "duplicate_policy": body.duplicate_policy,
+        "merge_counts": {k: v for k, v in stats.items() if type(v) is int},
         "row_count": len(merged),
         "col_count": len(merged.columns),
         "source_columns": list(merged.columns),

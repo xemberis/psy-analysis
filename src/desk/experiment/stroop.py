@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from datetime import datetime, timezone
 
 CANVAS_HEX = {"dark": "#1f2428", "light": "#ffffff"}
@@ -82,6 +83,27 @@ def _sample_balanced_pairs(pool: list[tuple[dict, dict]], count: int, rng) -> li
     return picked
 
 
+def _finish_no_repeat(pairs, congruent_pool, incongruent_pool, rng):
+    # A swap can get stuck, particularly for three colors. Try a fresh ordering
+    # before replacing only conflicting pairs, preserving each trial's condition.
+    for _ in range(6):
+        if not any(_conflicts(a, b) for a, b in zip(pairs, pairs[1:])):
+            return pairs
+        pairs = _repair_no_repeat(_shuffle(pairs, rng))
+    counts = Counter((w["id"], c["id"]) for w, c in pairs)
+    for i in range(1, len(pairs)):
+        if not _conflicts(pairs[i - 1], pairs[i]):
+            continue
+        w, c = pairs[i]
+        counts[w["id"], c["id"]] -= 1
+        pool = congruent_pool if w["id"] == c["id"] else incongruent_pool
+        candidates = [pair for pair in pool if not _conflicts(pairs[i - 1], pair)]
+        w, c = min(_shuffle(candidates, rng), key=lambda p: counts[p[0]["id"], p[1]["id"]])
+        counts[w["id"], c["id"]] += 1
+        pairs[i] = (w, c)
+    return pairs
+
+
 def _build_block(
     design: dict,
     count: int,
@@ -95,6 +117,8 @@ def _build_block(
     incongruent_pool = [(w, ink) for w in colors for ink in colors if w["id"] != ink["id"]]
     n_cong = int(math.floor(count * design["congruent_ratio"] + 0.5))
     n_cong = max(0, min(count, n_cong))
+    if design.get("spec_version", 1) >= 2 and count >= 2:
+        n_cong = max(1, min(count - 1, n_cong))
     n_incong = count - n_cong
 
     pairs = _sample_balanced_pairs(congruent_pool, n_cong, rng) + _sample_balanced_pairs(
@@ -103,6 +127,8 @@ def _build_block(
     pairs = _shuffle(pairs, rng)
     if design.get("no_immediate_repeat", True) and len(colors) >= 3:
         pairs = _repair_no_repeat(pairs)
+        if design.get("spec_version", 1) >= 2:
+            pairs = _finish_no_repeat(pairs, congruent_pool, incongruent_pool, rng)
 
     iti_min, iti_max = design["iti_min_ms"], design["iti_max_ms"]
     span = iti_max - iti_min + 1
@@ -199,7 +225,7 @@ def check_stroop_design(design: dict, seed: int = 2026) -> dict:
     n_incong_combos = n_colors * (n_colors - 1)
     if abs(design["congruent_ratio"] - 0.5) < 0.05 and n_colors >= 3:
         warnings.append(
-            f"{n_colors} 色 Stroop 天然有 {n_cong_combos} 种一致组合与 {n_incong_combos} 种不一致组合；按 {design['congruent_ratio']:.0%} 一致比例生成时，系统会均衡重复采样一致组合并保持各区组数量精确平衡。"
+            f"{n_colors} 色 Stroop 天然有 {n_cong_combos} 种一致组合与 {n_incong_combos} 种不一致组合；按 {design['congruent_ratio']:.0%} 一致比例生成时，按区组取整分配试次，重复采样一致组合。"
         )
     if design.get("no_immediate_repeat") and n_colors < 3:
         warnings.append("仅 2 种颜色时无法保证相邻试次字义与墨水色均不重复。")
@@ -238,6 +264,7 @@ def check_stroop_design(design: dict, seed: int = 2026) -> dict:
         "practice_trials": len(practice),
         "formal_trials": len(formal),
         "blocks": block_summary,
+        "condition_counts": dict(Counter(t["condition"] for t in formal)),
         "estimated_minutes": estimated_minutes,
         "contrast": contrast_items,
         "warnings": warnings,

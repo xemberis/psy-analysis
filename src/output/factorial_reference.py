@@ -4,6 +4,9 @@ from inspect import getsource
 
 from src.analysis.eta_interval import eta_limits
 from src.analysis.factorial_math import factorial_test
+from src.analysis.group_sample import welch_pair
+
+from .t_reference import WELCH_PAIR_R
 
 FACTORIAL_PREP = r'''import numpy as np
 import pandas as pd
@@ -41,9 +44,11 @@ def two_factor(data, measure, a, b, level=.95, policy="listwise", bounds=None, s
         raise ValueError("各组样本量与原分析不符，请核对分组与缺失标记")
     return pd.DataFrame(main), pd.DataFrame(pairs)
 '''
-FACTORIAL_PYTHON = "\n\n".join((getsource(eta_limits), getsource(factorial_test), FACTORIAL_PREP))
+FACTORIAL_PYTHON = "\n\n".join((
+    getsource(eta_limits), getsource(welch_pair), getsource(factorial_test), FACTORIAL_PREP,
+))
 
-FACTORIAL_R = r'''# Independent inversion via a Poisson mixture of central beta CDFs.
+FACTORIAL_R = WELCH_PAIR_R + r'''# Independent inversion via a Poisson mixture of central beta CDFs.
 eta_limits <- function(f,v1,v2,level,nobs) {
   if(f<=0) return(c(NA_real_,NA_real_))
   u <- 1/(1+v2/(f*v1))
@@ -105,7 +110,8 @@ two_factor <- function(data,measure,a,b,level=.95,policy="listwise",bounds=NULL,
   n <- length(y)
   stopifnot(nlevels(A)>=2,nlevels(B)>=2,nlevels(A)*nlevels(B)<n,all(table(A,B)>0))
   if(!is.null(sizes)) stopifnot(identical(as.integer(sort(as.vector(table(A,B)))),as.integer(sizes)))
-  y <- y-y[1]
+  observed <- y
+  y <- observed-observed[1]
   stopifnot(any(vapply(split(y,list(A,B)),function(z) diff(range(z))>0,logical(1))))
   X <- model.matrix(~ A*B,contrasts.arg=list(A=contr.sum,B=contr.sum))
   full <- lm.fit(X,y)
@@ -129,12 +135,12 @@ two_factor <- function(data,measure,a,b,level=.95,policy="listwise",bounds=NULL,
   if(result$p[3]<.05) for(z in levels(B)) {
     family <- data.frame()
     for(pair in combn(levels(A),2,simplify=FALSE)) {
-      u <- y[A==pair[1] & B==z]
-      v <- y[A==pair[2] & B==z]
-      if(min(length(u),length(v))<2 || (var(u)==0 && var(v)==0)) next
-      tt <- t.test(u,v,var.equal=FALSE)
+      u <- observed[A==pair[1] & B==z]
+      v <- observed[A==pair[2] & B==z]
+      tt <- welch_pair(u,v)
+      if(is.null(tt)) next
       family <- rbind(family,data.frame(fixed=z,first=pair[1],second=pair[2],
-                      diff=mean(u)-mean(v),t=unname(tt$statistic),df=unname(tt$parameter),p=tt$p.value))
+                      diff=tt$diff,t=tt$t,df=tt$df,p=tt$p))
     }
     if(nrow(family)) {
       family$holm <- p.adjust(family$p,"holm")

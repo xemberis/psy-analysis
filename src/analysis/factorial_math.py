@@ -1,3 +1,6 @@
+from .group_sample import welch_pair
+
+
 def factorial_test(y, a, b, level, limits):
     """Type III tests on a complete two-way layout with fixed factors.
 
@@ -78,17 +81,10 @@ def factorial_test(y, a, b, level, limits):
         for j in bb:
             family = []
             for i, k in combinations(aa, 2):
-                left, right = cells[i, j]-origin, cells[k, j]-origin
-                if min(len(left), len(right)) < 2:
+                contrast = welch_pair(cells[i, j], cells[k, j])
+                if contrast is None:
                     continue
-                u = left.var(ddof=1)/len(left)
-                v = right.var(ddof=1)/len(right)
-                if u+v <= 0 or (np.ptp(left) == np.ptp(right) == 0):
-                    continue
-                diff = left.mean()-right.mean()
-                t = diff/np.sqrt(u+v)
-                df_t = (u+v)**2/(u*u/(len(left)-1)+v*v/(len(right)-1))
-                p = float(2*stats.t.sf(abs(t), df_t))
+                diff, t, df_t, p, _, _ = contrast
                 family.append(dict(fixed=j, first=i, second=k, diff=float(diff),
                                    t=float(t), df=float(df_t), p=p))
             previous = 0.

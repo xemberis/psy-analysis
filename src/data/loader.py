@@ -4,7 +4,14 @@ import os
 import pandas as pd
 from typing import Tuple
 
-from src.data.tabular import DataImportError, check_header, excel_sheets, read_csv, read_excel
+from src.data.tabular import (
+    DataImportError,
+    _check_ooxml_zip,
+    check_header,
+    excel_sheets,
+    read_csv,
+    read_excel,
+)
 
 MAX_FILE_SIZE_MB = 50
 
@@ -232,6 +239,7 @@ def load_word_table(file_obj, table_index: int = 0) -> Tuple[pd.DataFrame, dict]
     except ImportError as exc:
         raise DataImportError("缺少 python-docx 依赖，无法解析 Word 文件。") from exc
 
+    _check_ooxml_zip(file_obj, label="Word")
     doc = Document(file_obj)
     tables = doc.tables
     if not tables:

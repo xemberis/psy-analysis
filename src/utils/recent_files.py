@@ -11,7 +11,9 @@ import io
 import json
 import hashlib
 import logging
+import os
 import re
+import stat
 from threading import RLock
 from pathlib import Path
 from datetime import datetime
@@ -20,6 +22,7 @@ from typing import Optional
 import pandas as pd
 from src.utils.app_paths import RECENT_DATASETS_DIR
 from src.utils.atomic_files import atomic_write_bytes as _atomic_write
+from src.utils.cache_manager import _is_link
 from src.utils.workspace_frame import pack_frame_bytes, unpack_frame_bytes
 
 logger = logging.getLogger(__name__)
@@ -28,7 +31,22 @@ _DATA_DIR = RECENT_DATASETS_DIR
 _INDEX_FILE = _DATA_DIR / "index.json"
 _MAX_ENTRIES = 5
 _MAX_SNAPSHOT_MB = 10
+_MAX_INDEX_BYTES = 5 * 1024 * 1024
+_MAX_SNAPSHOT_BYTES = 100 * 1024 * 1024
 _LOCK = RLock()
+
+
+def _read_bounded_regular(path: Path, limit: int) -> bytes:
+    """读取常规本地文件并限制体积，拒绝符号链接、目录联接和非普通文件。"""
+    if _is_link(path.parent) or _is_link(path):
+        raise ValueError("最近数据路径不可为符号链接或目录联接")
+    with open(path, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError("最近数据文件必须为常规文件")
+        raw = f.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("最近数据文件超过大小上限")
+    return raw
 
 
 def _dataset_id(name: str, df: pd.DataFrame) -> str:
@@ -53,18 +71,20 @@ def _snapshot_path(entry: dict) -> Path:
     filename = entry.get("snapshot_file")
     if filename not in (f"{stem}.csv", f"{stem}.parquet"):
         raise ValueError("数据集文件名与索引不一致")
+    if _is_link(_DATA_DIR):
+        raise ValueError("最近数据目录不可为符号链接或目录联接")
     path = _DATA_DIR / filename
-    if path.is_symlink():
-        raise ValueError("数据集文件不可为符号链接")
+    if _is_link(path):
+        raise ValueError("数据集文件不可为符号链接或目录联接")
     return path
 
 
 def _read_index() -> list[dict]:
     """索引存在但不可用时拒绝覆盖。读取方可降级为空列表，写入方应保留原文件。"""
-    if _INDEX_FILE.is_symlink():
-        raise ValueError("最近数据索引不可为符号链接")
+    if _is_link(_DATA_DIR) or _is_link(_INDEX_FILE):
+        raise ValueError("最近数据索引不可为符号链接或目录联接")
     try:
-        data = json.loads(_INDEX_FILE.read_text(encoding="utf-8"))
+        data = json.loads(_read_bounded_regular(_INDEX_FILE, _MAX_INDEX_BYTES).decode("utf-8"))
     except FileNotFoundError:
         return []
     if not isinstance(data, list) or len(data) > _MAX_ENTRIES:
@@ -94,6 +114,8 @@ def load_index() -> list[dict]:
 
 
 def _save_index(entries: list[dict]):
+    if _is_link(_DATA_DIR) or _is_link(_INDEX_FILE):
+        raise ValueError("最近数据索引不可为符号链接或目录联接")
     _atomic_write(_INDEX_FILE, json.dumps(entries, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
@@ -164,7 +186,7 @@ def restore_dataset(dataset_id: str) -> Optional[pd.DataFrame]:
             if entry is None:
                 return None
             path = _snapshot_path(entry)
-            data = path.read_bytes()
+            data = _read_bounded_regular(path, _MAX_SNAPSHOT_BYTES)
         digest = entry.get("sha256")
         if digest and hashlib.sha256(data).hexdigest() != digest:
             return None

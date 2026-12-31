@@ -382,3 +382,74 @@ class TestExcelLoaderPandas3Regression:
         df, meta = load_data(f)
         assert len(df) == 500
         assert meta["row_count"] == 500
+
+    def test_xlsx_zip_bomb_rejected(self, monkeypatch):
+        import zipfile
+        from src.data import tabular
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("xl/worksheets/sheet1.xml", b"0" * 10_000)
+        monkeypatch.setattr(tabular, "_MAX_XLSX_UNCOMPRESSED", 4096)
+
+        with pytest.raises(tabular.DataImportError, match="200 MB"):
+            tabular.read_excel(io.BytesIO(buf.getvalue()))
+        with pytest.raises(tabular.DataImportError, match="200 MB"):
+            tabular.excel_sheets(io.BytesIO(buf.getvalue()))
+
+    def test_xlsx_too_many_entries_rejected(self, monkeypatch):
+        import zipfile
+        from src.data import tabular
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for i in range(6):
+                zf.writestr(f"xl/entry_{i}.xml", b"x")
+        monkeypatch.setattr(tabular, "_MAX_XLSX_ENTRIES", 5)
+
+        with pytest.raises(tabular.DataImportError, match="文件数过多"):
+            tabular.read_excel(io.BytesIO(buf.getvalue()))
+
+    def test_xlsx_encrypted_entry_rejected(self, monkeypatch):
+        import zipfile
+        from src.data import tabular
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("xl/workbook.xml", b"<workbook/>")
+        orig_infolist = zipfile.ZipFile.infolist
+
+        def flagged_infolist(self):
+            infos = orig_infolist(self)
+            infos[0].flag_bits |= 0x1
+            return infos
+
+        monkeypatch.setattr(zipfile.ZipFile, "infolist", flagged_infolist)
+        with pytest.raises(tabular.DataImportError, match="加密"):
+            tabular.read_excel(io.BytesIO(buf.getvalue()))
+
+    def test_docx_zip_bomb_and_encrypted_rejected(self, monkeypatch):
+        import zipfile
+        from src.data import loader, tabular
+
+        bomb = io.BytesIO()
+        with zipfile.ZipFile(bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("word/document.xml", b"0" * 10_000)
+        monkeypatch.setattr(tabular, "_MAX_XLSX_UNCOMPRESSED", 4096)
+        with pytest.raises(tabular.DataImportError, match="200 MB"):
+            loader.load_word_table(io.BytesIO(bomb.getvalue()))
+
+        monkeypatch.setattr(tabular, "_MAX_XLSX_UNCOMPRESSED", 200 * 1024 * 1024)
+        enc = io.BytesIO()
+        with zipfile.ZipFile(enc, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("word/document.xml", b"<w:document/>")
+        orig_infolist = zipfile.ZipFile.infolist
+
+        def flagged_infolist(self):
+            infos = orig_infolist(self)
+            infos[0].flag_bits |= 0x1
+            return infos
+
+        monkeypatch.setattr(zipfile.ZipFile, "infolist", flagged_infolist)
+        with pytest.raises(tabular.DataImportError, match="加密"):
+            loader.load_word_table(io.BytesIO(enc.getvalue()))

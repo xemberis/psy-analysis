@@ -6,6 +6,18 @@ import hashlib
 import json
 
 
+def external_batch(dataset, version):
+    """Follow same-source steps, including imports made before the parent link was split."""
+    versions = {v["id"]: v for v in dataset["versions"]}
+    seen = set()
+    while version and version["id"] not in seen:
+        seen.add(version["id"])
+        if (version.get("summary") or {}).get("kind") == "import":
+            return True
+        version = versions.get(version.get("parent_id"))
+    return False
+
+
 def lineage(dataset, version):
     versions = {v["id"]: v for v in dataset["versions"]}
     cursor = version

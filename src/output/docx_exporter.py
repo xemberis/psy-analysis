@@ -14,9 +14,14 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import re
+import stat
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import List, Optional, Tuple
+from src.data.tabular import _check_ooxml_zip
+from src.utils.cache_manager import _is_link
 from src.visualization.render_session import figure_batch
 
 logger = logging.getLogger(__name__)
@@ -499,6 +504,19 @@ def build_thesis_with_custom_cover(
     Returns:
         .docx 字节流；模板格式异常时抛 ValueError。
     """
+    if isinstance(cover_template_path, (str, os.PathLike)):
+        template_path = Path(cover_template_path)
+        if _is_link(template_path):
+            raise ValueError("封面模板不可为符号链接或目录联接。")
+        try:
+            st = template_path.lstat()
+        except OSError as e:
+            raise ValueError(f"无法读取封面模板（请确认是有效的 .docx 文件）：{e}") from e
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("封面模板必须为常规文件。")
+
+    _check_ooxml_zip(cover_template_path, label="Word 封面模板")
+
     try:
         doc = Document(cover_template_path)
     except Exception as e:

@@ -223,7 +223,6 @@ def _sample(s, effect=None):
             "required_n": point["n"],
             "actual_power": point["power"],
             "group_sizes": point["group_sizes"],
-            "assumptions": "等组、等方差、复合对称相关、球形性 ε=1，检验组别×重复测量交互",
         }
     r = calculate_sample_size(
         s["method"],
@@ -246,7 +245,6 @@ def _sample(s, effect=None):
         "required_n": r.required_n if r.solved else None,
         "actual_power": r.actual_power if r.solved else None,
         "failure_reason": r.failure_reason,
-        "assumptions": r.assumptions,
         "group_sizes": groups,
     }
 
@@ -366,15 +364,15 @@ def calculate(raw):
         effect_label=method["effect_label"],
         mode=s["mode"],
     )
-    if s["mode"] != "sample_size" and s["method"] != "mediation_mc":
+    if s["method"] != "mediation_mc":
         result["assumptions"] = {
-            "independent_t": f"双侧、独立同方差正态组，要求分组比 {s['ratio']:g}，按给定人数作整数分配",
+            "independent_t": f"双侧、独立同方差正态组，分组比 n₂/n₁={s['ratio']:g}，按整数分配",
             "paired_t": "双侧、配对差值正态，效应量以配对差值标准差标准化",
             "oneway_anova": f"{s['groups']} 个独立等组、同方差正态模型",
-            "factorial": f"{s['design']} 等组因素设计，检验最高阶交互",
+            "factorial": f"{s['design']} 等组因素设计，检验最高阶交互，分子自由度为 {_cells(s)[1]}",
             "rm_anova": f"单组 {s['measurements']} 次测量、等方差、等相关 ρ={s['correlation']:g}、球形性 ε=1",
             "mixed_anova": f"{s['groups']} 等组 × {s['measurements']} 次测量交互，等方差、等相关 ρ={s['correlation']:g}、球形性 ε=1",
-            "correlation": "双侧 Fisher z 正态近似，零假设总体相关为 0",
+            "correlation": "双侧 Fisher z 正态近似，零假设总体相关为 0，至少 5 人",
             "multiple_regression": f"整体 F 检验，{s['predictors']} 个预测变量（不含截距），λ=Nf²",
             "chisq": f"非中心卡方近似，自由度 {s['df']}，λ=Nw²",
         }[s["method"]]
@@ -438,6 +436,8 @@ def calculate(raw):
             if result["solved"]
             else "未获得可引用的达标人数。"
         )
+        if result["solved"] and s["method"] != "mediation_mc":
+            basis += f"按上述有效人数的理论功效 {result['actual_power']:.3f}。"
     elif s["mode"] == "achieved":
         basis += (
             f"{allocation}，理论检验力 {primary:.3f}。"
@@ -512,6 +512,8 @@ def notebook(pid: str, sid: str, body: dict, request: Request):
         payload,
         media_type="application/x-ipynb+json",
         headers={
-            "Content-Disposition": 'attachment; filename="mediation-planning.ipynb"'
+            "Content-Disposition": 'attachment; filename="mediation-planning.ipynb"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
         },
     )

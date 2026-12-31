@@ -14,9 +14,12 @@ fit_selected_t <- function(raw,cols,kind,confidence=.95,mu=0,policy="listwise",b
             policy %in% c("listwise","mean_imputation"))
   d <- raw[,cols,drop=FALSE]
   measure <- if(paired) cols else cols[1]
+  logical_measure <- setNames(rep(FALSE,length(measure)),measure)
   for(k in measure) {
     original <- d[[k]]
-    v <- suppressWarnings(as.numeric(original))
+    logical_measure[k] <- paired && any(!is.na(original)) &&
+      all(is.na(original) | original %in% c("True","False"))
+    v <- if(logical_measure[k]) as.numeric(original=="True") else suppressWarnings(as.numeric(original))
     stopifnot(all(is.na(original) | !is.na(v)))
     v[!is.finite(v)] <- NA_real_
     d[[k]] <- v
@@ -27,7 +30,7 @@ fit_selected_t <- function(raw,cols,kind,confidence=.95,mu=0,policy="listwise",b
     d <- d[keep,,drop=FALSE]
   }
   if(policy=="mean_imputation") {
-    for(k in measure) {
+    for(k in measure[!logical_measure]) {
       v <- d[[k]]
       if(!is.null(bounds[[k]])) {
         b <- bounds[[k]]

@@ -22,6 +22,10 @@ interface PreviewResp {
     output_n: number
     trial_metrics_summary?: {
       collected_participants: number
+      collected_receipts?: number
+      interrupted_receipts?: number
+      included_participants: number
+      repeated_participants: number
       completed_participants: number
       interrupted_participants: number
       formal_trials_total: number
@@ -49,12 +53,15 @@ export default function TrialMetricsPanel({
   }
   const rec = contract.recommended_cleaning || {}
   const isRawTrialTable = version.columns.includes('rt_ms') && version.columns.includes('trial_id')
-  const isSynthetic = Boolean((dataset as unknown as { synthetic?: boolean }).synthetic || summary.synthetic)
+  const isSynthetic = Boolean(dataset.synthetic || summary.synthetic)
+  const canClear = dataset.versions[0]?.summary?.source === 'synthetic_dryrun' &&
+    !dataset.versions.some((v) => v.meta?.source_type)
   const priorRuleVersion = [...dataset.versions]
     .reverse()
     .find((v) => v.rules && typeof (v.rules as Meta).trial_metrics === 'object')
 
   const [completedOnly, setCompletedOnly] = useState(rec.completed_only !== false)
+  const [repeatPolicy, setRepeatPolicy] = useState('error')
   const [excludePractice, setExcludePractice] = useState(rec.exclude_practice !== false)
   const [requireCorrect, setRequireCorrect] = useState(rec.require_correct_for_rt !== false)
   const [minRt, setMinRt] = useState(String(rec.min_rt ?? 200))
@@ -82,6 +89,7 @@ export default function TrialMetricsPanel({
       status: 'collection_status',
       blur: 'visibility_hidden_count',
       completed_only: completedOnly,
+      repeat_policy: repeatPolicy,
       exclude_practice: excludePractice,
       require_correct_for_rt: requireCorrect,
       min_rt: Number(minRt),
@@ -172,10 +180,12 @@ export default function TrialMetricsPanel({
           <span>
             <strong>合成演练数据（非真实被试）</strong> · 仅用于提前验证清洗、统计分析与论文草稿流程，禁用于真实结论。
           </span>
-          <button type="button" className="btn small" disabled={busy} onClick={() => void removeSynthetic()}>
-            <Trash2 size={14} />
-            清理合成演示数据
-          </button>
+          {canClear && (
+            <button type="button" className="btn small" disabled={busy} onClick={() => void removeSynthetic()}>
+              <Trash2 size={14} />
+              清理合成演示数据
+            </button>
+          )}
         </div>
       )}
 
@@ -338,6 +348,16 @@ export default function TrialMetricsPanel({
           )}
 
           <div className="row">
+            {version.columns.includes('receipt_id') && (
+              <label className="field">
+                同号多份作答
+                <select value={repeatPolicy} onChange={(e) => { setRepeatPolicy(e.target.value); setPreview(null) }}>
+                  <option value="error">多份可纳入时暂停</option>
+                  <option value="exclude">排除这些编号的全部记录</option>
+                  <option value="pool">同一人多次测量，合并试次</option>
+                </select>
+              </label>
+            )}
             <button type="button" className="btn" disabled={busy} onClick={() => void runPreview()}>
               预览排除与汇总结果
             </button>
@@ -350,16 +370,15 @@ export default function TrialMetricsPanel({
           {preview?.summary.trial_metrics_summary && (
             <div className="panel" style={{ background: '#ffffff' }}>
               <div className="exp-stat-strip" style={{ marginTop: 0 }}>
-                <span>
-                  回收人数<strong>{preview.summary.trial_metrics_summary.collected_participants}</strong>
-                </span>
-                <span>
-                  完成 / 中断
-                  <strong>
-                    {preview.summary.trial_metrics_summary.completed_participants} /{' '}
-                    {preview.summary.trial_metrics_summary.interrupted_participants}
-                  </strong>
-                </span>
+                {preview.summary.trial_metrics_summary.collected_receipts != null && (
+                  <span>回收 / 中断（份）<strong>{preview.summary.trial_metrics_summary.collected_receipts} / {preview.summary.trial_metrics_summary.interrupted_receipts}</strong></span>
+                )}
+                <span>独立编号<strong>{preview.summary.trial_metrics_summary.collected_participants}</strong></span>
+                <span>至少完成一次（人）<strong>{preview.summary.trial_metrics_summary.completed_participants}</strong></span>
+                <span>最终纳入（人）<strong>{preview.summary.trial_metrics_summary.included_participants}</strong></span>
+                {preview.summary.trial_metrics_summary.repeated_participants > 0 && (
+                  <span>同号多份（人）<strong>{preview.summary.trial_metrics_summary.repeated_participants}</strong></span>
+                )}
                 <span>
                   有效正式试次<strong>{preview.summary.trial_metrics_summary.formal_trials_total}</strong>
                 </span>

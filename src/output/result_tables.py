@@ -281,9 +281,12 @@ def _cell(value):
     return value.item() if hasattr(value, "item") else value
 
 
+_FORMULA = re.compile(r"^[\s\ufeff]*[=+@\-＝＋＠－]|^[\t\r\n]")
+
+
 def _csv_text(value):
     value = _cell(value)
-    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+    if isinstance(value, str) and _FORMULA.match(value):
         return "'" + value
     return value
 

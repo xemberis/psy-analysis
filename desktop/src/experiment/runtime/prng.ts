@@ -90,6 +90,7 @@ export interface ScheduledStroopTrial {
   block: number
   practice: boolean
   phase?: string
+  stage_id?: string
   stimulus_id: string
   word_id?: string
   word_label: string
@@ -113,10 +114,18 @@ export interface StroopTrialRecord {
   practice: boolean
   stimulus_id: string
   response: string | null
-  rt_ms: number
+  rt_ms: number | null
+}
+
+export interface StageEvent {
+  stage_id: string
+  kind: string
+  after_trials: number
+  answers: Record<string, number>
 }
 
 export interface StroopReceiptV2 {
+  stage_events?: StageEvent[]
   schema: 'psy-local-v2'
   engine: 'jspsych_v8'
   paradigm: string
@@ -130,6 +139,7 @@ export interface StroopReceiptV2 {
   status: 'completed' | 'interrupted'
   seed: number
   duration_ms: number
+  pilot?: boolean
   quick_pilot?: boolean
   synthetic?: boolean
   runtime_meta: {
@@ -230,6 +240,33 @@ function repairNoRepeat(seq: [StroopColor, StroopColor][]): [StroopColor, Stroop
   return arr
 }
 
+function finishNoRepeat(
+  pairs: [StroopColor, StroopColor][],
+  congruent: [StroopColor, StroopColor][],
+  incongruent: [StroopColor, StroopColor][],
+  rng: () => number,
+) {
+  for (let pass = 0; pass < 6; pass++) {
+    if (!pairs.some((p, i) => i > 0 && conflicts(pairs[i - 1], p))) return pairs
+    pairs = repairNoRepeat(shuffle(pairs, rng))
+  }
+  const counts = new Map<string, number>()
+  const key = ([w, c]: [StroopColor, StroopColor]) => w.id + ':' + c.id
+  const count = (p: [StroopColor, StroopColor]) => counts.get(key(p)) || 0
+  for (const p of pairs) counts.set(key(p), count(p) + 1)
+  for (let i = 1; i < pairs.length; i++) {
+    if (!conflicts(pairs[i - 1], pairs[i])) continue
+    const current = pairs[i]
+    counts.set(key(current), count(current) - 1)
+    const pool = current[0].id === current[1].id ? congruent : incongruent
+    const candidates = shuffle(pool.filter((p) => !conflicts(pairs[i - 1], p)), rng)
+    const chosen = candidates.reduce((a, b) => count(b) < count(a) ? b : a)
+    counts.set(key(chosen), count(chosen) + 1)
+    pairs[i] = chosen
+  }
+  return pairs
+}
+
 function sampleBalanced<T>(pool: T[], count: number, rng: () => number): T[] {
   if (count <= 0 || pool.length === 0) return []
   const full = Math.floor(count / pool.length)
@@ -302,6 +339,7 @@ export function generateStroopSchedule(
     }
     let nCong = Math.floor(count * (design.congruent_ratio ?? 0.5) + 0.5)
     nCong = Math.max(0, Math.min(count, nCong))
+    if ((design.spec_version ?? 1) >= 2 && count >= 2) nCong = Math.max(1, Math.min(count - 1, nCong))
     const nIncong = count - nCong
     let pairs = shuffle(
       [...sampleBalanced(congruentPool, nCong, rng), ...sampleBalanced(incongruentPool, nIncong, rng)],
@@ -309,6 +347,7 @@ export function generateStroopSchedule(
     )
     if (design.no_immediate_repeat && colors.length >= 3) {
       pairs = repairNoRepeat(pairs)
+      if ((design.spec_version ?? 1) >= 2) pairs = finishNoRepeat(pairs, congruentPool, incongruentPool, rng)
     }
     return pairs.map(([word, ink], offset) => {
       const isCong = word.id === ink.id
@@ -374,7 +413,13 @@ export function generateFlankerSchedule(
     let nCong: number
     let nIncong: number
     let nNeut: number
-    if (includeNeutral) {
+    if ((design.spec_version ?? 1) >= 2) {
+      nNeut = includeNeutral && count >= 3 ? Math.floor(count / 3 + 0.5) : 0
+      const directional = count - nNeut
+      nCong = Math.floor(directional * (design.congruent_ratio ?? 0.5) + 0.5)
+      if (directional >= 2) nCong = Math.max(1, Math.min(directional - 1, nCong))
+      nIncong = directional - nCong
+    } else if (includeNeutral) {
       nCong = Math.floor(count / 3 + 0.5)
       nIncong = Math.floor(count / 3 + 0.5)
       nNeut = Math.max(0, count - nCong - nIncong)
@@ -494,8 +539,10 @@ export function generateNBackSchedule(
     const eligible = Math.max(0, count - nLevel)
     let nTargets = Math.floor(eligible * (design.target_ratio ?? 0.3) + 0.5)
     nTargets = Math.max(0, Math.min(eligible, nTargets))
+    const current = (design.spec_version ?? 1) >= 2
+    if (current && eligible >= 2) nTargets = Math.max(1, nTargets)
     const flags = [
-      ...Array(nLevel).fill(false),
+      ...Array(current ? Math.min(count, nLevel) : nLevel).fill(false),
       ...shuffle([...Array(nTargets).fill(true), ...Array(eligible - nTargets).fill(false)], rng),
     ]
     const seq: string[] = []
@@ -612,6 +659,7 @@ export function generateCustomBlocksSchedule(
 ): ScheduledStroopTrial[] {
   const rng = mulberry32(seed)
   const stages = (design.stages || []) as {
+    id: string
     kind: string
     title?: string
     practice?: boolean
@@ -642,6 +690,7 @@ export function generateCustomBlocksSchedule(
       schedule.push({
         trial_id: isPractice ? `P${blockNo}_${pad}` : `B${blockNo}_T${pad}`,
         trial_index: schedule.length,
+        stage_id: stage.id,
         block: isPractice ? 0 : blockNo,
         practice: isPractice,
         phase: isPractice ? 'practice' : 'formal',

@@ -9,11 +9,20 @@ interface MergePreviewResp {
     left_dataset: string
     right_dataset: string
     matched_n: number
+    left_rows: number
+    right_rows: number
+    left_missing_n: number
+    right_missing_n: number
+    left_missing_rows: number[]
+    right_missing_rows: number[]
+    left_excluded: number
+    right_excluded: number
     left_only_n: number
     right_only_n: number
     left_duplicates: number
     right_duplicates: number
     output_rows: number
+    synthetic: boolean
   }
   preview: { columns: string[]; rows: unknown[][]; total: number }
 }
@@ -54,7 +63,7 @@ export default function DatasetMergeModal({
   const [how, setHow] = useState<'inner' | 'left' | 'outer'>('inner')
   const [dupPolicy, setDupPolicy] = useState<'error' | 'first' | 'last'>('error')
   const [name, setName] = useState('')
-  const [preview, setPreview] = useState<MergePreviewResp | null>(null)
+  const [validated, setPreview] = useState<{ key: string; result: MergePreviewResp } | null>(null)
   const [busy, setBusy] = useState(false)
 
   const base = `/projects/${project.id}/studies/${study.id}/datasets`
@@ -70,11 +79,14 @@ export default function DatasetMergeModal({
     name,
   }
 
+  const previewKey = JSON.stringify([base, project.revision, leftId, rightId, leftKey, rightKey, how, dupPolicy])
+  const preview = validated?.key === previewKey ? validated.result : null
+
   const runPreview = async () => {
     setBusy(true)
     try {
       const res = await api<MergePreviewResp>(`${base}/merge-preview`, json(payload))
-      setPreview(res)
+      setPreview({ key: previewKey, result: res })
     } catch (err) {
       notify(err instanceof Error ? err.message : '合并预览失败', 'error')
       setPreview(null)
@@ -84,6 +96,7 @@ export default function DatasetMergeModal({
   }
 
   const commit = async () => {
+    if (!preview) return
     setBusy(true)
     try {
       const next = await api<Project>(`${base}/merge`, json(payload))
@@ -113,7 +126,7 @@ export default function DatasetMergeModal({
           <button type="button" className="btn" disabled={busy || !leftId || !rightId} onClick={() => void runPreview()}>
             预览匹配率
           </button>
-          <button type="button" className="btn primary" disabled={busy || !leftId || !rightId} onClick={() => void commit()}>
+          <button type="button" className="btn primary" disabled={busy || !preview} onClick={() => void commit()}>
             <Check size={15} />
             确认生成联合表
           </button>
@@ -182,8 +195,8 @@ export default function DatasetMergeModal({
               连接方式
               <select value={how} onChange={(e) => { setHow(e.target.value as 'inner' | 'left' | 'outer'); setPreview(null) }}>
                 <option value="inner">仅保留双表均匹配的被试（Inner）</option>
-                <option value="left">保留左表全部被试（Left）</option>
-                <option value="outer">保留两表全部被试（Outer）</option>
+                <option value="left">保留左表未匹配行（Left）</option>
+                <option value="outer">保留两表未匹配行（Outer）</option>
               </select>
             </label>
             <label className="field">
@@ -204,13 +217,26 @@ export default function DatasetMergeModal({
         {preview && (
           <div className="panel stack">
             <h3>匹配预览结果</h3>
+            {preview.stats.synthetic && <p role="status">来源含合成演练数据，联合表仅可用于演练。</p>}
             <div className="exp-stat-strip" style={{ marginTop: 0 }}>
               <span>匹配成功<strong>{preview.stats.matched_n} 人</strong></span>
-              <span>仅左表<strong>{preview.stats.left_only_n}</strong></span>
-              <span>仅右表<strong>{preview.stats.right_only_n}</strong></span>
+              <span>仅左表有效编号<strong>{preview.stats.left_only_n}</strong></span>
+              <span>仅右表有效编号<strong>{preview.stats.right_only_n}</strong></span>
               <span>合并后行数<strong>{preview.stats.output_rows}</strong></span>
               <span>重复编号（左/右）<strong>{preview.stats.left_duplicates} / {preview.stats.right_duplicates}</strong></span>
             </div>
+            <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+              左表 {preview.stats.left_rows} 行，排除 {preview.stats.left_excluded} 行。右表 {preview.stats.right_rows} 行，排除 {preview.stats.right_excluded} 行。排除数含未保留的重复行。
+            </p>
+            {(['left', 'right'] as const).map(side => {
+              const count = preview.stats[`${side}_missing_n`]
+              if (!count) return null
+              const keep = how === 'outer' || (side === 'left' && how === 'left')
+              return <p key={side} role="status" style={{ margin: 0 }}>
+                {side === 'left' ? '左表' : '右表'}空编号 {count} 行，互不匹配，{keep ? '独立保留' : '本次排除'}。
+                数据行号（不含表头{count > 30 ? '，仅列前 30 个' : ''}）{preview.stats[`${side}_missing_rows`].join('、')}
+              </p>
+            })}
             <p className="muted" style={{ margin: 0, fontSize: 13 }}>
               输出列（{preview.preview.columns.length} 列）：{preview.preview.columns.join('、')}
             </p>

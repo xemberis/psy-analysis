@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from typing import TYPE_CHECKING
@@ -16,10 +18,15 @@ _RECEIPT_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 _SDT_PARADIGMS = frozenset({"go_nogo", "n_back", "recognition"})
 
 
-def _score_trial(paradigm: str, expected: dict, response: str | None) -> tuple[bool, bool, str]:
+def _score_trial(design: dict, expected: dict, response: str | None) -> tuple[bool, bool, str]:
     """Return (correct, timed_out, outcome) strictly from server-side ground truth."""
+    paradigm = design["paradigm"]
     if expected.get("phase") == "study":
         return True, False, "study"
+    # In a two-key task silence is not a choice of the negative alternative.
+    if response is None and (paradigm == "recognition" or
+                             (paradigm == "n_back" and design.get("nontarget_key"))):
+        return False, True, "timeout"
     corr_key = expected.get("correct_response")
     is_target = expected.get("is_target")
     if paradigm in _SDT_PARADIGMS or corr_key is None:
@@ -44,6 +51,61 @@ def _score_trial(paradigm: str, expected: dict, response: str | None) -> tuple[b
     return correct, timed_out, outcome
 
 
+def reject_pilot_record(receipt: dict) -> None:
+    if any(receipt.get(k, False) is not False for k in ("pilot", "quick_pilot")):
+        raise ValueError("试跑记录不能导入正式回收，请使用正式实验包采集数据。")
+
+
+def _digest(values):
+    return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _observations(rows):
+    return [
+        [int(r["trial_index"]), r["trial_id"], r["stimulus_id"], r["response"],
+         float(r["rt_ms"]) if r["response"] is not None else None,
+         float(r["wait_ms"]) if r["response"] is None and r.get("wait_ms") is not None else None]
+        for r in rows
+    ]
+
+
+def _revision_proof(trials, answers, first):
+    # Keep only fingerprints in the project registry, never a second copy of responses.
+    return {
+        "length": len(trials),
+        "trials": _digest(trials),
+        "answers": {k: _digest(int(v)) for k, v in answers.items()},
+        "quality": _digest([
+            float(first["duration_ms"]), int(first.get("blur_count", 0)),
+            int(first.get("visibility_hidden_count", 0)),
+            float(first["estimated_fps"]) if first.get("estimated_fps") is not None else None,
+        ]),
+    }
+
+
+def historical_evidence(frame):
+    """Reconstruct evidence from the original collection table for pre-upgrade records."""
+    clean = frame.sort_values("trial_index").astype(object)
+    records = clean.where(clean.notna(), None).to_dict("records")
+    answers = {k: v for k, v in records[0].items() if k.startswith("survey_") and v is not None}
+    trials = _observations(records)
+    return _revision_proof(trials, answers, records[0]), trials
+
+
+def _check_extension(old, new, new_trials):
+    previous, current = old.get("evidence"), new["evidence"]
+    if not previous:
+        raise ValueError("缺少原作答核对依据，无法排除续答冲突，请先恢复原始回收表。")
+    if old.get("record_revision", 1) == new.get("record_revision", 1):
+        if previous != current or old["status"] != new["status"]:
+            raise ValueError("同一作答编号的相同修订号存在内容冲突，请核对原文件。")
+        return
+    if (old["status"] == "completed" or previous["length"] > current["length"]
+            or previous["trials"] != _digest(new_trials[:previous["length"]])
+            or not previous["answers"].items() <= current["answers"].items()):
+        raise ValueError("续答记录冲突，不能缩短记录、改写已有试次或替换已完成的作答。")
+
+
 def verify_v2_receipts(
     project: dict,
     sid: str,
@@ -51,6 +113,7 @@ def verify_v2_receipts(
     *,
     allow_synthetic: bool = False,
     ignore_existing: bool = False,
+    pilot: bool = False,
     quick_pilot: bool = False,
 ) -> tuple[pd.DataFrame, list[dict], dict]:
     """Verify psy-local-v2 receipts by reconstructing schedule & scoring server-side."""
@@ -62,8 +125,8 @@ def verify_v2_receipts(
 
     existing = set() if ignore_existing else set(project.get("collection_receipts", []))
     registry = {} if ignore_existing else project.get("collection_versions", {})
-    seen, rows, accepted, duplicate, interrupted = set(), [], [], 0, 0
-    batch_identities = {}
+    rows, accepted, duplicate, interrupted = [], [], 0, 0
+    latest = {}
     source_design = None
     source_design_obj = None
 
@@ -74,6 +137,13 @@ def verify_v2_receipts(
     for receipt in sorted(receipts, key=latest_first, reverse=True):
         if not isinstance(receipt, dict) or receipt.get("schema") != "psy-local-v2":
             raise ValueError("结果文件格式不受支持（应为 psy-local-v2）")
+        # A file cannot opt itself into a shorter schedule on a collection path.
+        if not pilot:
+            reject_pilot_record(receipt)
+            if quick_pilot:
+                raise ValueError("快速试跑仅限试跑核验入口")
+        if pilot and receipt.get("quick_pilot", quick_pilot) is not quick_pilot:
+            raise ValueError("试跑模式与结果记录不一致")
         is_synthetic = bool(receipt.get("synthetic", False))
         if is_synthetic and not allow_synthetic:
             raise ValueError("该文件为合成演练数据，不能作为真实被试数据导入。")
@@ -92,7 +162,7 @@ def verify_v2_receipts(
             ),
             None,
         )
-        if design is None or design.get("engine") != "jspsych_v8":
+        if design is None or design.get("engine") != "jspsych_v8" or design.get("kind", "experiment") != "experiment":
             raise ValueError("找不到结果对应的 jsPsych 实验设计版本")
         if source_design and source_design != (did, version):
             raise ValueError("不同设计版本请分别导入，以便核对试次与规则")
@@ -109,15 +179,6 @@ def verify_v2_receipts(
         seed = receipt.get("seed")
         if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 0xFFFFFFFF:
             raise ValueError("结果缺少有效的随机化种子，无法在服务端核验试次序列")
-
-        identity = (participant, seed)
-        if rid in seen:
-            if batch_identities[rid] != identity:
-                raise ValueError("同一作答编号的参与者或随机序列种子不一致")
-            duplicate += 1
-            continue
-        seen.add(rid)
-        batch_identities[rid] = identity
 
         record_revision = receipt.get("record_revision", 1)
         if (
@@ -141,14 +202,6 @@ def verify_v2_receipts(
             )
         ):
             raise ValueError("同一作答编号的匿名参与者、随机种子或研究版本不一致")
-        if rid in existing and (
-            not prior
-            or prior.get("status") == "completed"
-            or record_revision <= prior.get("record_revision", 1)
-        ):
-            duplicate += 1
-            continue
-
         status = receipt.get("status")
         if status not in {"completed", "interrupted"}:
             raise ValueError("结果缺少完成或中断状态")
@@ -184,8 +237,7 @@ def verify_v2_receipts(
         ):
             est_fps = None
 
-        use_quick = bool(quick_pilot or receipt.get("quick_pilot", False))
-        expected_schedule = generate_experiment_schedule(design, seed, quick_pilot=use_quick)
+        expected_schedule = generate_experiment_schedule(design, seed, quick_pilot=quick_pilot)
         records = receipt.get("trials")
         if not isinstance(records, list) or not records or len(records) > len(expected_schedule):
             raise ValueError("实验试次记录为空或数量超出设计上限")
@@ -195,6 +247,9 @@ def verify_v2_receipts(
         allowed_keys = allowed_keys_for_design(design)
         paradigm = design["paradigm"]
         default_timeout = design.get("timeout_ms", 2000)
+        single_key = paradigm == "go_nogo" or (paradigm == "n_back" and not design.get("nontarget_key"))
+        if receipt.get("paradigm", paradigm) != paradigm:
+            raise ValueError("作答记录的范式与实验设计不一致")
         base = {
             "participant_id": participant,
             "receipt_id": rid,
@@ -210,28 +265,45 @@ def verify_v2_receipts(
             "synthetic": is_synthetic,
         }
 
+        answers = {}
+        if paradigm == "custom_blocks":
+            from .custom_blocks import verified_stage_answers
+
+            answers = verified_stage_answers(design, expected_schedule, receipt)
+            base.update(answers)
+
+        verified = []
         for n, trial in enumerate(records):
             expected = expected_schedule[n]
             if not isinstance(trial, dict):
                 raise ValueError("实验试次格式无效")
             if (
-                trial.get("trial_index") != expected["trial_index"]
+                type(trial.get("trial_index")) is not int
+                or trial.get("trial_index") != expected["trial_index"]
                 or trial.get("trial_id") != expected["trial_id"]
                 or trial.get("stimulus_id") != expected["stimulus_id"]
             ):
                 raise ValueError("实验试次标识或呈现顺序与随机种子重建结果不一致")
 
-            raw_resp = trial.get("response")
+            if "response" not in trial:
+                raise ValueError("试次缺少反应字段，不能按未按键计分")
+            raw_resp = trial["response"]
             response = raw_resp.lower() if isinstance(raw_resp, str) else None
             if raw_resp is not None and not isinstance(raw_resp, str):
                 raise ValueError("实验反应按键格式无效")
-            if response is not None and allowed_keys and response not in allowed_keys:
+            capture_any_key = single_key or (
+                paradigm == "custom_blocks" and expected["correct_response"] is None
+            )
+            if (response is not None and allowed_keys and response not in allowed_keys
+                    and not (capture_any_key and response == "other")):
                 raise ValueError("实验按键不在当前设计允许范围内")
 
             trial_timeout = expected.get("timeout_ms", default_timeout)
             rt = trial.get("rt_ms")
             if expected.get("phase") == "study":
-                rt_val = float(rt) if isinstance(rt, (int, float)) and math.isfinite(rt) else 0.0
+                if response is not None or (rt is not None and rt != design["study_duration_ms"]):
+                    raise ValueError("再认学习阶段不应有按键，呈现时长应与设计一致")
+                rt_val = float(design["study_duration_ms"])
             elif response is None:
                 if rt is None:
                     rt_val = float(trial_timeout)
@@ -249,17 +321,18 @@ def verify_v2_receipts(
                     isinstance(rt, bool)
                     or not isinstance(rt, (int, float))
                     or not math.isfinite(rt)
-                    or not 0 <= rt <= trial_timeout + 250
+                    or not 0 <= rt <= trial_timeout
                 ):
                     raise ValueError("实验反应时超出合法范围")
                 rt_val = float(rt)
 
-            correct, timed_out, outcome = _score_trial(paradigm, expected, response)
+            correct, timed_out, outcome = _score_trial(design, expected, response)
 
-            rows.append(
+            verified.append(
                 {
                     **base,
                     "block": expected["block"],
+                    **({"stage_id": expected["stage_id"]} if paradigm == "custom_blocks" else {}),
                     "phase": expected.get("phase", "practice" if expected["practice"] else "formal"),
                     "trial_index": expected["trial_index"],
                     "trial_id": expected["trial_id"],
@@ -273,24 +346,40 @@ def verify_v2_receipts(
                     "correct_response": expected.get("correct_response"),
                     "correct": correct,
                     "outcome": outcome,
-                    "rt_ms": rt_val,
+                    # A response deadline is not an observed response latency.
+                    "rt_ms": rt_val if response is not None else None,
+                    "wait_ms": rt_val if response is None else None,
                     "timed_out": timed_out,
                 }
             )
 
+        trials = _observations(verified)
+        entry = {
+            "receipt_id": rid, "participant_id": participant, "status": status,
+            "record_revision": record_revision, "study_id": sid, "design_id": did,
+            "design_version": version, "seed": seed,
+            "evidence": _revision_proof(trials, answers, base),
+        }
+        # Every submitted revision is checked, including duplicates. The input
+        # is sorted newest first, so compare consecutive versions per receipt.
+        repeated = rid in latest
+        if repeated:
+            newer, newer_trials = latest[rid]
+            if (newer["participant_id"], newer["seed"]) != (participant, seed):
+                raise ValueError("同一作答编号的参与者或随机序列种子不一致")
+            _check_extension(entry, newer, newer_trials)
+        latest[rid] = entry, trials
+        if prior:
+            if record_revision >= prior.get("record_revision", 1):
+                _check_extension(prior, entry, trials)
+            elif "_observations" in prior:
+                _check_extension(entry, prior, prior["_observations"])
+        if repeated or (rid in existing and (not prior or record_revision <= prior.get("record_revision", 1))):
+            duplicate += 1
+            continue
         interrupted += int(status == "interrupted")
-        accepted.append(
-            {
-                "receipt_id": rid,
-                "participant_id": participant,
-                "status": status,
-                "record_revision": record_revision,
-                "study_id": sid,
-                "design_id": did,
-                "design_version": version,
-                "seed": seed,
-            }
-        )
+        rows.extend(verified)
+        accepted.append(entry)
 
     summary = {
         "accepted": len(accepted),

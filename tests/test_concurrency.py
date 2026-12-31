@@ -169,3 +169,30 @@ class TestSessionLockUIIntegration:
         lock.acquire(_LR_NOTES_LOCK, holder_id="tab_A")
         # 矩阵锁仍可被其他 tab 获取
         assert lock.acquire(_LR_MATRIX_LOCK, holder_id="tab_B") is True
+
+
+def test_wave43_instance_lock_bounded_read_and_symlink_rejection(tmp_path, monkeypatch):
+    import pytest
+    from src.utils import instance_lock as il
+
+    lock_dir = tmp_path / "proj"
+    lock_dir.mkdir()
+    lock_path = lock_dir / il.LOCK_FILENAME
+
+    # Oversized lock file (> 4096 bytes) returns (None, "")
+    lock_path.write_bytes(b"12345 " + b"x" * 5000)
+    assert il._read_lock(lock_path) == (None, "")
+
+    # Symlinked lock file returns (None, "") on read and raises ValueError in project_lock
+    lock_path.write_text("12345 2026-12-29T00:00:00+00:00", encoding="utf-8")
+    monkeypatch.setattr(il, "_is_link", lambda p: p == lock_path)
+    assert il._read_lock(lock_path) == (None, "")
+    with pytest.raises(ValueError, match="符号链接"):
+        with il.project_lock(lock_dir):
+            pass
+
+    # Symlinked lock dir raises ValueError in project_lock
+    monkeypatch.setattr(il, "_is_link", lambda p: p == lock_dir)
+    with pytest.raises(ValueError, match="符号链接"):
+        with il.project_lock(lock_dir):
+            pass

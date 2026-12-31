@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { ArrowRight, Calculator, Download, Save } from 'lucide-react'
 import { api, download, json } from './api'
 import type { DeskProps, Project } from './types'
@@ -150,18 +151,52 @@ function Curve({
   )
 }
 
-export default function Power({
-  project,
-  study,
-  update,
-  notify,
-  onUse,
-  preset,
-}: Pick<DeskProps, 'project' | 'study' | 'update' | 'notify'> & {
+export type PowerPreset = {
+  method: string
+  measurements?: number
+  effect?: number
+  note: string
+}
+
+type PlannerProps = Pick<DeskProps, 'project' | 'study' | 'update' | 'notify'> & {
   onUse: (basis: string) => void
-  preset?: { method: string; key: number } | null
-}) {
-  const [s, setSettings] = useState<Settings>(defaults),
+  preset?: PowerPreset | null
+}
+
+export default function Power({ preset, onReturn, ...props }: PlannerProps & { onReturn: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const element = dialog.current
+    if (!element) return
+    element.showModal()
+    return () => element.close()
+  }, [preset])
+  return (
+    <>
+      <Planner {...props} />
+      {preset && createPortal(
+        <dialog className="experiment-power" ref={dialog} aria-label="实验样本量规划"
+          onCancel={(event) => { event.preventDefault(); onReturn() }}>
+          <header>
+            <strong>实验样本量规划</strong>
+            <button type="button" className="btn" onClick={onReturn}>返回实验编辑</button>
+          </header>
+          <Planner {...props} preset={preset} />
+        </dialog>,
+        document.body,
+      )}
+    </>
+  )
+}
+
+function Planner({ project, study, update, notify, onUse, preset }: PlannerProps) {
+  const initialSettings = (): Settings => {
+    const base = defaults()
+    if (!preset) return base
+    return { ...base, method: preset.method, measurements: preset.measurements ?? base.measurements,
+      effect: preset.effect ?? base.effect }
+  }
+  const [s, setSettings] = useState<Settings>(initialSettings),
     [methods, setMethods] = useState<Method[]>([]),
     [result, setResult] = useState<Result | null>(null)
   const [busy, setBusy] = useState(false),
@@ -173,13 +208,6 @@ export default function Power({
     key = `psy-power-draft-${project.id}-${study.id}`
   const method = methods.find((m) => m.id === s.method),
     mediation = s.method === 'mediation_mc'
-  useEffect(() => {
-    if (!preset) return
-    setSettings((old) => ({ ...old, method: preset.method, mode: 'sample_size' }))
-    setDirty(true)
-    const planner = document.querySelector('.power-planner') as HTMLDetailsElement | null
-    if (planner) planner.open = true
-  }, [preset?.key, preset?.method])
   // The hidden effect is not an input to a sensitivity calculation.
   const inputs = s.mode === 'sensitivity' ? { ...s, effect: method?.default_effect ?? 0.5 } : s
   useEffect(() => {
@@ -196,6 +224,7 @@ export default function Power({
     }
   }, [base])
   useEffect(() => {
+    if (preset) return
     try {
       const draft = JSON.parse(sessionStorage.getItem(key) || 'null')
       if (draft && typeof draft.method === 'string' && typeof draft.n === 'number') {
@@ -205,8 +234,9 @@ export default function Power({
     } catch {
       setWarning('规划草稿无法恢复，请核对输入。')
     }
-  }, [key])
+  }, [key, preset])
   useEffect(() => {
+    if (preset) return
     window.dispatchEvent(
       new CustomEvent('psy-desk-dirty', {
         detail: { projectId: project.id, source: `power-${study.id}`, dirty },
@@ -226,7 +256,7 @@ export default function Power({
         }),
       )
     }
-  }, [s, dirty, key, project.id, study.id])
+  }, [s, dirty, key, project.id, study.id, preset])
   const patch = <K extends keyof Settings>(field: K, value: Settings[K]) => {
     setSettings((p) => ({ ...p, [field]: value }))
     setResult(null)
@@ -235,10 +265,13 @@ export default function Power({
   }
   const task = async (fn: () => Promise<void>) => {
     setBusy(true)
+    if (preset) setWarning('')
     try {
       await fn()
     } catch (e) {
-      notify(e instanceof Error ? e.message : '规划操作失败', 'error')
+      const message = e instanceof Error ? e.message : '规划操作失败'
+      if (preset) setWarning(message)
+      else notify(message, 'error')
     } finally {
       setBusy(false)
     }
@@ -263,7 +296,7 @@ export default function Power({
       setSavedId(latest.id)
       setDirty(false)
       try {
-        sessionStorage.removeItem(key)
+        if (!preset) sessionStorage.removeItem(key)
       } catch {}
       if (use) onUse(latest.result.basis)
       notify(use ? '规划已保存，并加入方案的样本量依据草稿' : '样本规划已保存，旧记录保留')
@@ -292,7 +325,7 @@ export default function Power({
     </label>
   )
   return (
-    <details className="power-planner">
+    <details className="power-planner" open={preset ? true : undefined}>
       <summary>
         <Calculator size={17} />
         <span>样本量与检验力规划</span>
@@ -302,12 +335,17 @@ export default function Power({
         <p className="power-intro">
           基于预先设定的效应量与统计假设计算，不读取研究数据。人数和功效均为规划值。
         </p>
-        {warning && (
+        {preset && (
+          <p className="power-intro">
+            {preset.note} 返回时保留实验草稿，试算结果需另行保存。
+          </p>
+        )}
+        {!preset && warning && (
           <p className="power-warning" role="alert">
             {warning}
           </p>
         )}
-        {plans.length > 0 && (
+        {!preset && plans.length > 0 && (
           <label className="field power-history">
             查看已保存规划
             <select
@@ -348,6 +386,7 @@ export default function Power({
                 setDirty(true)
               }}
             >
+              {!s.method && <option value="" disabled>请选择规划方法</option>}
               {methods.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.label}
@@ -417,7 +456,7 @@ export default function Power({
           </label>
         </fieldset>
         <div className="row power-actions">
-          <button className="btn primary" disabled={busy || !methods.length} onClick={calculate}>
+          <button className="btn primary" disabled={busy || !method} onClick={calculate}>
             <Calculator size={16} />
             {busy ? '正在计算' : '计算并查看曲线'}
           </button>
@@ -437,18 +476,19 @@ export default function Power({
             className="btn ghost"
             disabled={busy || !dirty}
             onClick={() => {
-              setSettings(defaults())
+              setSettings(initialSettings())
               setResult(null)
               setDirty(false)
               setSavedId('')
               try {
-                sessionStorage.removeItem(key)
+                if (!preset) sessionStorage.removeItem(key)
               } catch {}
             }}
           >
             还原输入
           </button>
         </div>
+        {preset && warning && <p className="power-warning" role="alert">{warning}</p>}
         {mediation && (
           <p className="power-limit">
             中介复用合成模拟参考表，不在本页执行大批模拟。a/b=.05 至 .9、步长 .05，N=30 至 1000、步长

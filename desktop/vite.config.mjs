@@ -33,6 +33,14 @@ let sourceBeforeBuild
 export default defineConfig({
   plugins: [
     {
+      name: 'strip-jspsych-fonts',
+      transform(code, id) {
+        if (id.replaceAll('\\', '/').endsWith('/jspsych/css/jspsych.css')) {
+          return { code: code.replace(/@font-face\s*\{[^}]*\}\s*/g, ''), map: null }
+        }
+      },
+    },
+    {
       name: 'desk-release',
       apply: 'build',
       buildStart() {

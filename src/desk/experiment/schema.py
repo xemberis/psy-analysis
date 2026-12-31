@@ -59,7 +59,7 @@ PARADIGMS = {
         "domain": "工作记忆刷新",
         "engine": "jspsych_v8",
         "status": "verified_functional",
-        "summary": "支持 1-back / 2-back / 3-back 目标比例精确控制与逐被试 d'/c 信号检测汇总。",
+        "summary": "支持 1-back / 2-back / 3-back 目标比例设置与逐被试 d'/c 信号检测汇总。",
         "references": [
             "Kirchner, W. K. (1958). Age differences in short-term retention of rapidly changing information. Journal of Experimental Psychology, 55(4), 352–358.",
         ],
@@ -126,6 +126,7 @@ def _clean_colors(raw) -> list[dict]:
     if not isinstance(items, list) or not 2 <= len(items) <= 6:
         raise ValueError("Stroop 刺激颜色需包含 2 至 6 种")
     cleaned, seen_ids, seen_labels, seen_keys = [], set(), set(), set()
+    seen_hex = set()
     for entry in items:
         if not isinstance(entry, dict):
             raise ValueError("颜色配置项格式无效")
@@ -141,6 +142,9 @@ def _clean_colors(raw) -> list[dict]:
             raise ValueError(f"颜色 {label} 的十六进制色值无效（需形如 #ff5c5c）")
         if not _KEY_RE.fullmatch(key) or key in seen_keys:
             raise ValueError("反应按键需为单个字母或数字且不能重复")
+        if hex_code in seen_hex:
+            raise ValueError("同一墨色不能对应多个按键，请修改重复色值")
+        seen_hex.add(hex_code)
         seen_ids.add(cid)
         seen_labels.add(label)
         seen_keys.add(key)
@@ -167,20 +171,54 @@ def _clean_custom_stimuli(raw, paradigm: str) -> list[dict]:
             if itype not in {"old", "new"}:
                 raise ValueError(f"第 {idx} 条再认词必须标明 old 或 new")
             entry["item_type"] = itype
-        if "correct_key" in item:
-            entry["correct_key"] = _clean_key(item["correct_key"], "刺激正确按键", allow_none=True)
+        if item.get("correct_key") is not None and str(item["correct_key"]).strip():
+            entry["correct_key"] = _clean_key(item["correct_key"], "刺激正确按键")
         if item.get("color_hex"):
             hx = str(item["color_hex"]).strip().lower()
             if not _HEX_RE.fullmatch(hx):
                 raise ValueError(f"第 {idx} 条刺激色值无效")
             entry["color_hex"] = hx
         cleaned.append(entry)
+    if len({item["id"] for item in cleaned}) != len(cleaned):
+        raise ValueError("刺激编号不能重复")
     if paradigm == "recognition":
+        if len({item["word"] for item in cleaned}) != len(cleaned):
+            raise ValueError("再认词表中每个词只能出现一次，不能重复或同时标为新旧词")
         if sum(1 for x in cleaned if x["item_type"] == "old") < 2 or sum(
             1 for x in cleaned if x["item_type"] == "new"
         ) < 2:
             raise ValueError("再认词表需至少包含 2 个旧词和 2 个新词")
     return cleaned
+
+
+def _validate_ink_mapping(colors: list[dict], stimuli: list[dict]) -> None:
+    # Each possible visible ink must have exactly one answer in the participant legend.
+    for i, item in enumerate(stimuli, 1):
+        if not item.get("color_hex") and not item.get("correct_key"):
+            continue
+        matches = [
+            c for c in colors if c["key"] == item.get("correct_key", c["key"])
+            and c["hex"] == item.get("color_hex", c["hex"])
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"第 {i} 条刺激的色值或按键与当前颜色映射不一致")
+        item["color_hex"] = matches[0]["hex"]
+
+
+def within_power(count: int) -> dict:
+    """Pre-fill a within-subject comparison only when the planner supports it."""
+    if not 2 <= count <= 20:
+        return {"method": "", "note": f"当前设计含 {count} 个条件，请按主要研究假设选择适用的规划方法。"}
+    paired = count == 2
+    return {
+        "method": "paired_t" if paired else "rm_anova",
+        "measurements": count,
+        "mode": "sample_size",
+        "effect": 0.5 if paired else 0.25,
+        "alpha": 0.05,
+        "power": 0.8,
+        "note": f"按同一被试的 {count} 个条件{'配对比较' if paired else '整体比较'}预填。请核对主要假设及效应量，默认值仅供试算。",
+    }
 
 
 def build_stroop_contract(design: dict) -> dict:
@@ -252,7 +290,7 @@ def build_stroop_contract(design: dict) -> dict:
                 "differences": [],
             },
             "recommended_analyses": analyses,
-            "recommended_power": {"method": "paired_t" if len(conds) <= 2 else "rm_anova", "mode": "sample_size", "effect": 0.5, "alpha": 0.05, "power": 0.8},
+            "recommended_power": within_power(len(conds)),
         }
 
     return {
@@ -309,7 +347,7 @@ def build_stroop_contract(design: dict) -> dict:
                 "options": {"missing_strategy": "listwise"},
             },
         ],
-        "recommended_power": {"method": "paired_t", "mode": "sample_size", "effect": 0.5, "alpha": 0.05, "power": 0.8},
+        "recommended_power": within_power(2),
     }
 
 
@@ -356,12 +394,13 @@ def _build_flanker_contract(design: dict) -> dict:
                 "label": "Flanker 各条件反应时与正确率描述统计",
                 "role": "supplementary",
                 "method": "descriptive",
-                "variables": ["一致_平均RT", "不一致_平均RT", "Flanker干扰效应_ms", "一致_正确率", "不一致_正确率"],
+                "variables": [*(f"{level}_平均RT" for level in levels), "Flanker干扰效应_ms",
+                              *(f"{level}_正确率" for level in levels)],
                 "groups": [],
                 "options": {"missing_strategy": "listwise"},
             },
         ],
-        "recommended_power": {"method": "paired_t", "mode": "sample_size", "effect": 0.5, "alpha": 0.05, "power": 0.8},
+        "recommended_power": within_power(len(levels)),
     }
 
 
@@ -370,7 +409,9 @@ def _build_sdt_paradigm_contract(design: dict, paradigm: str, label: str) -> dic
     return {
         "paradigm": paradigm,
         "engine": "jspsych_v8",
-        "factors": [{"name": "condition", "label": label, "type": "within", "levels": []}],
+        "factors": [{"name": "condition", "label": label, "type": "within", "levels": {
+            "go_nogo": ["Go", "No-Go"], "n_back": ["目标", "非目标"], "recognition": ["旧词", "新词"],
+        }[paradigm]}],
         "recommended_cleaning": {
             "subject": "participant_id",
             "condition": "condition",
@@ -404,7 +445,7 @@ def _build_sdt_paradigm_contract(design: dict, paradigm: str, label: str) -> dic
             },
             {
                 "id": f"{paradigm}_dprime_onesample",
-                "label": "辨别力 d' 是否高于随机水平（单样本 t 检验，检验值 = 0）",
+                "label": "辨别力 d' 是否偏离 0（双侧单样本 t 检验）",
                 "role": "supplementary",
                 "method": "one_sample_ttest",
                 "variables": ["灵敏度_d_prime"],
@@ -412,7 +453,7 @@ def _build_sdt_paradigm_contract(design: dict, paradigm: str, label: str) -> dic
                 "options": {"missing_strategy": "listwise", "confidence": 0.95, "test_value": 0},
             },
         ],
-        "recommended_power": {"method": "paired_t", "mode": "sample_size", "effect": 0.5, "alpha": 0.05, "power": 0.8},
+        "recommended_power": {"method": "", "note": "若主要指标是 d′ 与固定值的比较，当前规划器没有对应的单样本检验。请先明确研究假设，再选择适用的方法。"},
     }
 
 
@@ -457,7 +498,7 @@ def clean_jspsych_design(raw: dict) -> dict:
         "kind": "experiment",
         "engine": "jspsych_v8",
         "paradigm": paradigm,
-        "spec_version": 1,
+        "spec_version": 2,
         "title": title,
         "created_at": _stamp(),
         "canvas_theme": canvas_theme,
@@ -489,6 +530,9 @@ def clean_jspsych_design(raw: dict) -> dict:
             raise ValueError("每个正式区组至少应包含 2 个试次，请增加正式试次数或减少区组数")
         no_immediate_repeat = bool(d.get("no_immediate_repeat", True))
         custom_stimuli = _clean_custom_stimuli(d.get("custom_stimuli"), "stroop")
+        _validate_ink_mapping(colors, custom_stimuli)
+        if custom_stimuli:
+            no_immediate_repeat = False
         result = {
             **base,
             "instructions": instructions,
@@ -499,7 +543,7 @@ def clean_jspsych_design(raw: dict) -> dict:
             "blocks": blocks,
             "no_immediate_repeat": no_immediate_repeat,
             "custom_stimuli": custom_stimuli,
-            "randomization": {"mode": "block_balanced", "no_immediate_repeat": no_immediate_repeat},
+            "randomization": {"mode": "word_list" if custom_stimuli else "block_balanced", "no_immediate_repeat": no_immediate_repeat},
         }
         result["design_contract"] = build_stroop_contract(result)
         return result
@@ -515,6 +559,8 @@ def clean_jspsych_design(raw: dict) -> dict:
         practice_trials = _int_in(d.get("practice_trials", 12), "练习试次数", 0, 80)
         formal_trials = _int_in(d.get("formal_trials", 96), "正式试次数", 8, 600)
         blocks = _int_in(d.get("blocks", 2), "实验区组数", 1, 12)
+        if d.get("include_neutral") and formal_trials < blocks * 3:
+            raise ValueError("包含中性条件时，每个正式区组至少需要 3 个试次")
         if formal_trials < blocks * 2:
             raise ValueError("每个区组至少需 2 个试次")
         result = {
@@ -562,6 +608,9 @@ def clean_jspsych_design(raw: dict) -> dict:
         return result
 
     if paradigm == "n_back":
+        stimulus_ms = _int_in(d.get("stimulus_ms", min(500, timeout_ms)), "刺激呈现时长（毫秒）", 200, 3000)
+        if stimulus_ms > timeout_ms:
+            raise ValueError("刺激呈现时长不能超过最长反应时限")
         n_level = _int_in(d.get("n_level", 2), "N-back 负荷阶数", 1, 3)
         instructions = str(
             d.get(
@@ -572,9 +621,9 @@ def clean_jspsych_design(raw: dict) -> dict:
         raw_letters = d.get("letters") or DEFAULT_NBACK_LETTERS
         if not isinstance(raw_letters, list) or not 4 <= len(raw_letters) <= 20:
             raise ValueError("N-back 刺激字符池需包含 4 至 20 个不同字符")
-        letters = [str(ch).strip()[:4] for ch in raw_letters if str(ch).strip()]
-        if len(set(letters)) < 4:
-            raise ValueError("N-back 刺激字符池至少需要 4 个不重复字符")
+        letters = [str(ch).strip() for ch in raw_letters]
+        if len(set(letters)) != len(letters) or any(len(ch) != 1 for ch in letters):
+            raise ValueError("N-back 每个刺激须为单个字符且不能重复")
         target_key = _clean_key(d.get("target_key", "j"), "目标按键")
         nontarget_key = _clean_key(d.get("nontarget_key", "f"), "非目标按键", allow_none=True)
         if nontarget_key and nontarget_key == target_key:
@@ -592,7 +641,7 @@ def clean_jspsych_design(raw: dict) -> dict:
             "target_ratio": _float_in(d.get("target_ratio", 0.3), "目标比例", 0.2, 0.5),
             "target_key": target_key,
             "nontarget_key": nontarget_key,
-            "stimulus_ms": _int_in(d.get("stimulus_ms", 500), "刺激呈现时长（毫秒）", 200, 3000),
+            "stimulus_ms": stimulus_ms,
             "practice_trials": practice_trials,
             "formal_trials": formal_trials,
             "blocks": blocks,
@@ -610,8 +659,13 @@ def clean_jspsych_design(raw: dict) -> dict:
     if old_key == new_key:
         raise ValueError("旧词与新词按键不能相同")
     custom_stimuli = _clean_custom_stimuli(d.get("custom_stimuli"), "recognition")
+    for idx, item in enumerate(custom_stimuli, 1):
+        if item.get("correct_key") and item["correct_key"] != (old_key if item["item_type"] == "old" else new_key):
+            raise ValueError(f"第 {idx} 条刺激按键与新旧词映射不一致")
     study_duration_ms = _int_in(d.get("study_duration_ms", 1200), "学习阶段单词时长（毫秒）", 400, 5000)
-    n_words = len(custom_stimuli) if custom_stimuli else 24
+    from .paradigms import DEFAULT_RECOGNITION_WORDS
+
+    items = custom_stimuli or DEFAULT_RECOGNITION_WORDS
     result = {
         **base,
         "instructions": instructions,
@@ -619,8 +673,8 @@ def clean_jspsych_design(raw: dict) -> dict:
         "new_key": new_key,
         "study_duration_ms": study_duration_ms,
         "custom_stimuli": custom_stimuli,
-        "practice_trials": n_words // 2,
-        "formal_trials": n_words,
+        "practice_trials": sum(item["item_type"] == "old" for item in items),
+        "formal_trials": len(items),
         "blocks": 1,
         "randomization": {"mode": "study_test_shuffle"},
     }

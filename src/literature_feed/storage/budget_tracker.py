@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import stat
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -19,7 +20,11 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Dict, List, Optional
 
+from src.utils.atomic_files import atomic_write_bytes
+from src.utils.cache_manager import _is_link
 from ..paths import BUDGET_PATH, ensure_dirs
+
+_MAX_BUDGET_BYTES = 5 * 1024 * 1024
 
 
 # 价格快照（USD / 1M token）；2026-05 估算，价格变动手动改
@@ -94,29 +99,28 @@ class BudgetTracker:
     # ------------------------------------------------------------------ #
 
     def _load(self) -> Dict[str, Any]:
-        if not self.path.exists():
-            return {"version": 1, "buckets": {}}
+        default = {"version": 1, "buckets": {}}
+        if _is_link(self.path.parent) or _is_link(self.path) or not self.path.exists():
+            return default
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {"version": 1, "buckets": {}}
+            with open(self.path, "rb") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    return default
+                raw = f.read(_MAX_BUDGET_BYTES + 1)
+            if len(raw) > _MAX_BUDGET_BYTES:
+                return default
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else default
+        except (OSError, json.JSONDecodeError, ValueError):
+            return default
 
     def _save(self, data: Dict[str, Any]) -> None:
-        # 原子写：临时文件 + os.replace
-        tmp = tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", delete=False,
-            dir=str(self.path.parent), prefix=".llm_budget_", suffix=".tmp",
+        if _is_link(self.path.parent) or _is_link(self.path):
+            raise ValueError("预算文件路径不可为符号链接或目录联接。")
+        atomic_write_bytes(
+            self.path,
+            json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"),
         )
-        try:
-            json.dump(data, tmp, ensure_ascii=False, indent=2)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            tmp.close()
-            os.replace(tmp.name, self.path)
-        except Exception:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp.name)
-            raise
 
     @staticmethod
     def _current_month() -> str:

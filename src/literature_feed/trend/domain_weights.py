@@ -20,14 +20,19 @@ YAML schema (data/literature_feed/domain_weights.yaml)::
 from __future__ import annotations
 
 import logging
+import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
+
+from src.utils.cache_manager import _is_link
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MULTIPLIER = 1.5
 _DEFAULT_WEIGHT = 1.0
+_MAX_YAML_BYTES = 5 * 1024 * 1024
 _DOMAINS = ("IO", "HR", "OB")
 
 # v6.0：心理学 6 大子学科默认加权预设（面向全学科本硕用户，保留 IO/HR/OB 默认兼容）
@@ -100,11 +105,25 @@ class DomainWeights:
             import yaml
         except ImportError as exc:
             raise RuntimeError("缺少 PyYAML，无法加载 domain_weights.yaml") from exc
-        if not Path(path).exists():
-            logger.warning("domain_weights.yaml 不存在，使用空词表：%s", path)
+        p = Path(path)
+        if _is_link(p.parent) or _is_link(p) or not p.exists():
+            logger.warning("domain_weights.yaml 不存在或为链接，使用空词表：%s", p)
             return cls.empty()
-        with open(path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+        try:
+            with open(p, "rb") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    return cls.empty()
+                raw = f.read(_MAX_YAML_BYTES + 1)
+            if len(raw) > _MAX_YAML_BYTES:
+                logger.warning("domain_weights.yaml 超过大小上限，使用空词表：%s", p)
+                return cls.empty()
+            data = yaml.safe_load(raw.decode("utf-8")) or {}
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            logger.warning("domain_weights.yaml 读取失败，使用空词表：%s（%s）", p, exc)
+            return cls.empty()
+        if not isinstance(data, dict):
+            logger.warning("domain_weights.yaml 顶层不是映射，使用空词表：%s", p)
+            return cls.empty()
         return cls.from_mapping(data)
 
     @classmethod

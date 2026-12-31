@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from datetime import datetime, timezone
 
 from .stroop import (
@@ -132,7 +133,14 @@ def generate_flanker_schedule(design: dict, seed: int, *, quick_pilot: bool = Fa
     ]
 
     def build_block(count: int, block: int, practice: bool, start_idx: int) -> list[dict]:
-        if include_neutral:
+        if design.get("spec_version", 1) >= 2:
+            n_neut = int(math.floor(count / 3 + 0.5)) if include_neutral and count >= 3 else 0
+            directional = count - n_neut
+            n_cong = int(math.floor(directional * design["congruent_ratio"] + 0.5))
+            if directional >= 2:
+                n_cong = max(1, min(directional - 1, n_cong))
+            n_incong = directional - n_cong
+        elif include_neutral:
             n_cong = int(math.floor(count / 3.0 + 0.5))
             n_incong = int(math.floor(count / 3.0 + 0.5))
             n_neut = max(0, count - n_cong - n_incong)
@@ -242,7 +250,12 @@ def generate_nback_schedule(design: dict, seed: int, *, quick_pilot: bool = Fals
         eligible = max(0, count - n_level)
         n_targets = int(math.floor(eligible * design["target_ratio"] + 0.5))
         n_targets = max(0, min(eligible, n_targets))
-        flags = [False] * n_level + _shuffle([True] * n_targets + [False] * (eligible - n_targets), rng)
+        prefix = n_level
+        if design.get("spec_version", 1) >= 2:
+            prefix = min(n_level, count)
+            if eligible >= 2:
+                n_targets = max(1, n_targets)
+        flags = [False] * prefix + _shuffle([True] * n_targets + [False] * (eligible - n_targets), rng)
         seq: list[str] = []
         out = []
         for offset, is_target in enumerate(flags):
@@ -402,20 +415,32 @@ def check_experiment_design(design: dict, seed: int = 2026) -> dict:
     formal = [t for t in schedule if not t["practice"]]
     avg_iti = (design.get("iti_min_ms", 500) + design.get("iti_max_ms", 800)) / 2.0
     avg_trial_ms = design.get("fixation_ms", 500) + min(850, design.get("timeout_ms", 2000) * 0.45) + avg_iti
-    estimated_minutes = round((len(schedule) * avg_trial_ms + 30000) / 60000.0, 1)
+    duration_ms = len(schedule) * avg_trial_ms
+    if paradigm == "custom_blocks":
+        duration_ms = sum(
+            t["fixation_ms"] + min(850, t["timeout_ms"] * 0.45) + t["iti_ms"]
+            for t in schedule
+        )
+    estimated_minutes = round((duration_ms + 30000) / 60000.0, 1)
 
     blocks = []
     block_ids = sorted({t["block"] for t in formal})
     for b in block_ids:
         bt = [t for t in formal if t["block"] == b]
+        counts = Counter(t["condition"] for t in bt)
         c_n = sum(1 for t in bt if t.get("congruency") in ("congruent", "target"))
+        n_neutral = counts["中性"] if paradigm == "flanker" else 0
         blocks.append(
             {
                 "block": b,
                 "total": len(bt),
                 "congruent": c_n,
-                "incongruent": len(bt) - c_n,
-                "adjacent_repeats": 0,
+                "incongruent": len(bt) - c_n - n_neutral,
+                "neutral": n_neutral,
+                "condition_counts": dict(counts),
+                "adjacent_repeats": sum(
+                    a["word_label"] == b["word_label"] for a, b in zip(bt, bt[1:])
+                ),
             }
         )
 
@@ -440,10 +465,14 @@ def check_experiment_design(design: dict, seed: int = 2026) -> dict:
         warnings.append(
             f"已载入 {len(design.get('custom_stimuli') or [])} 条自定义刺激词（情绪/自定义 Stroop 模式）。"
         )
+    elif paradigm == "flanker" and design.get("include_neutral"):
+        if design.get("spec_version", 1) >= 2:
+            warnings.append("中性试次约占各区组的三分之一。一致比例仅用于其余试次，按区组取整并保留各条件。")
     elif paradigm == "go_nogo":
-        warnings.append("No-Go 试次要求抑制不按键；正确抑制、遗漏、虚报与击中由服务端自动判定并支持逐被试 d' 计算。")
+        go_count = sum(t["condition"] == "Go" for t in formal)
+        warnings.append(f"Go 按区组取整，实占 {go_count / len(formal):.1%}。No-Go 试次不按键才算正确抑制。")
     elif paradigm == "n_back":
-        warnings.append(f"每区组前 {design['n_level']} 个试次为起始参考项（非目标），后续按目标比例生成序列。")
+        warnings.append(f"每区组前 {design['n_level']} 个试次按非目标作答并计分，后续试次按目标比例取整。")
     elif paradigm == "recognition":
         warnings.append(f"包含 {len(practice)} 个学习阶段旧词与 {len(formal)} 个测验阶段新旧混合词，自动支持逐被试 d'/c 计算。")
 
@@ -453,6 +482,7 @@ def check_experiment_design(design: dict, seed: int = 2026) -> dict:
         "practice_trials": len(practice),
         "formal_trials": len(formal),
         "blocks": blocks,
+        "condition_counts": dict(Counter(t["condition"] for t in formal)),
         "estimated_minutes": estimated_minutes,
         "contrast": contrast,
         "warnings": warnings,
@@ -476,7 +506,6 @@ def generate_synthetic_experiment_receipts(
 
     rng = mulberry32(seed)
     keys = sorted(allowed_keys_for_design(design))
-    timeout_ms = design.get("timeout_ms", 2000)
     receipts = []
 
     def gauss_approx() -> float:
@@ -496,6 +525,7 @@ def generate_synthetic_experiment_receipts(
         total_elapsed = 0.0
 
         for t in schedule[:limit]:
+            timeout_ms = t.get("timeout_ms", design.get("timeout_ms", 2000))
             if t.get("phase") == "study":
                 rt = float(design.get("study_duration_ms", 1200))
                 response = None
@@ -561,4 +591,14 @@ def generate_synthetic_experiment_receipts(
                 "trials": trial_records,
             }
         )
+        if paradigm == "custom_blocks":
+            from .custom_blocks import stage_boundaries
+
+            receipts[-1]["stage_events"] = [
+                {
+                    "stage_id": stage["id"], "kind": stage["kind"], "after_trials": pos,
+                    "answers": {i["id"]: (i["min"] + i["max"]) // 2 for i in stage.get("items", [])},
+                }
+                for pos, stage in stage_boundaries(design, schedule) if pos <= limit
+            ]
     return receipts

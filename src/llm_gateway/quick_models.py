@@ -14,9 +14,14 @@ Kimi K2.6 / Claude Opus 4.8）封装成统一接口，UI 端只需要一个 sele
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from src.utils.cache_manager import _is_link
+
+_MAX_ENV_LOCAL_BYTES = 256 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -101,12 +106,22 @@ def load_env_local(force: bool = False) -> Dict[str, str]:
     """
     out: Dict[str, str] = {}
     for path in _candidate_env_paths():
-        if not path.exists():
+        if _is_link(path) or not path.exists():
             continue
         try:
-            text = path.read_text(encoding="utf-8")
+            with open(path, "rb") as f:
+                st = os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_ENV_LOCAL_BYTES:
+                    continue
+                raw = f.read(_MAX_ENV_LOCAL_BYTES + 1)
+        except OSError:
+            continue
+        if len(raw) > _MAX_ENV_LOCAL_BYTES:
+            continue
+        try:
+            text = raw.decode("utf-8")
         except UnicodeDecodeError:
-            text = path.read_text(encoding="utf-8-sig", errors="replace")
+            text = raw.decode("utf-8-sig", errors="replace")
         for raw in text.splitlines():
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:

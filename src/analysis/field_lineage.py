@@ -28,10 +28,14 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import random
+import stat
 from dataclasses import dataclass, field as dc_field
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
+
+from src.utils.cache_manager import _is_link
 
 LINEAGE_VERSION = "psy-analysis/field-lineage/v1"
 
@@ -676,6 +680,55 @@ class TraceProbe:
     raw_row: Mapping[str, str] | None = None
 
 
+_MAX_LINEAGE_JSON_BYTES = 5 * 1024 * 1024
+_MAX_LINEAGE_CSV_BYTES = 100 * 1024 * 1024
+
+
+def _invalid_row(row: object) -> bool:
+    return not isinstance(row, int) or isinstance(row, bool) or row < 0
+
+
+def _read_lineage_json(path: Path) -> dict | None:
+    if _is_link(path):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
+            raw = fh.read(_MAX_LINEAGE_JSON_BYTES + 1)
+        if len(raw) > _MAX_LINEAGE_JSON_BYTES:
+            return None
+        meta = json.loads(raw.decode("utf-8"))
+        return meta if isinstance(meta, dict) else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _stream_csv_row(
+    path: Path, row: int
+) -> tuple[list[str], int, dict[str, str] | None, str | None]:
+    if _is_link(path):
+        return [], 0, None, f"{path.name} 不可为符号链接或目录联接"
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return [], 0, None, f"{path.name} 必须为常规文件"
+            if st.st_size > _MAX_LINEAGE_CSV_BYTES:
+                return [], 0, None, f"{path.name} 超过大小上限"
+            reader = csv.DictReader(fh)
+            header = list(reader.fieldnames or [])
+            target: dict[str, str] | None = None
+            total_rows = 0
+            for idx, rec in enumerate(reader):
+                total_rows += 1
+                if idx == row:
+                    target = dict(rec)
+            return header, total_rows, target, None
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        return [], 0, None, f"{path.name} 读取失败：{exc}"
+
+
 def trace_archive_dir(archive_dir: Path | str, field: str = "alpha",
                       *, row: int = 0) -> TraceProbe:
     """从一个归档目录回溯：params.json（登记了 file_name／columns／行数列数）→ data.csv 的一行。
@@ -694,20 +747,28 @@ def trace_archive_dir(archive_dir: Path | str, field: str = "alpha",
         return TraceProbe(field, spec.spec_id, spec.chain(), False,
                           f"登记的载体是 {src.source_id}（{src.description}）——"
                           "不对应任何一条原始记录，本探针不判通过")
+    if _invalid_row(row):
+        return TraceProbe(field, spec.spec_id, spec.chain(), False,
+                          f"无效行号 {row!r}，行号必须为非负整数")
+    if _is_link(d) or _is_link(params_path) or _is_link(data_path):
+        return TraceProbe(field, spec.spec_id, spec.chain(), False,
+                          f"{d} 含符号链接或目录联接，已拒绝回溯")
     if not params_path.is_file() or not data_path.is_file():
         return TraceProbe(field, spec.spec_id, spec.chain(), False,
                           f"{d} 缺 params.json 或 data.csv，回溯断链")
-    meta = json.loads(params_path.read_text(encoding="utf-8"))
-    with data_path.open("r", encoding="utf-8-sig", newline="") as fh:
-        reader = csv.DictReader(fh)
-        header = reader.fieldnames or []
-        rows = list(reader)
-    if not rows or row >= len(rows):
+    meta = _read_lineage_json(params_path)
+    if meta is None:
         return TraceProbe(field, spec.spec_id, spec.chain(), False,
-                          f"data.csv 无第 {row} 行（共 {len(rows)} 行）")
+                          f"{params_path} 格式无效或超过大小上限，回溯断链")
+    header, total_rows, target, err = _stream_csv_row(data_path, row)
+    if err is not None:
+        return TraceProbe(field, spec.spec_id, spec.chain(), False, err)
+    if target is None:
+        return TraceProbe(field, spec.spec_id, spec.chain(), False,
+                          f"data.csv 无第 {row} 行（共 {total_rows} 行）")
     detail = (f"结果字段 {field} ← 归档 {d.name} ← 原件名 {meta.get('file_name')!r}"
               f"（登记列 {len(header)} 个／原始行数 {meta.get('n_rows')}）← 第 {row} 行原始记录")
-    return TraceProbe(field, spec.spec_id, spec.chain(), True, detail, dict(rows[row]))
+    return TraceProbe(field, spec.spec_id, spec.chain(), True, detail, target)
 
 
 def trace_project_dir(project_dir: Path | str, field: str = "alpha",
@@ -716,7 +777,6 @@ def trace_project_dir(project_dir: Path | str, field: str = "alpha",
 
     spec = spec_for(field)
     d = Path(project_dir)
-    data_path = d / data_file
     if spec is None:
         return TraceProbe(field, None, [], False, "登记表内无该字段的溯源规范")
     src = RAW_SOURCES[spec.raw_source]
@@ -724,19 +784,46 @@ def trace_project_dir(project_dir: Path | str, field: str = "alpha",
         return TraceProbe(field, spec.spec_id, spec.chain(), False,
                           f"登记的载体是 {src.source_id}（{src.description}）——"
                           "不对应任何一条原始记录，本探针不判通过")
+    if _invalid_row(row):
+        return TraceProbe(field, spec.spec_id, spec.chain(), False,
+                          f"无效行号 {row!r}，行号必须为非负整数")
+    if not isinstance(data_file, str) or not data_file.strip():
+        return TraceProbe(field, spec.spec_id, spec.chain(), False, "数据文件名无效")
+    rel = Path(data_file)
+    if rel.is_absolute() or rel.drive or ".." in rel.parts or not rel.parts:
+        return TraceProbe(field, spec.spec_id, spec.chain(), False,
+                          f"数据文件路径不合法：{data_file!r}")
+    if _is_link(d):
+        return TraceProbe(field, spec.spec_id, spec.chain(), False,
+                          f"{d} 为符号链接或目录联接，已拒绝回溯")
+    cur = d
+    for part in rel.parts:
+        cur = cur / part
+        if _is_link(cur):
+            return TraceProbe(field, spec.spec_id, spec.chain(), False,
+                              f"{cur} 为符号链接或目录联接，已拒绝回溯")
+    data_path = d / rel
+    try:
+        resolved_root = d.resolve()
+        resolved_data = data_path.resolve()
+        if resolved_data == resolved_root or not resolved_data.is_relative_to(resolved_root):
+            return TraceProbe(field, spec.spec_id, spec.chain(), False,
+                              f"数据文件路径超出项目目录：{data_file!r}")
+    except OSError:
+        return TraceProbe(field, spec.spec_id, spec.chain(), False,
+                          f"{data_path} 无法解析路径，回溯断链")
     if not data_path.is_file():
         return TraceProbe(field, spec.spec_id, spec.chain(), False,
                           f"{data_path} 不存在，回溯断链")
-    with data_path.open("r", encoding="utf-8-sig", newline="") as fh:
-        reader = csv.DictReader(fh)
-        header = reader.fieldnames or []
-        rows = list(reader)
-    if not rows or row >= len(rows):
+    header, total_rows, target, err = _stream_csv_row(data_path, row)
+    if err is not None:
+        return TraceProbe(field, spec.spec_id, spec.chain(), False, err)
+    if target is None:
         return TraceProbe(field, spec.spec_id, spec.chain(), False,
-                          f"{data_path.name} 无第 {row} 行（共 {len(rows)} 行）")
-    detail = (f"结果字段 {field} ← {data_path}（表头 {len(header)} 列 × {len(rows)} 行）"
+                          f"{data_path.name} 无第 {row} 行（共 {total_rows} 行）")
+    detail = (f"结果字段 {field} ← {data_path}（表头 {len(header)} 列 × {total_rows} 行）"
               f"← 第 {row} 行原始记录")
-    return TraceProbe(field, spec.spec_id, spec.chain(), True, detail, dict(rows[row]))
+    return TraceProbe(field, spec.spec_id, spec.chain(), True, detail, target)
 
 
 __all__ = [

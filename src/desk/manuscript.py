@@ -8,6 +8,7 @@ from fastapi.responses import Response
 
 from src.desk.publication import (
     all_runs,
+    analysis_reference_issue,
     clean_entry,
     draft_sections,
     draft_targets,
@@ -20,6 +21,11 @@ from src.desk.publication import (
     stale_run,
 )
 from src.desk.publication_lineage import ROLE_LABELS, reference_roles, run_lineage
+from src.desk.publication_refs import (
+    preserve_cited_entries,
+    reject_new_citation_conflicts,
+)
+from src.desk.table_download import attachment
 from src.utils.privacy_ethics import export_pre_check
 
 router = APIRouter()
@@ -33,6 +39,13 @@ def checked_text(value, limit=200000):
     if not isinstance(value, str) or len(value) > limit:
         raise ValueError("文本格式不正确或内容过长。")
     return value
+
+
+def _revision(body: dict) -> int:
+    rev = body.get("revision")
+    if type(rev) is not int or rev < 0:
+        raise ValueError("项目版本号无效。")
+    return rev
 
 
 @router.get("/projects/{pid}/paper/status")
@@ -63,7 +76,7 @@ def save_paper(pid: str, body: dict, request: Request):
             title=title, sections=sections, reference_style=style, edited_at=now()
         )
 
-    return service(request).mutate(pid, body["revision"], change)
+    return service(request).mutate(pid, _revision(body), change)
 
 
 @router.post("/projects/{pid}/paper/refs")
@@ -91,12 +104,10 @@ def refs(pid: str, body: dict, request: Request):
                 raise ValueError("请选择已采用的分析和有效引用角色。")
             roles[rid] = body["role"]
         elif action in {"add", "replace"}:
-            if (
-                not candidate
-                or candidate.get("stale")
-                or candidate.get("status") != "success"
-            ):
+            if not candidate:
                 raise ValueError("只能引用成功且数据版本有效的分析。")
+            if issue := analysis_reference_issue(candidate, stale=candidate["stale"]):
+                raise ValueError(issue)
             if action == "replace":
                 old = body.get("replace_id")
                 if old not in current:
@@ -121,19 +132,21 @@ def refs(pid: str, body: dict, request: Request):
             key: value for key, value in roles.items() if key in paper["refs"]
         }
 
-    return service(request).mutate(pid, body["revision"], change)
+    return service(request).mutate(pid, _revision(body), change)
 
 
 @router.post("/projects/{pid}/paper/ack")
 def acknowledge(pid: str, body: dict, request: Request):
     def change(p):
         s = paper_status(p)
+        if s["ambiguous_citations"]:
+            raise ValueError("正文含文献引用标记冲突，请核对文献库和正文。")
         if s["issues"] or s["missing_citations"]:
             raise ValueError("请先修复失效分析或缺失文献，才能确认论文。")
         p.setdefault("paper", {})["review_fingerprint"] = s["fingerprint"]
         p["paper"]["reviewed_at"] = now()
 
-    return service(request).mutate(pid, body["revision"], change)
+    return service(request).mutate(pid, _revision(body), change)
 
 
 @router.post("/projects/{pid}/paper/draft")
@@ -147,7 +160,7 @@ def draft(pid: str, body: dict, request: Request):
                 sections[key] = text
         paper["generated_at"] = now()
 
-    return service(request).mutate(pid, body["revision"], change)
+    return service(request).mutate(pid, _revision(body), change)
 
 
 def _source(project, rid):
@@ -208,17 +221,10 @@ def run_figures(pid: str, rid: str, request: Request):
 @router.post("/projects/{pid}/exports/{fmt}")
 def export(pid: str, fmt: str, body: dict, request: Request):
     project = service(request).get(pid)
-    if project["revision"] != body.get("revision"):
+    if project["revision"] != _revision(body):
         raise ValueError("项目已更新，请刷新后导出。")
     payload, media, name = export_file(project, fmt)
-    return Response(
-        payload,
-        media_type=media,
-        headers={
-            "Content-Disposition": f'attachment; filename="{name}"',
-            "Cache-Control": "no-store",
-        },
-    )
+    return attachment(payload, name, media)
 
 
 @router.get("/projects/{pid}/literature/preview")
@@ -238,17 +244,10 @@ def literature(pid: str, request: Request):
 @router.post("/projects/{pid}/literature/export/{fmt}")
 def literature_download(pid: str, fmt: str, body: dict, request: Request):
     p = service(request).get(pid)
-    if p["revision"] != body.get("revision"):
+    if p["revision"] != _revision(body):
         raise ValueError("文献库已更新，请刷新后再导出。")
     payload, media, filename = export_literature(p, fmt)
-    return Response(
-        payload,
-        media_type=media,
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "Cache-Control": "no-store",
-        },
-    )
+    return attachment(payload, filename, media)
 
 
 @router.post("/projects/{pid}/literature/add")
@@ -256,8 +255,8 @@ def add_entry(pid: str, body: dict, request: Request):
     entry = clean_entry(body.get("entry", {}))
 
     def change(p):
-        entries = literature_entries(p)
-        p["literature"] = entries
+        previous = literature_entries(p)
+        entries = previous.copy()
         existing = next(
             (i for i, e in enumerate(entries) if e["id"] == entry["id"]), None
         )
@@ -270,8 +269,11 @@ def add_entry(pid: str, body: dict, request: Request):
             entries.append(entry)
         else:
             entries[existing] = entry
+        reject_new_citation_conflicts(previous, entries)
+        preserve_cited_entries(p.get("paper", {}).get("sections", {}), previous, entries)
+        p["literature"] = entries
 
-    return service(request).mutate(pid, body["revision"], change)
+    return service(request).mutate(pid, _revision(body), change)
 
 
 @router.post("/projects/{pid}/literature/import")
@@ -289,7 +291,7 @@ def import_entries(pid: str, body: dict, request: Request):
         review = review_import(p, text, fmt)
         append_selected(p, review, body.get("selected"))
 
-    return service(request).mutate(pid, body["revision"], change)
+    return service(request).mutate(pid, _revision(body), change)
 
 
 @router.post("/projects/{pid}/literature/review")
@@ -297,7 +299,7 @@ def review_entries(pid: str, body: dict, request: Request):
     from src.desk.literature_review import review_import
 
     p = service(request).get(pid)
-    if p["revision"] != body.get("revision"):
+    if p["revision"] != _revision(body):
         raise ValueError("文献库已更新，请刷新后重新预览。")
     return review_import(
         p, checked_text(body.get("text", ""), 2_000_000), body.get("format", "ris")
@@ -307,8 +309,9 @@ def review_entries(pid: str, body: dict, request: Request):
 @router.post("/projects/{pid}/literature/remove")
 def remove_entry(pid: str, body: dict, request: Request):
     def change(p):
-        p["literature"] = [
-            e for e in literature_entries(p) if e["id"] != body.get("id")
-        ]
+        previous = literature_entries(p)
+        kept = [e for e in previous if e["id"] != body.get("id")]
+        preserve_cited_entries(p.get("paper", {}).get("sections", {}), previous, kept)
+        p["literature"] = kept
 
-    return service(request).mutate(pid, body["revision"], change)
+    return service(request).mutate(pid, _revision(body), change)

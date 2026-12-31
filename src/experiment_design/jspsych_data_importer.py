@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 import pandas as pd
 
 from src.data.tabular import check_header, read_csv
-from src.data.trial_records import DECODER, RecordColumns, read_trial_frame
+from src.data.trial_records import DECODER, NESTED_PARTICIPANT_COLUMNS, RecordColumns, read_trial_frame
 
 
 # jsPsych v7 典型列名映射
@@ -463,7 +463,8 @@ def _flatten_json_data_column(df: pd.DataFrame, warnings: List[str]) -> pd.DataF
         warnings.append(f"{len(collisions)} 个展开字段与已有列重名，已保留原列和原始 data。")
     if not expanded.columns:
         return df
-    return pd.concat([df, expanded.frame(index=df.index)], axis=1)
+    nested = expanded.frame(index=df.index, identifier_columns=NESTED_PARTICIPANT_COLUMNS)
+    return pd.concat([df, nested], axis=1)
 
 
 def _drop_empty_trials(df: pd.DataFrame, warnings: List[str]) -> pd.DataFrame:

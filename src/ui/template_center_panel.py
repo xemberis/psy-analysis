@@ -6,6 +6,30 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
+from pathlib import Path
+from src.utils.cache_manager import _is_link
+
+_MAX_TEMPLATE_FILE_BYTES = 5 * 1024 * 1024
+
+
+def _read_template_bytes(path: Path, limit: int | None = None) -> bytes:
+    """有界读取模板资产文件，拒绝符号链接、目录联接与非普通文件。"""
+    cap = _MAX_TEMPLATE_FILE_BYTES if limit is None else limit
+    p = Path(path)
+    if _is_link(p.parent) or _is_link(p):
+        raise ValueError("模板文件不可为符号链接或目录联接。")
+    with open(p, "rb") as f:
+        st_res = os.fstat(f.fileno())
+        if not stat.S_ISREG(st_res.st_mode):
+            raise ValueError("模板文件必须为常规文件。")
+        if st_res.st_size > cap:
+            raise ValueError("模板文件超过大小上限。")
+        raw = f.read(cap + 1)
+    if len(raw) > cap:
+        raise ValueError("模板文件超过大小上限。")
+    return raw
 import pandas as pd
 import streamlit as st
 
@@ -94,7 +118,10 @@ def _render_template_detail(tpl: ProjectTemplate, session_state: dict):
     readme_path = tpl.get_path() / "README.md"
     if readme_path.exists():
         with st.expander("模板说明文档", expanded=False):
-            st.markdown(readme_path.read_text(encoding="utf-8"))
+            try:
+                st.markdown(_read_template_bytes(readme_path).decode("utf-8"))
+            except (OSError, ValueError, UnicodeDecodeError):
+                pass
 
     st.markdown("---")
     st.markdown("**包含资产**: 样例数据 · 论文骨架 · 证据种子 · 配置文件")
@@ -122,14 +149,16 @@ def _create_project(tpl: ProjectTemplate, session_state: dict, *, preview=None):
         config = None
         config_path = template_path / "template_config.json"
         if config_path.exists():
-            with open(config_path, encoding="utf-8") as f:
-                config = json.load(f)
+            config = json.loads(_read_template_bytes(config_path).decode("utf-8"))
+            if not isinstance(config, dict):
+                raise ValueError("模板配置文件格式无效。")
 
         evidence_seeds = None
         evidence_path = template_path / "evidence_seeds.json"
         if evidence_path.exists():
-            with open(evidence_path, encoding="utf-8") as f:
-                evidence_seeds = json.load(f)
+            evidence_seeds = json.loads(_read_template_bytes(evidence_path).decode("utf-8"))
+            if not isinstance(evidence_seeds, (dict, list)):
+                raise ValueError("模板证据种子文件格式无效。")
 
         inspector = None
         meta = None

@@ -238,7 +238,7 @@ def catalog():
                     required=True,
                     example='["一致", "不一致"]',
                 ),
-                confidence,
+                dict(confidence, label="简单比较的同时置信水平"),
             ],
         ),
     ]
@@ -391,11 +391,15 @@ def _levels(series, configured=None):
             for v in configured
         ):
             raise ValueError("类别顺序应为无缺失、无重复的类别列表。")
+        if any(isinstance(value, str) and not value.strip() for value in configured):
+            raise ValueError("空白标签表示缺失，不能作为类别顺序中的零频类别。")
+        # Python's equality makes True == 1. The labels are distinct categories.
+        keys = {(pd.api.types.is_bool(value), value) for value in configured}
         if (
             not pd.Index(configured).is_unique
-            or not pd.Index(values).isin(configured).all()
+            or any((pd.api.types.is_bool(value), value) not in keys for value in values)
         ):
-            raise ValueError("类别顺序必须包含全部观测类别，且不能重复。")
+            raise ValueError("类别顺序必须包含全部观测类别，类别类型须一致，且不能重复。")
         return list(configured)
     if configured is not None and not isinstance(configured, list):
         raise ValueError("类别顺序应为列表。")
@@ -586,6 +590,8 @@ def _point(df, definition, variables, groups, options):
     from src.analysis.correlation import point_biserial_corr
     from src.analysis.correlation_math import fisher_limits
 
+    from .tables import _preview_cell
+
     dv, iv = variables[0], groups[0]
     clean = _clean(df, [dv, iv], [dv])
     if len(clean) < 3 or clean[dv].nunique() < 2 or clean[iv].nunique() != 2:
@@ -596,6 +602,8 @@ def _point(df, definition, variables, groups, options):
     result = point_biserial_corr(clean, dv, iv, confidence=confidence)
     levels = result.binary_levels
     binary = clean[iv].map({levels[0]: 0, levels[1]: 1}).to_numpy(dtype=float)
+    # Keep the numerical mapping intact and preserve its original labels in the UI.
+    display_levels = [_preview_cell(level, identifier=True) for level in levels]
     raw = pointbiserialr(binary, clean[dv].to_numpy(dtype=float))
     if not np.isfinite([raw.statistic, raw.pvalue]).all():
         raise ValueError("相关检验未得到有限结果，请检查变量和样本。")
@@ -613,7 +621,7 @@ def _point(df, definition, variables, groups, options):
         ["原类别", "编码", "N", "均值", "SD"],
         [
             [
-                level,
+                display_levels[i],
                 i,
                 int(clean[iv].eq(level).sum()),
                 clean.loc[clean[iv].eq(level), dv].mean(),
@@ -629,7 +637,7 @@ def _point(df, definition, variables, groups, options):
         {
             "method": definition["id"],
             "confidence": confidence,
-            "binary_order": list(levels),
+            "binary_order": display_levels,
             "missing_strategy": "listwise",
         },
         [table, coding],
@@ -964,6 +972,8 @@ def _mixed(df, definition, variables, groups, options):
     if not np.isfinite(effects[["f", "p", "report_p"]].to_numpy()).all():
         raise ValueError("混合设计检验没有有限的 F 或 p，请检查残差和样本变异。")
     within_label = within or "测量条件"
+    if within_label == between:
+        within_label = "组内测量条件"
     names = {
         "between": between,
         "within": within_label,
@@ -1177,6 +1187,11 @@ def _gg_epsilon(cov_matrix, df1: int) -> float:
 
     if df1 <= 1:
         return 1.0
+    # Epsilon is scale-free. Normalize before squaring the covariance entries.
+    scale = float(np.max(np.abs(cov_matrix)))
+    if scale == 0:
+        return 1.0  # the corresponding zero-error effect is suppressed below
+    cov_matrix = cov_matrix / scale
     tr = float(np.trace(cov_matrix))
     tr_sq = float(np.trace(cov_matrix @ cov_matrix))
     if tr_sq <= 0 or not math.isfinite(tr) or not math.isfinite(tr_sq):
@@ -1185,13 +1200,54 @@ def _gg_epsilon(cov_matrix, df1: int) -> float:
     return float(max(1.0 / df1, min(1.0, eps)))
 
 
-def _two_way_rm_anova(df, definition, variables, options):
-    import numpy as np
-    import pandas as pd
-    from scipy import stats
+def two_way_rm_summary(n, table):
+    """Build new drafts from the original table, including pre-correction saved runs."""
+    effects = [dict(zip(table["columns"], row)) for row in table["rows"]]
+    if len(effects) != 3:
+        raise ValueError("双因素重复测量方差分析表缺少效应")
 
-    fa_name = str(options.get("factor_a_name") or "因素A").strip() or "因素A"
-    fb_name = str(options.get("factor_b_name") or "因素B").strip() or "因素B"
+    def describe(label, effect):
+        if effect["F"] is None or effect["GG 校正 p"] is None:
+            return f"{label}不可检验（误差方差不足）"
+        df1, df2 = effect["df1"], effect["df2"]
+        if df1 > 1:
+            eps = effect["GG ε"]
+            dfs = f"{df1 * eps:.4f}, {df2 * eps:.4f}"
+            label += "（GG 校正）"
+            p = effect["GG 校正 p"]
+        else:
+            dfs = f"{df1}, {df2}"
+            p = effect["原始 p"]
+        if not (0 <= p <= 1 and math.isfinite(effect["F"]) and effect["F"] >= 0):
+            raise ValueError("历史效应无有效的 F 或 p 值，请重新分析。")
+        # Avoid both p = 0 underflow and rounding a decision across .05.
+        p_text = "p < .001" if p < .001 else f"p = {p:.4g}"
+        if p != .05 and p_text == "p = 0.05":
+            p_text = "p < .05" if p < .05 else "p > .05"
+        return (f"{label} F({dfs}) = {effect['F']:.3f}, "
+                f"{p_text}, 偏 η² = {effect['偏 η²']:.3f}")
+
+    return f"完整被试 N = {n}。" + "；".join([
+        describe(f"{effects[0]['效应']} 主效应", effects[0]),
+        describe(f"{effects[1]['效应']} 主效应", effects[1]),
+        describe("交互效应", effects[2]),
+    ]) + "。"
+
+
+def within_design(variables, options):
+    """One unambiguous A-major column map shared by analysis and R export."""
+    def factor_name(key, default):
+        name = options.get(key)
+        if name is None:
+            return default
+        if not isinstance(name, str):
+            raise ValueError("因素名称应为文本。")
+        return name.strip() or default
+
+    fa_name = factor_name("factor_a_name", "因素A")
+    fb_name = factor_name("factor_b_name", "因素B")
+    if fa_name == fb_name:
+        raise ValueError("两个因素名称不能相同。")
     fa_levels = options.get("factor_a_levels")
     fb_levels = options.get("factor_b_levels")
     if (
@@ -1199,25 +1255,52 @@ def _two_way_rm_anova(df, definition, variables, options):
         or not isinstance(fb_levels, list)
         or len(fa_levels) < 2
         or len(fb_levels) < 2
-        or any(not str(x).strip() for x in fa_levels + fb_levels)
+        or any(isinstance(x, bool) or not isinstance(x, (str, int, float))
+               or (isinstance(x, float) and not math.isfinite(x))
+               or not str(x).strip() for x in fa_levels + fb_levels)
     ):
         raise ValueError("请为因素 A 与因素 B 各填写至少 2 个有效水平名称。")
     fa_levels = [str(x).strip() for x in fa_levels]
     fb_levels = [str(x).strip() for x in fb_levels]
     a, b = len(fa_levels), len(fb_levels)
+    if len(set(fa_levels)) != a or len(set(fb_levels)) != b:
+        raise ValueError("同一因素的水平名称不能重复，请检查条件列顺序。")
     if len(variables) != a * b:
         raise ValueError(
             f"所选列数（{len(variables)}）与 {fa_name}({a}) × {fb_name}({b}) = {a * b} 不一致，请按行优先顺序选择全部条件列。"
         )
 
-    work = df[variables].apply(pd.to_numeric, errors="coerce")
-    complete = work.dropna(axis=0, how="any")
+    confidence = _finite(options.get("confidence"), "置信水平", 0.95)
+    if not .8 <= confidence <= .999:
+        raise ValueError("置信水平应在 0.8 至 0.999 之间。")
+    return fa_name, fb_name, fa_levels, fb_levels, confidence
+
+
+def _two_way_rm_anova(df, definition, variables, options):
+    import numpy as np
+    from scipy import stats
+
+    fa_name, fb_name, fa_levels, fb_levels, confidence = within_design(variables, options)
+    a, b = len(fa_levels), len(fb_levels)
+    complete = _clean(df, variables, variables)
     n = len(complete)
     if n < 3:
         raise ValueError("完整观测被试不足 3 人，无法执行双因素重复测量方差分析。")
 
     raw = complete.to_numpy(dtype=float)
-    y = raw.reshape(n, a, b)
+    cells = raw.reshape(n, a, b)
+    # Center before forming contrasts so a common offset cannot dominate the
+    # roundoff bound. Compare squared residuals on the scale of the inputs.
+    with np.errstate(over="ignore"):
+        centered = cells - cells[0, 0, 0]
+        span = float(np.max(np.abs(centered)))
+    if span > math.sqrt(np.finfo(float).max / (64 * raw.size)) or (
+        0 < span < math.sqrt(np.finfo(float).tiny)
+    ):
+        raise ValueError("测量值范围超出平方和的计算精度，请换算单位后再分析。")
+    y = centered - centered.mean()
+    resolution = 32 * np.finfo(float).eps * float(np.max(np.abs(y)))
+    ss_floor = y.size * resolution ** 2
 
     grand = y.mean()
     m_s = y.mean(axis=(1, 2), keepdims=True)
@@ -1247,16 +1330,22 @@ def _two_way_rm_anova(df, definition, variables, options):
     eps_a = _gg_epsilon(np.cov((sa_mat @ pa.T), rowvar=False, ddof=1), df_a) if df_a > 1 else 1.0
     eps_b = _gg_epsilon(np.cov((sb_mat @ pb.T), rowvar=False, ddof=1), df_b) if df_b > 1 else 1.0
     pab = np.kron(pa, pb)
-    eps_ab = _gg_epsilon(np.cov((raw @ pab.T), rowvar=False, ddof=1), df_ab) if df_ab > 1 else 1.0
+    eps_ab = _gg_epsilon(np.cov((y.reshape(n, -1) @ pab.T), rowvar=False, ddof=1), df_ab) if df_ab > 1 else 1.0
+
+    warnings = []
 
     def effect_row(name, ss_eff, df1, ss_err, df2, eps):
         ms_eff = ss_eff / df1
         ms_err = ss_err / df2
-        f_val = ms_eff / ms_err if ms_err > 0 else float("inf")
-        p_raw = float(stats.f.sf(f_val, df1, df2)) if math.isfinite(f_val) else 0.0
-        p_gg = float(stats.f.sf(f_val, df1 * eps, df2 * eps)) if math.isfinite(f_val) else 0.0
-        eta_p = ss_eff / (ss_eff + ss_err) if (ss_eff + ss_err) > 0 else 0.0
-        eta_g = ss_eff / (ss_eff + ss_total_err) if (ss_eff + ss_total_err) > 0 else 0.0
+        if not math.isfinite(ss_err) or not math.isfinite(ss_eff) or ss_err <= ss_floor:
+            warnings.append(f"{name} 的误差方差为零或低于数值分辨率，该效应不可检验。请核对条件列与被试内差值。")
+            f_val = p_raw = p_gg = eta_p = eta_g = eps = None
+        else:
+            f_val = ms_eff / ms_err
+            p_raw = float(stats.f.sf(f_val, df1, df2))
+            p_gg = float(stats.f.sf(f_val, df1 * eps, df2 * eps))
+            eta_p = ss_eff / (ss_eff + ss_err)
+            eta_g = ss_eff / (ss_eff + ss_total_err)
         return {
             "name": name,
             "ss": ss_eff,
@@ -1277,9 +1366,11 @@ def _two_way_rm_anova(df, definition, variables, options):
 
     anova_table = _table(
         "双因素重复测量方差分析表",
-        ["效应", "SS", "df1", "df2", "MS", "F", "原始 p", "GG ε", "GG 校正 p", "偏 η²", "广义 η²"],
+        ["效应", "SS", "df1", "df2", "MS", "F", "原始 p", "GG ε", "GG 校正 p", "偏 η²", "广义 η²", "GG df1", "GG df2"],
         [
-            [e["name"], e["ss"], e["df1"], e["df2"], e["ms"], e["f"], e["p"], e["eps"], e["p_gg"], e["eta_p"], e["eta_g"]]
+            [e["name"], e["ss"], e["df1"], e["df2"], e["ms"], e["f"], e["p"], e["eps"], e["p_gg"], e["eta_p"], e["eta_g"],
+             e["df1"] * e["eps"] if e["eps"] is not None else None,
+             e["df2"] * e["eps"] if e["eps"] is not None else None]
             for e in (eff_a, eff_b, eff_ab)
         ],
     )
@@ -1287,46 +1378,58 @@ def _two_way_rm_anova(df, definition, variables, options):
     cell_rows = []
     for i, la in enumerate(fa_levels):
         for j, lb in enumerate(fb_levels):
-            col_vals = y[:, i, j]
+            col_vals = cells[:, i, j]
             cell_rows.append([la, lb, variables[i * b + j], n, float(col_vals.mean()), float(col_vals.std(ddof=1))])
     desc_table = _table(
-        "各条件边际描述统计",
+        "各条件组合描述统计",
         [fa_name, fb_name, "变量列", "N", "均值 M", "标准差 SD"],
         cell_rows,
     )
     tables = [anova_table, desc_table]
-    warnings = []
     if len(df) > n:
-        warnings.append(f"原始 {len(df)} 行中剔除了 {len(df) - n} 名存在缺失值的被试（完整观测 N = {n}）。")
+        warnings.append(f"原始 {len(df)} 行中剔除了 {len(df) - n} 名存在缺失或非有限测量值的被试（完整观测 N = {n}）。")
 
-    if eff_ab["p_gg"] < 0.05:
+    if eff_ab["p_gg"] is not None and eff_ab["p_gg"] < 0.05:
         n_pairs = b * (a * (a - 1) // 2)
+        critical = stats.t.isf((1 - confidence) / (2 * n_pairs), n - 1)
         pair_rows = []
         for j, lb in enumerate(fb_levels):
             for i1 in range(a):
                 for i2 in range(i1 + 1, a):
-                    diff = y[:, i1, j] - y[:, i2, j]
-                    t_res = stats.ttest_rel(y[:, i1, j], y[:, i2, j])
-                    sd_d = float(diff.std(ddof=1))
-                    d_z = float(diff.mean() / sd_d) if sd_d > 0 else 0.0
-                    p_val = float(t_res.pvalue)
+                    diff = cells[:, i1, j] - cells[:, i2, j]
+                    deviations = diff - diff[0]
+                    mean_d = float(diff[0] + deviations.mean())
+                    sd_d = float(deviations.std(ddof=1))
+                    if sd_d <= resolution:
+                        warnings.append(f"{lb} 下 {fa_levels[i1]} 与 {fa_levels[i2]} 差值无可用变异，简单效应不可检验。")
+                        pair_rows.append([lb, fa_levels[i1], fa_levels[i2], mean_d, None, n - 1, None, None, None, None, None])
+                        continue
+                    d_z = mean_d / sd_d
+                    se = sd_d / math.sqrt(n)
+                    t_val = mean_d / se
+                    p_val = float(2 * stats.t.sf(abs(t_val), n - 1))
+                    margin = critical * se
                     pair_rows.append(
                         [
                             lb,
                             fa_levels[i1],
                             fa_levels[i2],
-                            float(diff.mean()),
-                            float(t_res.statistic),
+                            mean_d,
+                            t_val,
                             n - 1,
                             p_val,
                             min(1.0, p_val * n_pairs),
                             d_z,
+                            mean_d - margin,
+                            mean_d + margin,
                         ]
                     )
         tables.append(
             _table(
                 "交互作用简单效应配对比较（Bonferroni 校正）",
-                [fb_name, f"{fa_name} 水平1", f"{fa_name} 水平2", "均值差", "配对 t", "df", "原始 p", "Bonferroni p", "Cohen's dz"],
+                [fb_name, f"{fa_name} 水平1", f"{fa_name} 水平2", "均值差", "配对 t", "df", "原始 p", "Bonferroni p", "Cohen's dz",
+                 f"{confidence * 100:.10g}% 同时CI下限",
+                 f"{confidence * 100:.10g}% 同时CI上限"],
                 pair_rows,
             )
         )
@@ -1355,12 +1458,12 @@ def _two_way_rm_anova(df, definition, variables, options):
             "factor_b_name": fb_name,
             "factor_b_levels": fb_levels,
             "missing_strategy": "listwise",
-            "confidence": float(options.get("confidence", 0.95)),
+            "confidence": confidence,
+            "alpha": 0.05,
+            "simple_comparisons": "A within B, Bonferroni across all pairs",
         },
         tables,
-        f"完整被试 N = {n}。{fa_name} 主效应 F({df_a}, {df_sa}) = {eff_a['f']:.3f}, p = {eff_a['p_gg']:.4g}, 偏 η² = {eff_a['eta_p']:.3f}；"
-        f"{fb_name} 主效应 F({df_b}, {df_sb}) = {eff_b['f']:.3f}, p = {eff_b['p_gg']:.4g}, 偏 η² = {eff_b['eta_p']:.3f}；"
-        f"交互效应 F({df_ab}, {df_sab}) = {eff_ab['f']:.3f}, p = {eff_ab['p_gg']:.4g}, 偏 η² = {eff_ab['eta_p']:.3f}。",
+        two_way_rm_summary(n, anova_table),
         warnings,
         statistics=metrics,
     )

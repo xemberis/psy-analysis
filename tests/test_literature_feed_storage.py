@@ -298,6 +298,26 @@ class TestJsonlArchive:
         recs = list(arch.iter_day("s1", "2026-05-28"))
         assert [r["i"] for r in recs] == [0, 1, 2, 3, 4]
 
+    def test_date_traversal_rejected_and_iter_day_does_not_create_dirs(self, feed_root, monkeypatch):
+        from src.literature_feed.storage import jsonl_archive
+
+        arch = jsonl_archive.JsonlArchive()
+        for bad_date in ("../escape", "..\\escape", "2026/05/28", "C:evil", ""):
+            with pytest.raises(ValueError, match="日期"):
+                arch.append("s1", {"x": 1}, date=bad_date)
+
+        # iter_day on missing date must NOT create an empty directory
+        assert list(arch.iter_day("s1", "2099-01-01")) == []
+        assert not (arch.root / "2099-01-01").exists()
+
+        # Symlinked day dir or target file rejected
+        arch.append("s1", {"x": 1}, date="2026-05-28")
+        day_dir = arch.root / "2026-05-28"
+        monkeypatch.setattr(jsonl_archive, "_is_link", lambda p: p == day_dir)
+        with pytest.raises(ValueError, match="符号链接"):
+            arch.append("s1", {"x": 2}, date="2026-05-28")
+        assert "2026-05-28" not in arch.list_dates()
+
 
 # ---------------------------------------------------------------------------
 # BudgetTracker
@@ -374,3 +394,20 @@ class TestBudgetTracker:
         u = b2.current_usage()
         assert u["calls"] == 1
         assert u["total_tokens"] == 300
+
+    def test_load_handles_non_dict_oversized_and_save_rejects_symlink(self, feed_root, monkeypatch):
+        from src.literature_feed.storage import budget_tracker
+
+        b = budget_tracker.BudgetTracker(monthly_limit_usd=10.0)
+        b.path.write_text('["not", "a", "dict"]', encoding="utf-8")
+        assert b.current_usage()["calls"] == 0
+
+        monkeypatch.setattr(budget_tracker, "_MAX_BUDGET_BYTES", 16)
+        b.path.write_text('{"version": 1, "buckets": {"2026-12": {"calls": 9}}}', encoding="utf-8")
+        assert b.current_usage()["calls"] == 0
+        monkeypatch.setattr(budget_tracker, "_MAX_BUDGET_BYTES", 5 * 1024 * 1024)
+
+        monkeypatch.setattr(budget_tracker, "_is_link", lambda p: p == b.path)
+        assert b.current_usage()["calls"] == 0
+        with pytest.raises(ValueError, match="符号链接"):
+            b.record(model="deepseek-v4", prompt_tokens=10, completion_tokens=10, caller="test")

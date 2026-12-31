@@ -56,6 +56,14 @@ def compress_snapshot(workspace: dict) -> bytes:
     return buffer.getvalue()
 
 
+def _read_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int) -> bytes:
+    with archive.open(info) as stream:
+        blob = stream.read(limit + 1)
+    if len(blob) > limit:
+        raise WorkspaceTransferError("项目清单过大或快照解压后超过 200 MiB，已停止导入。")
+    return blob
+
+
 def _read_archive(payload):
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
         if sorted(archive.namelist()) != ["manifest.json", "workspace.json"]:
@@ -66,12 +74,12 @@ def _read_archive(payload):
         if any(item.flag_bits & 1 or item.compress_type not in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED)
                for item in (header, body)):
             raise WorkspaceTransferError("项目快照压缩方式不受支持，请使用工作区导出的原始 ZIP。")
-        manifest = _decode(archive.read(header))
+        manifest = _decode(_read_bounded(archive, header, MAX_MANIFEST))
         if (manifest.get("format") != FORMAT or manifest.get("filename") != body.filename
                 or type(manifest.get("bytes")) is not int or manifest["bytes"] != body.file_size):
             raise WorkspaceTransferError("项目清单与快照格式或长度不符，请核对备份。")
-        data = archive.read(body)
-        if len(data) != body.file_size or hashlib.sha256(data).hexdigest() != manifest.get("sha256"):
+        data = _read_bounded(archive, body, MAX_UNPACKED)
+        if len(data) != body.file_size or len(data) != manifest["bytes"] or hashlib.sha256(data).hexdigest() != manifest.get("sha256"):
             raise WorkspaceTransferError("快照内容与 SHA-256 校验值不符，请重新传输原始备份。")
         return _decode(data)
 
