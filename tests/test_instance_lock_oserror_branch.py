@@ -52,13 +52,14 @@ def _seed_lock(lock_dir: Path, *, pid: int = DEAD_PID, age_seconds: float = 0.0)
     return lp
 
 
-def _guarded_raiser(monkeypatch, target_name: str, holder: type, prefix: str, exc_factory):
+def _guarded_raiser(monkeypatch, target_name: str, holder: type, prefix: str, exc_factory, *, follow_stat_only=False):
     """把 holder.<target_name> 换成「路径含 prefix 则抛、否则透传」的版本，返回命中列表。"""
     original = getattr(holder, target_name)
     hits: list[str] = []
 
     def fake(self_or_path, *args, **kwargs):
-        if prefix in str(self_or_path):
+        if (prefix in str(self_or_path)
+                and not (follow_stat_only and kwargs.get("follow_symlinks") is False)):
             hits.append(str(self_or_path))
             raise exc_factory(prefix)
         return original(self_or_path, *args, **kwargs)
@@ -100,7 +101,10 @@ def test_stat_filenotfound_retries_then_raises_locked_with_sentinel_pid(monkeypa
     抛 `ProjectLockedError`，持有者以哨兵 `-1`/空 since 表示「读不到」。
     """
     lp = _seed_lock(tmp_path / "b")
-    hits = _guarded_raiser(monkeypatch, "stat", Path, str(lp), lambda p: FileNotFoundError(2, "gone", p))
+    # 链接检查的 lstat() 会调用 stat(follow_symlinks=False)，保持真身。
+    # 只在锁龄 stat() 注入消失，精确计算获取循环的三次重试。
+    hits = _guarded_raiser(monkeypatch, "stat", Path, str(lp),
+                           lambda p: FileNotFoundError(2, "gone", p), follow_stat_only=True)
 
     with pytest.raises(ProjectLockedError) as ei:
         with project_lock(lp.parent, stale_seconds=1.0):
@@ -109,6 +113,8 @@ def test_stat_filenotfound_retries_then_raises_locked_with_sentinel_pid(monkeypa
     assert ei.value.holder_pid == -1
     assert ei.value.holder_since == ""
     assert len(hits) == 3, f"重试次数与 range(3) 不符：{hits}"
+    assert lp.read_text(encoding="utf-8").startswith(str(DEAD_PID))
+    assert str(lp) not in instance_lock._depth_by_path
 
 
 def test_stat_retry_loop_terminates_after_three_attempts(monkeypatch, tmp_path):
@@ -129,7 +135,10 @@ def test_stat_retry_loop_terminates_after_three_attempts(monkeypatch, tmp_path):
         return real_replace(src, dst, *args, **kwargs)
 
     monkeypatch.setattr(os, "replace", spy_replace)
-    hits = _guarded_raiser(monkeypatch, "stat", Path, str(lp), lambda p: FileNotFoundError(2, "gone", p))
+    # 链接检查的 lstat() 会调用 stat(follow_symlinks=False)，保持真身。
+    # 只在锁龄 stat() 注入消失，精确计算获取循环的三次重试。
+    hits = _guarded_raiser(monkeypatch, "stat", Path, str(lp),
+                           lambda p: FileNotFoundError(2, "gone", p), follow_stat_only=True)
 
     with pytest.raises(ProjectLockedError):
         with project_lock(lp.parent, stale_seconds=1e9):
@@ -137,6 +146,7 @@ def test_stat_retry_loop_terminates_after_three_attempts(monkeypatch, tmp_path):
 
     assert len(hits) == 3
     assert replace_hits == [], "FileNotFoundError 竟走了陈旧夺取分支 ⇒ 判定顺序已变"
+    assert lp.read_text(encoding="utf-8").startswith(str(DEAD_PID))
 
 
 # --------------------------------------------------------------------------- 3. 陈旧夺取时 os.replace 失败：:126

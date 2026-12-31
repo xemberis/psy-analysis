@@ -43,7 +43,11 @@ def test_each_legacy_name_has_a_concrete_workbench_route():
     entries = catalog()
     ids = {x["id"] for x in entries}
     assert len(ids) == len(entries)
-    assert set(routes.values()) == (ids - {"sdt"}) | {"item_review"}
+    # 这两项是工作台原生方法，历史目录中没有旧名称需要迁移。
+    native_only = {"sdt", "two_way_rm_anova"}
+    assert native_only <= ids
+    assert native_only.isdisjoint(canonical_id_map())
+    assert set(routes.values()) == (ids - native_only) | {"item_review"}
     assert routes["ai_item_review"] == "item_review"
     assert routes["mgcfa"] == "measurement_invariance"
     for m in entries:
