@@ -86,7 +86,7 @@ def test_python_and_typescript_prng_schedule_exact_parity():
         ["node", "-e", script],
         cwd=ROOT,
         input=json.dumps({"design": design, "seeds": seeds}),
-        text=True,
+        encoding="utf-8",
         capture_output=True,
         timeout=20,
         check=True,

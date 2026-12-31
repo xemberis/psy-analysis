@@ -98,7 +98,7 @@ def test_custom_blocks_schema_parity_and_v2_verification():
         ["node", "-e", script],
         cwd=ROOT,
         input=json.dumps(design),
-        text=True,
+        encoding="utf-8",
         capture_output=True,
         timeout=20,
         check=True,

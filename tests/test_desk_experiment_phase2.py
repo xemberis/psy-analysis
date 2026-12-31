@@ -58,7 +58,7 @@ def test_all_five_paradigms_python_typescript_prng_parity():
         ["node", "-e", script],
         cwd=ROOT,
         input=json.dumps({"designs": designs}),
-        text=True,
+        encoding="utf-8",
         capture_output=True,
         timeout=20,
         check=True,
